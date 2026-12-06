@@ -1,0 +1,23 @@
+# Build outputs
+build/
+build_intercept/
+dist/
+*.zip
+
+# Portable toolchains & cloned third-party sources
+tools/cmake/
+tools/ninja/
+third_party/
+
+# Runtime & logs
+logs/
+runtime/
+*.log
+*.pdb
+*.ilk
+
+# Personal Arma 3 profile backups (do not commit)
+backup_*/
+*.Arma3Profile
+*.vars
+aplicar_otimizacao.ps1

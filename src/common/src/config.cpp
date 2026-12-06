@@ -1,0 +1,244 @@
+#include "a3perf/config.hpp"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <fstream>
+
+namespace a3perf {
+
+using json = nlohmann::json;
+
+A3PerfConfig A3PerfConfig::from_preset(PresetId preset) {
+    A3PerfConfig cfg;
+    cfg.apply_preset(preset);
+    return cfg;
+}
+
+void A3PerfConfig::apply_preset(PresetId preset) {
+    pod.preset = static_cast<uint8_t>(preset);
+    pod.enabled = 1;
+
+    switch (preset) {
+        case PresetId::MaxFps:
+            pod.apply_budget_ms = 0.40f;
+            pod.culling_enabled = 1;
+            pod.culling_min_safe_dist_m = 90.0f;
+            pod.culling_max_dist_m = 1000.0f;
+            pod.culling_hysteresis_frames = 5;
+            pod.culling_ray_step_m = 10.0f;
+            pod.dynsim_enabled = 1;
+            pod.dynsim_infantry_dist_m = 700.0f;
+            pod.dynsim_vehicle_dist_m = 1200.0f;
+            pod.dynsim_combat_grace_sec = 20.0f;
+            pod.auto_vd_enabled = 1;
+            pod.target_fps = 65.0f;
+            pod.min_view_distance = 650.0f;
+            pod.max_view_distance = 2000.0f;
+            pod.object_distance_ratio = 0.65f;
+            pod.hc_enabled = 1;
+            pod.hc_count = 2;
+            pod.pin_client_to_ccx0 = 1;
+            break;
+
+        case PresetId::Balanced:
+            pod.apply_budget_ms = 0.50f;
+            pod.culling_enabled = 1;
+            pod.culling_min_safe_dist_m = 120.0f;
+            pod.culling_max_dist_m = 1400.0f;
+            pod.culling_hysteresis_frames = 8;
+            pod.culling_ray_step_m = 12.0f;
+            pod.dynsim_enabled = 1;
+            pod.dynsim_infantry_dist_m = 950.0f;
+            pod.dynsim_vehicle_dist_m = 1600.0f;
+            pod.dynsim_combat_grace_sec = 30.0f;
+            pod.auto_vd_enabled = 1;
+            pod.target_fps = 60.0f;
+            pod.min_view_distance = 800.0f;
+            pod.max_view_distance = 2600.0f;
+            pod.object_distance_ratio = 0.75f;
+            pod.hc_enabled = 1;
+            pod.hc_count = 2;
+            pod.pin_client_to_ccx0 = 0;
+            break;
+
+        case PresetId::Fidelity:
+            pod.apply_budget_ms = 0.60f;
+            pod.culling_enabled = 1;
+            pod.culling_min_safe_dist_m = 250.0f;
+            pod.culling_max_dist_m = 2400.0f;
+            pod.culling_hysteresis_frames = 14;
+            pod.culling_ray_step_m = 15.0f;
+            pod.dynsim_enabled = 1;
+            pod.dynsim_infantry_dist_m = 1400.0f;
+            pod.dynsim_vehicle_dist_m = 2200.0f;
+            pod.dynsim_combat_grace_sec = 45.0f;
+            pod.auto_vd_enabled = 0;
+            pod.target_fps = 50.0f;
+            pod.min_view_distance = 1400.0f;
+            pod.max_view_distance = 3800.0f;
+            pod.object_distance_ratio = 0.85f;
+            pod.hc_enabled = 1;
+            pod.hc_count = 2;
+            pod.pin_client_to_ccx0 = 0;
+            break;
+
+        case PresetId::MultiCoreHC:
+            pod.apply_budget_ms = 0.50f;
+            pod.culling_enabled = 1;
+            pod.culling_min_safe_dist_m = 130.0f;
+            pod.culling_max_dist_m = 1600.0f;
+            pod.culling_hysteresis_frames = 8;
+            pod.culling_ray_step_m = 12.0f;
+            pod.dynsim_enabled = 1;
+            pod.dynsim_infantry_dist_m = 1100.0f;
+            pod.dynsim_vehicle_dist_m = 1800.0f;
+            pod.dynsim_combat_grace_sec = 35.0f;
+            pod.auto_vd_enabled = 1;
+            pod.target_fps = 60.0f;
+            pod.min_view_distance = 900.0f;
+            pod.max_view_distance = 2800.0f;
+            pod.object_distance_ratio = 0.78f;
+            pod.hc_enabled = 1;
+            pod.hc_count = 2;
+            pod.hc_rebalance_interval_sec = 4.0f;
+            pod.hc_max_load_imbalance = 0.15f;
+            pod.hc_min_fps_threshold = 28.0f;
+            pod.pin_client_to_ccx0 = 1;
+            break;
+
+        case PresetId::Custom:
+        default:
+            break;
+    }
+}
+
+bool A3PerfConfig::save_to_file(const std::filesystem::path& path) const {
+    try {
+        std::error_code ec;
+        if (path.has_parent_path()) {
+            std::filesystem::create_directories(path.parent_path(), ec);
+        }
+
+        json j;
+        j["preset"] = pod.preset;
+        j["enabled"] = (pod.enabled != 0);
+        j["overlay_visible_on_start"] = (pod.overlay_visible_on_start != 0);
+        j["pin_client_to_ccx0"] = (pod.pin_client_to_ccx0 != 0);
+        j["worker_threads"] = pod.worker_threads;
+        j["overlay_hotkey_vk"] = pod.overlay_hotkey_vk;
+        j["apply_budget_ms"] = pod.apply_budget_ms;
+
+        j["culling"] = {
+            {"enabled", pod.culling_enabled != 0},
+            {"min_safe_dist_m", pod.culling_min_safe_dist_m},
+            {"max_dist_m", pod.culling_max_dist_m},
+            {"hysteresis_frames", pod.culling_hysteresis_frames},
+            {"ray_step_m", pod.culling_ray_step_m}
+        };
+
+        j["dynsim"] = {
+            {"enabled", pod.dynsim_enabled != 0},
+            {"infantry_dist_m", pod.dynsim_infantry_dist_m},
+            {"vehicle_dist_m", pod.dynsim_vehicle_dist_m},
+            {"combat_grace_sec", pod.dynsim_combat_grace_sec}
+        };
+
+        j["auto_vd"] = {
+            {"enabled", pod.auto_vd_enabled != 0},
+            {"target_fps", pod.target_fps},
+            {"min_view_distance", pod.min_view_distance},
+            {"max_view_distance", pod.max_view_distance},
+            {"object_distance_ratio", pod.object_distance_ratio}
+        };
+
+        j["hc"] = {
+            {"enabled", pod.hc_enabled != 0},
+            {"count", pod.hc_count},
+            {"rebalance_interval_sec", pod.hc_rebalance_interval_sec},
+            {"max_load_imbalance", pod.hc_max_load_imbalance},
+            {"min_fps_threshold", pod.hc_min_fps_threshold},
+            {"server_port", pod.server_port}
+        };
+
+        j["paths"] = {
+            {"arma3_path", arma3_path},
+            {"extra_mods", extra_mods},
+            {"mission_pbo", mission_pbo}
+        };
+
+        std::ofstream out(path, std::ios::out | std::ios::trunc);
+        if (!out.is_open()) return false;
+        out << j.dump(2) << '\n';
+        return out.good();
+    } catch (...) {
+        return false;
+    }
+}
+
+bool A3PerfConfig::load_from_file(const std::filesystem::path& path) {
+    try {
+        std::ifstream in(path);
+        if (!in.is_open()) return false;
+
+        json j;
+        in >> j;
+
+        pod.preset = j.value("preset", pod.preset);
+        pod.enabled = j.value("enabled", pod.enabled != 0) ? 1 : 0;
+        pod.overlay_visible_on_start = j.value("overlay_visible_on_start", pod.overlay_visible_on_start != 0) ? 1 : 0;
+        pod.pin_client_to_ccx0 = j.value("pin_client_to_ccx0", pod.pin_client_to_ccx0 != 0) ? 1 : 0;
+        pod.worker_threads = j.value("worker_threads", pod.worker_threads);
+        pod.overlay_hotkey_vk = j.value("overlay_hotkey_vk", pod.overlay_hotkey_vk);
+        pod.apply_budget_ms = std::clamp(j.value("apply_budget_ms", pod.apply_budget_ms), 0.1f, 5.0f);
+
+        if (j.contains("culling")) {
+            const auto& c = j["culling"];
+            pod.culling_enabled = c.value("enabled", pod.culling_enabled != 0) ? 1 : 0;
+            pod.culling_min_safe_dist_m = c.value("min_safe_dist_m", pod.culling_min_safe_dist_m);
+            pod.culling_max_dist_m = c.value("max_dist_m", pod.culling_max_dist_m);
+            pod.culling_hysteresis_frames = c.value("hysteresis_frames", pod.culling_hysteresis_frames);
+            pod.culling_ray_step_m = c.value("ray_step_m", pod.culling_ray_step_m);
+        }
+
+        if (j.contains("dynsim")) {
+            const auto& d = j["dynsim"];
+            pod.dynsim_enabled = d.value("enabled", pod.dynsim_enabled != 0) ? 1 : 0;
+            pod.dynsim_infantry_dist_m = d.value("infantry_dist_m", pod.dynsim_infantry_dist_m);
+            pod.dynsim_vehicle_dist_m = d.value("vehicle_dist_m", pod.dynsim_vehicle_dist_m);
+            pod.dynsim_combat_grace_sec = d.value("combat_grace_sec", pod.dynsim_combat_grace_sec);
+        }
+
+        if (j.contains("auto_vd")) {
+            const auto& v = j["auto_vd"];
+            pod.auto_vd_enabled = v.value("enabled", pod.auto_vd_enabled != 0) ? 1 : 0;
+            pod.target_fps = v.value("target_fps", pod.target_fps);
+            pod.min_view_distance = v.value("min_view_distance", pod.min_view_distance);
+            pod.max_view_distance = v.value("max_view_distance", pod.max_view_distance);
+            pod.object_distance_ratio = v.value("object_distance_ratio", pod.object_distance_ratio);
+        }
+
+        if (j.contains("hc")) {
+            const auto& h = j["hc"];
+            pod.hc_enabled = h.value("enabled", pod.hc_enabled != 0) ? 1 : 0;
+            pod.hc_count = std::clamp(h.value("count", pod.hc_count), 0u, kMaxHeadlessClients);
+            pod.hc_rebalance_interval_sec = h.value("rebalance_interval_sec", pod.hc_rebalance_interval_sec);
+            pod.hc_max_load_imbalance = h.value("max_load_imbalance", pod.hc_max_load_imbalance);
+            pod.hc_min_fps_threshold = h.value("min_fps_threshold", pod.hc_min_fps_threshold);
+            pod.server_port = h.value("server_port", pod.server_port);
+        }
+
+        if (j.contains("paths")) {
+            const auto& p = j["paths"];
+            arma3_path = p.value("arma3_path", arma3_path);
+            extra_mods = p.value("extra_mods", extra_mods);
+            mission_pbo = p.value("mission_pbo", mission_pbo);
+        }
+
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+} // namespace a3perf

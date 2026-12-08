@@ -246,9 +246,16 @@ void OverlayUI::render_imgui() {
                 prof = profiler_;
             }
             if (prof) {
+                const bool running = prof->is_running();
                 const auto snap = prof->snapshot(8, 12);
-                ImGui::Text("Main Thread TID: %u  |  Amostras (40 Hz): %llu",
-                            snap.target_tid, static_cast<unsigned long long>(snap.total_samples));
+                ImGui::Text("Main Thread TID: %u  |  Status: %s  |  Amostras: %llu",
+                            snap.target_tid,
+                            running ? "GRAVANDO (40 Hz)" : "DESLIGADO (0% overhead)",
+                            static_cast<unsigned long long>(snap.total_samples));
+                if (ImGui::SmallButton(running ? "Parar Profiler" : "Iniciar Profiler (Diagnostico)")) {
+                    if (running) prof->stop();
+                    else prof->start(25);
+                }
                 ImGui::SameLine();
                 if (ImGui::SmallButton("Resetar")) {
                     prof->reset_samples();

@@ -32,6 +32,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace a3perf {
 
@@ -150,7 +151,7 @@ void ensure_core_init() {
     }
     g_csv_start_tp = std::chrono::steady_clock::now();
     set_high_res_timer(true);
-    g_profiler.start(25); // 40 Hz RIP sampling on authoritative RV4 Main Thread
+    // MainThreadProfiler stays OFF by default (zero SuspendThread stutter during gameplay; toggle in F9)
 
     uint64_t worker_mask = 0;
     const uint32_t cpus = g_cpu_telemetry.logical_cpu_count();
@@ -197,30 +198,44 @@ void set_high_res_timer(bool enable) {
     }
 }
 
-// OS-level CCX Thread Redistributor (v3):
-// 1. Locks onto exact DX11 Present Thread ID as the authoritative RV4 Main Thread (zero false switches).
-// 2. Boosts RV4 Main Thread to THREAD_PRIORITY_HIGHEST on IdealProcessor 0 (CCX0 T0-T1).
-// 3. Identifies the top active engine worker threads (the ones unblocking NtWaitForSingleObject!) and
-//    boosts them to THREAD_PRIORITY_ABOVE_NORMAL spread across T2-T11 (0xFFC), keeping T0-T1 clear.
+// OS-level CCX Thread Redistributor (v4 — Zero-Overhead Steady State):
+// 1. Locks onto exact DX11 Present Thread ID as the authoritative RV4 Main Thread.
+// 2. Keeps arma3_x64.exe process at HIGH_PRIORITY_CLASS persistently.
+// 3. Sets RV4 Main Thread to ABOVE_NORMAL + IdealProcessor(0) (avoids starving GPU driver/audio).
+// 4. Scans for NEW threads only every 20s and applies affinity (0xFFC, T2..T11) + round-robin ideal CPU
+//    ONCE per TID (zero repeated kernel lock/affinity thrashing).
 class ThreadRedistributor {
 public:
     void tick(bool enabled, uint32_t logical_cpus, uint32_t authoritative_main_tid) {
         if (!enabled || logical_cpus < 6 || authoritative_main_tid == 0) return;
 
+        // Keep process priority at HIGH_PRIORITY_CLASS if engine resets it to Normal
+        if (GetPriorityClass(GetCurrentProcess()) != HIGH_PRIORITY_CLASS) {
+            SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+        }
+
         const DWORD my_pid = GetCurrentProcessId();
         const DWORD my_tid = GetCurrentThreadId();
         const DWORD main_tid = authoritative_main_tid;
+
+        if (main_tid != last_main_tid_) {
+            last_main_tid_ = main_tid;
+            configured_tids_.insert(main_tid);
+            if (HANDLE hMain = OpenThread(THREAD_SET_INFORMATION | THREAD_SET_LIMITED_INFORMATION, FALSE, main_tid)) {
+                SetThreadPriority(hMain, THREAD_PRIORITY_ABOVE_NORMAL);
+                SetThreadIdealProcessor(hMain, 0);
+                CloseHandle(hMain);
+            }
+            Logger::instance().info("Redist",
+                "ThreadRedistributor v4: Locked RV4 Main Thread (TID=" + std::to_string(main_tid) +
+                ", ABOVE_NORMAL on T0, process HIGH_PRIORITY_CLASS)");
+        }
 
         const DWORD_PTR secondary_mask = (logical_cpus >= 12)
             ? static_cast<DWORD_PTR>(0x0FFCu) // threads 2..11 (leaves T0-T1 clear for RV4 main thread)
             : static_cast<DWORD_PTR>(((1ULL << logical_cpus) - 1ULL) & ~0x3ULL);
 
-        struct SecThread {
-            DWORD tid = 0;
-            uint64_t delta_100ns = 0;
-        };
-        std::vector<SecThread> secondary;
-
+        uint32_t newly_steered = 0;
         HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
         if (snap != INVALID_HANDLE_VALUE) {
             THREADENTRY32 te{};
@@ -229,69 +244,36 @@ public:
                 do {
                     if (te.th32OwnerProcessID != my_pid) continue;
                     if (te.th32ThreadID == main_tid || te.th32ThreadID == my_tid) continue;
+                    if (configured_tids_.find(te.th32ThreadID) != configured_tids_.end()) continue;
 
-                    uint64_t delta = 0;
-                    if (HANDLE hQ = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, te.th32ThreadID)) {
-                        FILETIME ct{}, et{}, kt{}, ut{};
-                        if (GetThreadTimes(hQ, &ct, &et, &kt, &ut)) {
-                            const uint64_t total =
-                                (static_cast<uint64_t>(kt.dwHighDateTime) << 32 | kt.dwLowDateTime) +
-                                (static_cast<uint64_t>(ut.dwHighDateTime) << 32 | ut.dwLowDateTime);
-                            auto it = prev_times_.find(te.th32ThreadID);
-                            if (it != prev_times_.end() && total >= it->second) {
-                                delta = total - it->second;
-                            }
-                            prev_times_[te.th32ThreadID] = total;
-                        }
-                        CloseHandle(hQ);
+                    if (HANDLE hSec = OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, FALSE, te.th32ThreadID)) {
+                        SetThreadAffinityMask(hSec, secondary_mask);
+                        const DWORD ideal = static_cast<DWORD>(2 + (next_ideal_idx_++ % (logical_cpus > 2 ? (logical_cpus - 2) : 1)));
+                        SetThreadIdealProcessor(hSec, ideal);
+                        CloseHandle(hSec);
+                        configured_tids_.insert(te.th32ThreadID);
+                        ++newly_steered;
                     }
-                    secondary.push_back({te.th32ThreadID, delta});
                 } while (Thread32Next(snap, &te));
             }
             CloseHandle(snap);
         }
 
-        // Sort secondary threads by recent CPU activity so active engine job workers get boosted first
-        std::sort(secondary.begin(), secondary.end(), [](const SecThread& a, const SecThread& b) {
-            return a.delta_100ns > b.delta_100ns;
-        });
-
-        uint32_t boosted_workers = 0;
-        for (size_t i = 0; i < secondary.size(); ++i) {
-            if (HANDLE hSec = OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, FALSE, secondary[i].tid)) {
-                SetThreadAffinityMask(hSec, secondary_mask);
-                // Top 8 active engine worker threads (>5ms CPU in 2s window) get ABOVE_NORMAL + spread ideal CPU across T2..T11
-                if (i < 8 && secondary[i].delta_100ns > 50000ULL) {
-                    SetThreadPriority(hSec, THREAD_PRIORITY_ABOVE_NORMAL);
-                    const DWORD ideal = static_cast<DWORD>(2 + (i % (logical_cpus > 2 ? (logical_cpus - 2) : 1)));
-                    SetThreadIdealProcessor(hSec, ideal);
-                    ++boosted_workers;
-                }
-                CloseHandle(hSec);
-            }
-        }
-
-        if (main_tid != last_main_tid_) {
-            last_main_tid_ = main_tid;
-            if (HANDLE hMain = OpenThread(THREAD_SET_INFORMATION | THREAD_SET_LIMITED_INFORMATION, FALSE, main_tid)) {
-                SetThreadPriority(hMain, THREAD_PRIORITY_HIGHEST);
-                SetThreadIdealProcessor(hMain, 0);
-                CloseHandle(hMain);
-            }
-            char msg[224];
+        if (newly_steered > 0) {
+            char msg[192];
             std::snprintf(msg, sizeof(msg),
-                          "ThreadRedistributor v3: Locked RV4 Main Thread (TID=%lu, HIGHEST on T0), steered %zu secondary threads -> 0x%llX (%u active workers boosted)",
-                          static_cast<unsigned long>(main_tid),
-                          secondary.size(),
+                          "ThreadRedistributor v4: Steered %u new secondary thread(s) -> mask 0x%llX (total managed=%zu)",
+                          newly_steered,
                           static_cast<unsigned long long>(secondary_mask),
-                          boosted_workers);
+                          configured_tids_.size());
             Logger::instance().info("Redist", msg);
         }
     }
 
 private:
-    std::unordered_map<DWORD, uint64_t> prev_times_;
+    std::unordered_set<DWORD> configured_tids_;
     DWORD last_main_tid_ = 0;
+    uint32_t next_ideal_idx_ = 0;
 };
 
 void write_csv_row(const FrameTelemetry& ft, const CpuSnapshot& cpu, uint32_t main_tid) {
@@ -376,13 +358,13 @@ void standalone_monitor_loop() {
             g_profiler.set_target_tid(main_tid);
         }
 
-        // Run OS-level CCX Thread Redistributor v2 every 2 seconds
-        if ((tick_count % 4) == 0) {
+        // Run OS-level CCX Thread Redistributor v4 on startup (tick 2) and then only every 20s (zero overhead)
+        if (tick_count == 2 || (tick_count % 40) == 0) {
             redist.tick(g_config.pod.enabled != 0, g_cpu_telemetry.logical_cpu_count(), main_tid);
         }
 
-        // Log profiler hotspot summary every 30 seconds
-        if ((tick_count % 60) == 0) {
+        // Log profiler hotspot summary every 30 seconds (only when user enables Profiler in F9)
+        if (g_profiler.is_running() && (tick_count % 60) == 0) {
             log_profiler_summary();
         }
 

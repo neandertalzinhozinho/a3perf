@@ -100,6 +100,13 @@ void init_imgui_from_swapchain(IDXGISwapChain* swap_chain) {
     g_hwnd = desc.OutputWindow;
     create_rtv(swap_chain);
 
+    // Reduce DXGI frame queue latency to 1 for tighter frame pacing during bursts
+    IDXGIDevice1* dxgi_dev1 = nullptr;
+    if (SUCCEEDED(g_device->QueryInterface(IID_PPV_ARGS(&dxgi_dev1))) && dxgi_dev1) {
+        dxgi_dev1->SetMaximumFrameLatency(1);
+        dxgi_dev1->Release();
+    }
+
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();

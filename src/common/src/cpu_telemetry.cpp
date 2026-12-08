@@ -113,7 +113,10 @@ float FrameTimeTracker::tick() {
     }
     const float dt_ms = std::chrono::duration<float, std::milli>(now - last_tp_).count();
     last_tp_ = now;
-    push_sample_ms(dt_ms);
+    // Ignore extreme Alt-Tab / loading stalls (>250ms) so rolling FPS/p95 reflect real gameplay
+    if (dt_ms <= 250.0f) {
+        push_sample_ms(dt_ms);
+    }
     return dt_ms;
 }
 

@@ -42,6 +42,7 @@ public:
 
     void start(uint32_t interval_ms = 25);
     void stop();
+    bool is_running() const noexcept { return running_.load(std::memory_order_acquire); }
 
     void set_target_tid(uint32_t tid) noexcept { target_tid_.store(tid, std::memory_order_release); }
     uint32_t target_tid() const noexcept { return target_tid_.load(std::memory_order_acquire); }

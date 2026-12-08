@@ -1,5 +1,6 @@
 #include "launcher_ui.hpp"
 
+#include "a3perf/injector.hpp"
 #include "a3perf/logger.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -84,6 +85,21 @@ void LauncherUI::tick() {
         last_cpu_sample_ms_ = now;
         cpu_telemetry_.sample(local_cpu_);
     }
+
+    // Auto-detect running arma3_x64.exe (launched from Steam/Arma3 Launcher with any mod preset!)
+    if (now - last_auto_inject_ms_ >= 1500) {
+        last_auto_inject_ms_ = now;
+        const auto pids = Injector::find_processes_by_name(L"arma3_x64.exe");
+        detected_arma_pid_ = pids.empty() ? 0u : pids.front();
+
+        if (auto_inject_enabled_ && detected_arma_pid_ != 0 &&
+            !ipc_.is_client_alive(3000) && callbacks_.on_inject_running) {
+            if (!Injector::is_module_loaded(detected_arma_pid_, L"a3perf_x64.dll")) {
+                save_and_publish();
+                status_banner_ = callbacks_.on_inject_running(config_);
+            }
+        }
+    }
 }
 
 void LauncherUI::render() {
@@ -109,10 +125,30 @@ void LauncherUI::render() {
     ImGui::Text(" | Preset: %s", preset_to_string(static_cast<PresetId>(config_.pod.preset)));
     ImGui::Separator();
 
-    // 1-Click Launch Strip
+    // Primary Action Strip: External DLL Injector (works with ANY Arma 3 Launcher mod preset!)
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14f, 0.46f, 0.72f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.20f, 0.58f, 0.88f, 1.0f));
+    char inject_lbl[96];
+    if (detected_arma_pid_ != 0) {
+        std::snprintf(inject_lbl, sizeof(inject_lbl), "Injetar no Arma 3 Aberto (PID %u)", detected_arma_pid_);
+    } else {
+        std::snprintf(inject_lbl, sizeof(inject_lbl), "Injetar no Arma 3 Aberto (Aguardando...)");
+    }
+    if (ImGui::Button(inject_lbl, ImVec2(310.0f, 36.0f))) {
+        save_and_publish();
+        if (callbacks_.on_inject_running) {
+            status_banner_ = callbacks_.on_inject_running(config_);
+        }
+    }
+    ImGui::PopStyleColor(2);
+
+    ImGui::SameLine();
+    ImGui::Checkbox("Auto-Injetar ao abrir Arma 3", &auto_inject_enabled_);
+
+    ImGui::SameLine();
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.16f, 0.48f, 0.24f, 1.0f));
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.22f, 0.62f, 0.32f, 1.0f));
-    if (ImGui::Button("Iniciar Multi-Core HC (1-Clique: Server + HCs + Jogo)", ImVec2(390.0f, 36.0f))) {
+    if (ImGui::Button("Multi-Core HC (1-Clique)", ImVec2(180.0f, 36.0f))) {
         save_and_publish();
         if (callbacks_.on_launch_multicore) {
             callbacks_.on_launch_multicore(config_);
@@ -122,18 +158,9 @@ void LauncherUI::render() {
     ImGui::PopStyleColor(2);
 
     ImGui::SameLine();
-    if (ImGui::Button("Iniciar Jogo Normal (SP / Editor)", ImVec2(235.0f, 36.0f))) {
-        save_and_publish();
-        if (callbacks_.on_launch_single) {
-            callbacks_.on_launch_single(config_);
-            status_banner_ = "Arma 3 iniciado em modo SP/Editor com @a3perf (sem BattlEye).";
-        }
-    }
-
-    ImGui::SameLine();
     ImGui::BeginDisabled(!session_running);
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.58f, 0.18f, 0.18f, 1.0f));
-    if (ImGui::Button("Encerrar Sessao Local", ImVec2(175.0f, 36.0f))) {
+    if (ImGui::Button("Parar HCs", ImVec2(100.0f, 36.0f))) {
         if (callbacks_.on_stop_session) {
             callbacks_.on_stop_session();
             status_banner_ = "Sessao local encerrada com seguranca.";

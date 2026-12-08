@@ -1,5 +1,6 @@
 #include "launcher_ui.hpp"
 
+#include "a3perf/injector.hpp"
 #include "a3perf/logger.hpp"
 #include "a3perf/process_manager.hpp"
 
@@ -208,6 +209,20 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         },
         [&]() -> std::string {
             return proc_mgr.status_summary();
+        },
+        [&](const a3perf::A3PerfConfig& cfg) -> std::string {
+            const auto pids = a3perf::Injector::find_processes_by_name(L"arma3_x64.exe");
+            if (pids.empty()) {
+                return "Arma 3 (arma3_x64.exe) nao encontrado. Abra o jogo sem BattlEye primeiro.";
+            }
+            const auto dll_path = std::filesystem::exists(mod_dir / "intercept" / "a3perf_x64.dll")
+                ? (mod_dir / "intercept" / "a3perf_x64.dll")
+                : (exe_dir / "a3perf_x64.dll");
+            const auto res = a3perf::Injector::inject_dll(pids.front(), dll_path);
+            if (res.ok) {
+                a3perf::Injector::apply_process_tuning(pids.front(), cfg.pod.pin_client_to_ccx0 != 0);
+            }
+            return res.message;
         }
     });
 

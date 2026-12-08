@@ -16,6 +16,7 @@ struct LauncherCallbacks {
     std::function<void()> on_stop_session;
     std::function<bool()> is_session_running;
     std::function<std::string()> session_status_text;
+    std::function<std::string(const A3PerfConfig&)> on_inject_running;
 };
 
 class LauncherUI {
@@ -51,6 +52,9 @@ private:
 
     LauncherCallbacks callbacks_{};
     uint64_t last_cpu_sample_ms_ = 0;
+    uint64_t last_auto_inject_ms_ = 0;
+    uint32_t detected_arma_pid_ = 0;
+    bool auto_inject_enabled_ = true;
 };
 
 } // namespace a3perf

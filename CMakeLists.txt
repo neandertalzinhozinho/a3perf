@@ -68,6 +68,8 @@ add_library(a3perf_common STATIC
     src/common/src/culling_engine.cpp
     src/common/src/dyn_sim_engine.cpp
     src/common/src/spatial_offload.cpp
+    src/common/src/injector.cpp
+    src/common/src/main_thread_profiler.cpp
 )
 target_include_directories(a3perf_common PUBLIC
     "${CMAKE_SOURCE_DIR}/src/common/include"
@@ -164,3 +166,12 @@ add_test(NAME Phase6_DynSim_AutoVD COMMAND test_phase6_dynsim_autovd)
 add_executable(test_phase7_sqf_offload tests/test_phase7_sqf_offload.cpp)
 target_link_libraries(test_phase7_sqf_offload PRIVATE a3perf_common)
 add_test(NAME Phase7_SQF_Offload COMMAND test_phase7_sqf_offload)
+
+add_executable(test_injector tests/test_injector.cpp)
+target_link_libraries(test_injector PRIVATE a3perf_common)
+add_dependencies(test_injector a3perf_x64)
+add_test(NAME Phase8_External_Injector COMMAND test_injector)
+
+add_executable(test_main_thread_profiler tests/test_main_thread_profiler.cpp)
+target_link_libraries(test_main_thread_profiler PRIVATE a3perf_common)
+add_test(NAME Phase9_MainThread_Profiler COMMAND test_main_thread_profiler)

@@ -2,6 +2,7 @@
 
 #include "a3perf/config.hpp"
 #include "a3perf/ipc.hpp"
+#include "a3perf/main_thread_profiler.hpp"
 #include "a3perf/types.hpp"
 
 #include <atomic>
@@ -15,7 +16,7 @@ class OverlayUI {
 public:
     static OverlayUI& instance();
 
-    void configure(IpcChannel* ipc, const std::filesystem::path& config_path);
+    void configure(IpcChannel* ipc, const std::filesystem::path& config_path, MainThreadProfiler* profiler = nullptr);
     void set_config(const A3PerfConfig& cfg);
     A3PerfConfig get_config() const;
 
@@ -49,6 +50,7 @@ private:
     FrameTelemetry telemetry_{};
     CpuSnapshot cpu_{};
     IpcChannel* ipc_ = nullptr;
+    MainThreadProfiler* profiler_ = nullptr;
     std::filesystem::path config_path_;
     std::atomic<bool> visible_{false};
 };

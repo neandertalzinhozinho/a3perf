@@ -1,6 +1,7 @@
 #include "dx11_hook.hpp"
 #include "overlay_ui.hpp"
 
+#include "a3perf/cpu_telemetry.hpp"
 #include "a3perf/logger.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -34,9 +35,12 @@ void* g_target_present = nullptr;
 void* g_target_resize = nullptr;
 
 std::mutex g_dx_mutex;
+std::mutex g_ft_mutex;
+FrameTimeTracker g_present_tracker;
 std::atomic<bool> g_installed{false};
 std::atomic<bool> g_imgui_ready{false};
 std::atomic<uint64_t> g_present_count{0};
+std::atomic<uint32_t> g_present_tid{0};
 
 ID3D11Device* g_device = nullptr;
 ID3D11DeviceContext* g_context = nullptr;
@@ -118,6 +122,11 @@ void init_imgui_from_swapchain(IDXGISwapChain* swap_chain) {
 
 HRESULT __stdcall hooked_present(IDXGISwapChain* swap_chain, UINT sync_interval, UINT flags) {
     g_present_count.fetch_add(1, std::memory_order_relaxed);
+    g_present_tid.store(GetCurrentThreadId(), std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> ft_lk(g_ft_mutex);
+        g_present_tracker.tick();
+    }
 
     if (g_installed.load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lk(g_dx_mutex);
@@ -306,6 +315,21 @@ bool Dx11Hook::is_installed() const noexcept {
 
 uint64_t Dx11Hook::present_count() const noexcept {
     return g_present_count.load(std::memory_order_relaxed);
+}
+
+uint32_t Dx11Hook::present_thread_id() const noexcept {
+    return g_present_tid.load(std::memory_order_relaxed);
+}
+
+Dx11FrameStats Dx11Hook::frame_stats() const noexcept {
+    std::lock_guard<std::mutex> ft_lk(g_ft_mutex);
+    Dx11FrameStats s{};
+    s.last_ms = g_present_tracker.last_ms();
+    s.avg_ms = g_present_tracker.avg_ms();
+    s.p95_ms = g_present_tracker.p95_ms();
+    s.fps = g_present_tracker.fps();
+    s.frames = g_present_tracker.frame_count();
+    return s;
 }
 
 } // namespace a3perf

@@ -14,10 +14,11 @@ OverlayUI& OverlayUI::instance() {
     return inst;
 }
 
-void OverlayUI::configure(IpcChannel* ipc, const std::filesystem::path& config_path) {
+void OverlayUI::configure(IpcChannel* ipc, const std::filesystem::path& config_path, MainThreadProfiler* profiler) {
     std::lock_guard<std::mutex> lk(mutex_);
     ipc_ = ipc;
     config_path_ = config_path;
+    profiler_ = profiler;
 }
 
 void OverlayUI::set_config(const A3PerfConfig& cfg) {
@@ -234,6 +235,38 @@ void OverlayUI::render_imgui() {
                             i + 1,
                             hcs[i].active ? "CONECTADO" : "Offline",
                             hcs[i].pid, hcs[i].owner_id, hcs[i].fps, hcs[i].local_groups, hcs[i].local_units);
+            }
+            ImGui::EndTabItem();
+        }
+
+        if (ImGui::BeginTabItem("Profiler (Main Thread)")) {
+            MainThreadProfiler* prof = nullptr;
+            {
+                std::lock_guard<std::mutex> lk(mutex_);
+                prof = profiler_;
+            }
+            if (prof) {
+                const auto snap = prof->snapshot(8, 12);
+                ImGui::Text("Main Thread TID: %u  |  Amostras (40 Hz): %llu",
+                            snap.target_tid, static_cast<unsigned long long>(snap.total_samples));
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Resetar")) {
+                    prof->reset_samples();
+                }
+                ImGui::SeparatorText("Distribuicao por Modulo");
+                for (const auto& m : snap.top_modules) {
+                    char lbl[96];
+                    std::snprintf(lbl, sizeof(lbl), "%-28s %5.1f%% (%llu)",
+                                  m.module_name.c_str(), m.pct, static_cast<unsigned long long>(m.samples));
+                    ImGui::ProgressBar(m.pct / 100.0f, ImVec2(-1.0f, 16.0f), lbl);
+                }
+                ImGui::SeparatorText("Top Hotspots (RVA 64B)");
+                for (const auto& r : snap.top_rvas) {
+                    ImGui::Text("%5.1f%%  %s+0x%llX",
+                                r.pct, r.module_name.c_str(), static_cast<unsigned long long>(r.rva_bucket));
+                }
+            } else {
+                ImGui::TextDisabled("Profiler inativo.");
             }
             ImGui::EndTabItem();
         }

@@ -18,6 +18,11 @@ constexpr uint8_t kSigUpdateEntities[16] = {
     0x48, 0x8B, 0xF1, 0x0F, 0x29, 0x74, 0x24, 0x30
 };
 
+constexpr uint8_t kSigSqfVmExecute[16] = {
+    0x48, 0x8B, 0xC4, 0x44, 0x89, 0x40, 0x18, 0x48,
+    0x89, 0x48, 0x08, 0x55, 0x53, 0x41, 0x54, 0x48
+};
+
 constexpr uint8_t kSigCheckPausePrefix[7] = {
     0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x15
 };
@@ -47,6 +52,9 @@ Rv4SignatureReport verify_rv4_v222_image(const uint8_t* image_base, size_t image
 
     rep.prepare_render_ok = match_bytes(
         image_base, image_size, rv4_v222::kRvaPrepareRenderCell, kSigPrepareRender, sizeof(kSigPrepareRender));
+
+    rep.sqf_vm_ok = match_bytes(
+        image_base, image_size, rv4_v222::kRvaSqfVmExecute, kSigSqfVmExecute, sizeof(kSigSqfVmExecute));
 
     const bool upd_prolog = match_bytes(
         image_base, image_size, rv4_v222::kRvaUpdateEntities, kSigUpdateEntities, sizeof(kSigUpdateEntities));
@@ -85,6 +93,11 @@ void AdaptiveRv4Controller::reset(const SharedConfigPod& cfg) noexcept {
     adaptive_obj_dist_m_ = std::clamp(cfg.culling_max_dist_m, 350.0f, 4000.0f);
     adaptive_shadow_dist_m_ = std::clamp(cfg.engine_shadow_max_dist_m, 80.0f, 600.0f);
     active_sim_stride_ = 1;
+    cut_eval_active_ = false;
+    no_gain_rollback_ = false;
+    cut_eval_timer_sec_ = 0.0f;
+    cut_baseline_ms_ = 0.0f;
+    rollback_cooldown_sec_ = 0.0f;
     for (auto& slot : cell_cache_) {
         slot.tag = 0;
         slot.culled = false;
@@ -103,6 +116,8 @@ void AdaptiveRv4Controller::update_frame_budget(
         adaptive_obj_dist_m_ = max_obj;
         adaptive_shadow_dist_m_ = max_shd;
         active_sim_stride_ = 1;
+        cut_eval_active_ = false;
+        no_gain_rollback_ = false;
         return;
     }
 
@@ -114,6 +129,20 @@ void AdaptiveRv4Controller::update_frame_budget(
 
     const float target_fps = std::clamp(cfg.target_fps, 30.0f, 144.0f);
     const float target_ms = 1000.0f / target_fps;
+
+    // v0.5.1: If we are in No-Gain Rollback cooldown, smoothly restore visual distance & 1x stride
+    if (no_gain_rollback_) {
+        rollback_cooldown_sec_ -= clamped_dt;
+        adaptive_obj_dist_m_ = std::min(max_obj, adaptive_obj_dist_m_ + 140.0f * clamped_dt);
+        adaptive_shadow_dist_m_ = std::min(max_shd, adaptive_shadow_dist_m_ + 60.0f * clamped_dt);
+        active_sim_stride_ = 1;
+        if (rollback_cooldown_sec_ <= 0.0f) {
+            no_gain_rollback_ = false;
+            cut_eval_active_ = false;
+            cut_eval_timer_sec_ = 0.0f;
+        }
+        return;
+    }
 
     // 1. Slew-rate-limited adaptive object render cutoff (max 90 m/s shrink, 55 m/s recovery -> zero pop-in)
     if (avg_frame_ms > target_ms * 1.06f) {
@@ -141,6 +170,34 @@ void AdaptiveRv4Controller::update_frame_budget(
         } else if (active_sim_stride_ == 2 && avg_frame_ms < target_ms * 0.95f) {
             active_sim_stride_ = 1;
         }
+    }
+
+    // 3. v0.5.1 No-Gain Rollback detector: if cutting aggressively for 5s yielded < 1.0ms gain,
+    //    the bottleneck is SQF/AI rather than rendering -> restore visual quality cleanly!
+    const bool cutting_aggressively = (adaptive_obj_dist_m_ < max_obj * 0.80f) || (active_sim_stride_ >= 2);
+    if (cutting_aggressively) {
+        if (!cut_eval_active_) {
+            cut_eval_active_ = true;
+            cut_eval_timer_sec_ = 0.0f;
+            cut_baseline_ms_ = avg_frame_ms;
+        } else {
+            cut_eval_timer_sec_ += clamped_dt;
+            if (cut_eval_timer_sec_ >= 5.0f) {
+                const float gain_ms = cut_baseline_ms_ - avg_frame_ms;
+                if (gain_ms < 1.0f && avg_frame_ms > target_ms * 1.08f) {
+                    no_gain_rollback_ = true;
+                    rollback_cooldown_sec_ = 15.0f;
+                    active_sim_stride_ = 1;
+                } else {
+                    // Cutting is helping! Keep evaluating on a fresh 5s window.
+                    cut_eval_timer_sec_ = 0.0f;
+                    cut_baseline_ms_ = avg_frame_ms;
+                }
+            }
+        }
+    } else {
+        cut_eval_active_ = false;
+        cut_eval_timer_sec_ = 0.0f;
     }
 }
 

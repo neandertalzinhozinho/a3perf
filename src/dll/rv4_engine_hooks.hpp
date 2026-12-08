@@ -9,10 +9,11 @@
 namespace a3perf {
 
 struct Rv4HooksTelemetry {
-    uint8_t hooks_active_mask = 0; // bit0 = PrepareRenderCell, bit1 = UpdateEntities
+    uint8_t hooks_active_mask = 0; // bit0 = PrepareRenderCell, bit1 = UpdateEntities, bit2 = SqfVmTimer
     uint8_t active_sim_stride = 1;
     BenchmarkPhase bench_phase = BenchmarkPhase::Idle;
     bool bypass_optimizations = false;
+    bool no_gain_rollback = false;
 
     uint32_t cells_rendered = 0;
     uint32_t cells_culled = 0;
@@ -21,6 +22,10 @@ struct Rv4HooksTelemetry {
 
     float adaptive_obj_dist_m = 1400.0f;
     float adaptive_shadow_dist_m = 180.0f;
+
+    float sqf_ms_per_frame = 0.0f;
+    float sqf_peak_block_ms = 0.0f;
+    uint32_t sqf_calls_per_frame = 0;
 
     float bench_phase_remaining_s = 0.0f;
     float bench_off_avg_fps = 0.0f;

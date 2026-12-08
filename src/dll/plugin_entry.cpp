@@ -200,12 +200,11 @@ void set_high_res_timer(bool enable) {
     }
 }
 
-// OS-level CCX Thread Redistributor (v5 — Exclusive CCX1 L3 Cache Isolation + A/B Benchmark Bypass):
-// 1. Locks onto exact DX11 Present Thread ID as the authoritative RV4 Main Thread.
-// 2. When ccx1_isolate_secondary is active on 12-thread Ryzen (2 CCXs), steers all secondary engine/worker
-//    threads exclusively to CCX1 (mask 0xFC0 = T6..T11), dedicating 100% of CCX0 L3 cache to Main Thread T0!
-// 3. Re-applies immediately when mask/mode changes (e.g. F9 toggle or A/B Benchmark OFF <-> ON),
-//    and otherwise scans for new threads only once every 20s (zero steady-state overhead).
+// OS-level CCX Thread Redistributor (v6 — Verified Process+Thread CCX1 L3 Cache Isolation + A/B Benchmark Bypass):
+// 1. Always ensures ProcessAffinityMask includes all desired CPUs (fixes 0x3F process lock blocking 0xFC0!).
+// 2. Locks Main Thread (DX11 Present TID) onto CCX0 (T0-T5, ideal T0, ABOVE_NORMAL) and steers all secondary
+//    threads exclusively to CCX1 (0xFC0 = T6..T11), verifying SetThreadAffinityMask return value for every TID.
+// 3. During BenchmarkPhase::BaselineOff, restores full 0xFFF process+thread affinity and NORMAL priority.
 class ThreadRedistributor {
 public:
     void tick(bool enabled,
@@ -222,21 +221,47 @@ public:
             SetPriorityClass(GetCurrentProcess(), desired_prio_class);
         }
 
-        DWORD_PTR desired_mask = static_cast<DWORD_PTR>((1ULL << std::min(logical_cpus, 63u)) - 1ULL);
+        DWORD_PTR proc_mask = 0;
+        DWORD_PTR sys_mask = 0;
+        if (!GetProcessAffinityMask(GetCurrentProcess(), &proc_mask, &sys_mask) || sys_mask == 0) {
+            sys_mask = static_cast<DWORD_PTR>((1ULL << std::min(logical_cpus, 63u)) - 1ULL);
+            proc_mask = sys_mask;
+        }
+
+        DWORD_PTR desired_mask = sys_mask;
+        DWORD_PTR main_mask = sys_mask;
         uint32_t ideal_base = 2;
         uint32_t ideal_span = (logical_cpus > 2) ? (logical_cpus - 2) : 1;
 
         if (active_mode) {
             if (logical_cpus >= 12 && ccx1_isolate) {
-                desired_mask = static_cast<DWORD_PTR>(0x0FC0u); // CCX1 only: T6..T11
+                desired_mask = static_cast<DWORD_PTR>(0x0FC0u) & sys_mask; // CCX1 only: T6..T11
+                main_mask    = static_cast<DWORD_PTR>(0x003Fu) & sys_mask; // CCX0 only: T0..T5 (ideal T0)
                 ideal_base = 6;
                 ideal_span = 6;
             } else if (logical_cpus >= 12) {
-                desired_mask = static_cast<DWORD_PTR>(0x0FFCu); // T2..T11
+                desired_mask = static_cast<DWORD_PTR>(0x0FFCu) & sys_mask; // T2..T11
+                main_mask    = sys_mask;
                 ideal_base = 2;
                 ideal_span = 10;
             } else {
-                desired_mask = static_cast<DWORD_PTR>(((1ULL << logical_cpus) - 1ULL) & ~0x3ULL);
+                desired_mask = (sys_mask & ~static_cast<DWORD_PTR>(0x3u));
+                main_mask    = sys_mask;
+            }
+        }
+
+        // CRITICAL FIX (v0.5.1): If the process affinity was previously restricted (e.g. 0x3F),
+        // SetThreadAffinityMask(0xFC0) would fail with ERROR_INVALID_PARAMETER! Always widen process mask first.
+        const DWORD_PTR required_proc_mask = desired_mask | main_mask;
+        if ((proc_mask & required_proc_mask) != required_proc_mask) {
+            if (SetProcessAffinityMask(GetCurrentProcess(), sys_mask)) {
+                proc_mask = sys_mask;
+                configured_tids_.clear();
+                char pmsg[160];
+                std::snprintf(pmsg, sizeof(pmsg),
+                              "ThreadRedistributor v6: Widened ProcessAffinityMask -> 0x%llX (enabling CCX0+CCX1 steering)",
+                              static_cast<unsigned long long>(sys_mask));
+                Logger::instance().info("Redist", pmsg);
             }
         }
 
@@ -249,7 +274,7 @@ public:
             configured_tids_.clear();
             last_applied_mask_ = desired_mask;
             last_active_mode_ = active_mode;
-            last_main_tid_ = 0; // re-apply main thread priority for new mode
+            last_main_tid_ = 0; // re-apply main thread priority & affinity for new mode
         } else if (!periodic_scan_due && main_tid == last_main_tid_) {
             return;
         }
@@ -257,23 +282,29 @@ public:
         if (main_tid != last_main_tid_) {
             last_main_tid_ = main_tid;
             configured_tids_.insert(main_tid);
-            if (HANDLE hMain = OpenThread(THREAD_SET_INFORMATION | THREAD_SET_LIMITED_INFORMATION, FALSE, main_tid)) {
+            bool main_aff_ok = false;
+            if (HANDLE hMain = OpenThread(THREAD_SET_INFORMATION | THREAD_SET_LIMITED_INFORMATION | THREAD_QUERY_INFORMATION, FALSE, main_tid)) {
                 SetThreadPriority(hMain, active_mode ? THREAD_PRIORITY_ABOVE_NORMAL : THREAD_PRIORITY_NORMAL);
-                SetThreadIdealProcessor(hMain, 0);
+                main_aff_ok = (SetThreadAffinityMask(hMain, main_mask) != 0);
+                SetThreadIdealProcessor(hMain, active_mode ? 0 : MAXIMUM_PROCESSORS);
                 CloseHandle(hMain);
             }
-            char msg[192];
+            char msg[224];
             std::snprintf(msg, sizeof(msg),
-                          "ThreadRedistributor v5: Main Thread TID=%lu (%s on T0, secondary mask=0x%llX)",
+                          "ThreadRedistributor v6: Main Thread TID=%lu (%s, mask=0x%llX [%s], secMask=0x%llX, procMask=0x%llX)",
                           static_cast<unsigned long>(main_tid),
                           active_mode ? "ABOVE_NORMAL" : "STOCK_NORMAL",
-                          static_cast<unsigned long long>(desired_mask));
+                          static_cast<unsigned long long>(main_mask),
+                          main_aff_ok ? "OK" : "FAIL",
+                          static_cast<unsigned long long>(desired_mask),
+                          static_cast<unsigned long long>(proc_mask));
             Logger::instance().info("Redist", msg);
         } else {
             configured_tids_.insert(main_tid);
         }
 
         uint32_t newly_steered = 0;
+        uint32_t failed_steer = 0;
         HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
         if (snap != INVALID_HANDLE_VALUE) {
             THREADENTRY32 te{};
@@ -285,27 +316,31 @@ public:
                     if (configured_tids_.find(te.th32ThreadID) != configured_tids_.end()) continue;
 
                     if (HANDLE hSec = OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, FALSE, te.th32ThreadID)) {
-                        SetThreadAffinityMask(hSec, desired_mask);
-                        const DWORD ideal = active_mode
-                            ? static_cast<DWORD>(ideal_base + (next_ideal_idx_++ % ideal_span))
-                            : MAXIMUM_PROCESSORS;
-                        SetThreadIdealProcessor(hSec, ideal);
+                        if (SetThreadAffinityMask(hSec, desired_mask) != 0) {
+                            const DWORD ideal = active_mode
+                                ? static_cast<DWORD>(ideal_base + (next_ideal_idx_++ % ideal_span))
+                                : MAXIMUM_PROCESSORS;
+                            SetThreadIdealProcessor(hSec, ideal);
+                            configured_tids_.insert(te.th32ThreadID);
+                            ++newly_steered;
+                        } else {
+                            ++failed_steer;
+                        }
                         CloseHandle(hSec);
-                        configured_tids_.insert(te.th32ThreadID);
-                        ++newly_steered;
                     }
                 } while (Thread32Next(snap, &te));
             }
             CloseHandle(snap);
         }
 
-        if (newly_steered > 0) {
-            char msg[200];
+        if (newly_steered > 0 || failed_steer > 0) {
+            char msg[224];
             std::snprintf(msg, sizeof(msg),
-                          "ThreadRedistributor v5: Steered %u secondary thread(s) -> mask 0x%llX (%s, managed=%zu)",
+                          "ThreadRedistributor v6: Steered %u secondary thread(s) -> mask 0x%llX (%s, failed=%u, managed=%zu)",
                           newly_steered,
                           static_cast<unsigned long long>(desired_mask),
                           (desired_mask == 0x0FC0u) ? "CCX1-Exclusive" : (active_mode ? "T2..T11" : "Stock-All"),
+                          failed_steer,
                           configured_tids_.size());
             Logger::instance().info("Redist", msg);
         }
@@ -325,6 +360,7 @@ void populate_rv4_telemetry(FrameTelemetry& ft, const SharedConfigPod& cfg) {
     ft.active_sim_stride = rv4.active_sim_stride;
     ft.benchmark_phase = static_cast<uint8_t>(rv4.bench_phase);
     ft.ccx1_isolated = (cfg.enabled != 0 && !rv4.bypass_optimizations && cfg.ccx1_isolate_secondary != 0) ? 1 : 0;
+    ft.no_gain_rollback = rv4.no_gain_rollback ? 1 : 0;
 
     ft.cells_rendered = rv4.cells_rendered;
     ft.cells_culled = rv4.cells_culled;
@@ -333,6 +369,10 @@ void populate_rv4_telemetry(FrameTelemetry& ft, const SharedConfigPod& cfg) {
 
     ft.adaptive_obj_dist_m = rv4.adaptive_obj_dist_m;
     ft.adaptive_shadow_dist_m = rv4.adaptive_shadow_dist_m;
+
+    ft.sqf_ms_per_frame = rv4.sqf_ms_per_frame;
+    ft.sqf_peak_block_ms = rv4.sqf_peak_block_ms;
+    ft.sqf_calls_per_frame = rv4.sqf_calls_per_frame;
 
     ft.bench_phase_remaining_s = rv4.bench_phase_remaining_s;
     ft.bench_off_avg_fps = rv4.bench_off_avg_fps;
@@ -480,13 +520,15 @@ void standalone_monitor_loop() {
 
         // Periodic 10-second telemetry snapshot to log file for verification
         if ((tick_count % 20) == 0) {
-            char msg[320];
+            char msg[384];
             std::snprintf(msg, sizeof(msg),
-                          "[Standalone] FPS=%.1f Avg=%.2fms p95=%.2fms | Cells=%u(Culled=%u) Ent=%u(Throt=%u Stride=%ux ObjCut=%.0fm) | CPU=%.1f%% (T0=%.0f%% T2=%.0f%% T6=%.0f%% T8=%.0f%%)",
+                          "[Standalone] FPS=%.1f Avg=%.2fms p95=%.2fms | SQF=%.2fms(peak=%.2fms calls=%u) | Cells=%u(Cull=%u) Ent=%u(Throt=%u %ux Obj=%.0fm%s) | CPU=%.1f%% (T0=%.0f%% T2=%.0f%% T6=%.0f%% T8=%.0f%%)",
                           ft.fps, ft.avg_frame_time_ms, ft.p95_frame_time_ms,
+                          ft.sqf_ms_per_frame, ft.sqf_peak_block_ms, ft.sqf_calls_per_frame,
                           ft.cells_rendered, ft.cells_culled,
                           ft.entities_updated, ft.entities_throttled,
                           static_cast<unsigned>(ft.active_sim_stride), ft.adaptive_obj_dist_m,
+                          ft.no_gain_rollback ? " ROLLBACK" : "",
                           cpu.total_usage_pct,
                           cpu.core_usage_pct[0], cpu.core_usage_pct[2],
                           cpu.core_usage_pct[6], cpu.core_usage_pct[8]);

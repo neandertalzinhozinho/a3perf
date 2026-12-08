@@ -27,7 +27,7 @@ void copy_to_buf(const std::string& src, char* dst, size_t cap) {
 void LauncherUI::init(const std::filesystem::path& config_path, const std::wstring& ipc_name) {
     config_path_ = config_path;
     if (!config_.load_from_file(config_path_)) {
-        config_ = A3PerfConfig::from_preset(PresetId::MultiCoreHC);
+        config_ = A3PerfConfig::from_preset(PresetId::Balanced);
         // Auto-detect @CBA_A3 if present in Arma 3 Workshop
         const auto cba = std::filesystem::path(config_.arma3_path) / "!Workshop" / "@CBA_A3";
         if (std::filesystem::exists(cba)) {
@@ -117,7 +117,7 @@ void LauncherUI::render() {
     const bool session_running = callbacks_.is_session_running ? callbacks_.is_session_running() : false;
 
     // Header
-    ImGui::TextColored(ImVec4(0.95f, 0.67f, 0.20f, 1.0f), "A3PERF v0.5.0 MULTI-CORE COMMAND CENTER");
+    ImGui::TextColored(ImVec4(0.95f, 0.67f, 0.20f, 1.0f), "A3PERF v0.5.1 MULTI-CORE COMMAND CENTER");
     ImGui::SameLine(ImGui::GetWindowWidth() - 340.0f);
     ImGui::TextColored(client_online ? ImVec4(0.30f, 0.90f, 0.45f, 1.0f) : ImVec4(0.75f, 0.75f, 0.75f, 1.0f),
                        "Arma 3 DLL: %s", client_online ? "CONECTADA" : "Aguardando jogo");
@@ -316,11 +316,16 @@ void LauncherUI::render() {
                             role_to_string(client_ft_.role),
                             client_ft_.fps, client_ft_.avg_frame_time_ms, client_ft_.p95_frame_time_ms,
                             static_cast<unsigned>(client_ft_.rv4_hooks_active));
-                ImGui::Text("Celulas Render: %u (Culled: %u) | Entidades: %u (Throt: %u, Stride: %ux) | ObjCut: %.0fm",
+                ImGui::Text("Celulas Render: %u (Culled: %u) | Entidades: %u (Throt: %u, Stride: %ux) | ObjCut: %.0fm%s",
                             client_ft_.cells_rendered, client_ft_.cells_culled,
                             client_ft_.entities_updated, client_ft_.entities_throttled,
                             static_cast<unsigned>(client_ft_.active_sim_stride),
-                            client_ft_.adaptive_obj_dist_m);
+                            client_ft_.adaptive_obj_dist_m,
+                            client_ft_.no_gain_rollback ? " [Rollback SQF]" : "");
+                ImGui::Text("SQF VM MainThread: %.2f ms/frame | Pico Bloco: %.2f ms | Chamadas/frame: %u",
+                            client_ft_.sqf_ms_per_frame,
+                            client_ft_.sqf_peak_block_ms,
+                            client_ft_.sqf_calls_per_frame);
             } else {
                 ImGui::TextDisabled("Jogo offline - exibindo telemetria local da CPU.");
             }

@@ -112,12 +112,13 @@ int main() {
             std::fclose(fp);
 
             const auto rep = verify_rv4_v222_image(mapped.data(), mapped.size());
-            std::printf("[INFO] Real Arma3_x64.exe signature check: PrepareRender=%d UpdateEntities=%d GWorldRVA=0x%X\n",
+            std::printf("[INFO] Real Arma3_x64.exe signature check: PrepareRender=%d UpdateEntities=%d SqfVm=%d GWorldRVA=0x%X\n",
                         rep.prepare_render_ok ? 1 : 0,
                         rep.update_entities_ok ? 1 : 0,
+                        rep.sqf_vm_ok ? 1 : 0,
                         rep.resolved_gworld_rva);
-            if (!rep.prepare_render_ok || !rep.update_entities_ok) {
-                return fail("Real Arma3_x64.exe v2.22 did not match expected RV4 signatures");
+            if (!rep.prepare_render_ok || !rep.update_entities_ok || !rep.sqf_vm_ok) {
+                return fail("Real Arma3_x64.exe v2.22 did not match expected RV4+SQF signatures");
             }
         }
     }
@@ -195,6 +196,17 @@ int main() {
         if (ctrl.compute_array_stride(11, 650, cfg) != 4) {
             return fail("Bombardment burst shield did not engage instant 4x stride on 650-cloudlet spike");
         }
+
+        // v0.5.1 No-Gain Rollback test: simulate 6.5s of constant 25ms (40 FPS, SQF-bound) with zero frame-time improvement
+        ctrl.reset(cfg);
+        for (int i = 0; i < 260; ++i) {
+            ctrl.update_frame_budget(0.025f, 25.0f, cfg);
+        }
+        if (!ctrl.is_no_gain_rollback() || ctrl.active_sim_stride() != 1) {
+            return fail("No-Gain Rollback did not trigger when cutting yielded zero frame-time improvement");
+        }
+        std::printf("[INFO] No-Gain Rollback verified: rolled back to stride=%ux, obj_dist=%.0fm\n",
+                    static_cast<unsigned>(ctrl.active_sim_stride()), ctrl.adaptive_obj_dist_m());
     }
 
     // 4. AbBenchmarkController: 15s Baseline OFF -> 15s Active ON automatic benchmark

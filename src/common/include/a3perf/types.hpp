@@ -74,10 +74,12 @@ struct FrameTelemetry {
     ProcessRole role = ProcessRole::Unknown;
 
     // v0.5.0: Native RV4 Engine Hooks & CCX1 L3 Isolation telemetry
-    uint8_t rv4_hooks_active = 0;   // bit0 = PrepareRender (+0x13B9280), bit1 = UpdateEntities (+0x13B3580)
+    uint8_t rv4_hooks_active = 0;   // bit0 = PrepareRender, bit1 = UpdateEntities, bit2 = SqfVmTimer
     uint8_t active_sim_stride = 1;  // 1, 2, or 4
     uint8_t benchmark_phase = 0;    // BenchmarkPhase
     uint8_t ccx1_isolated = 0;      // 1 = 0xFC0 (T6..T11), 0 = 0xFFC (T2..T11)
+    uint8_t no_gain_rollback = 0;   // v0.5.1: 1 = visual cut rolled back (bottleneck is SQF/AI)
+    uint8_t pad_v051[3]{};
 
     uint32_t cells_rendered = 0;
     uint32_t cells_culled = 0;
@@ -86,6 +88,11 @@ struct FrameTelemetry {
 
     float adaptive_obj_dist_m = 1400.0f;
     float adaptive_shadow_dist_m = 180.0f;
+
+    // v0.5.1: Live SQF VM Main Thread instrumentation (+0x3603A0)
+    float sqf_ms_per_frame = 0.0f;
+    float sqf_peak_block_ms = 0.0f;
+    uint32_t sqf_calls_per_frame = 0;
 
     // v0.5.0: Automatic 30s A/B Benchmark (15s OFF -> 15s ON)
     float bench_phase_remaining_s = 0.0f;

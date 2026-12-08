@@ -14,6 +14,7 @@ namespace a3perf {
 namespace rv4_v222 {
 constexpr uint32_t kRvaPrepareRenderCell = 0x013B9280u;
 constexpr uint32_t kRvaUpdateEntities    = 0x013B3580u;
+constexpr uint32_t kRvaSqfVmExecute      = 0x003603A0u;
 constexpr uint32_t kRvaCheckPauseA       = 0x01A914C0u;
 constexpr uint32_t kRvaCheckPauseB       = 0x01A913F0u;
 constexpr uint32_t kRvaSubsys1970        = 0x00B4ED40u;
@@ -53,6 +54,7 @@ inline constexpr std::array<EntityArrayDesc, 14> kWorldEntityArrays = {{
 struct Rv4SignatureReport {
     bool prepare_render_ok = false;
     bool update_entities_ok = false;
+    bool sqf_vm_ok = false;
     uint32_t resolved_gworld_rva = 0;
 };
 
@@ -88,6 +90,7 @@ public:
     float adaptive_obj_dist_m() const noexcept { return adaptive_obj_dist_m_; }
     float adaptive_shadow_dist_m() const noexcept { return adaptive_shadow_dist_m_; }
     uint8_t active_sim_stride() const noexcept { return active_sim_stride_; }
+    bool is_no_gain_rollback() const noexcept { return no_gain_rollback_; }
 
 private:
     struct CellCacheSlot {
@@ -98,6 +101,14 @@ private:
     float adaptive_obj_dist_m_ = 1400.0f;
     float adaptive_shadow_dist_m_ = 180.0f;
     uint8_t active_sim_stride_ = 1;
+
+    // v0.5.1: No-Gain Rollback (restores visual quality when bottleneck is SQF/AI, not render)
+    bool cut_eval_active_ = false;
+    bool no_gain_rollback_ = false;
+    float cut_eval_timer_sec_ = 0.0f;
+    float cut_baseline_ms_ = 0.0f;
+    float rollback_cooldown_sec_ = 0.0f;
+
     std::array<CellCacheSlot, kHysteresisSlots> cell_cache_{};
 };
 

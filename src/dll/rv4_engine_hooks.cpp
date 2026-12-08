@@ -22,6 +22,7 @@ namespace {
 
 using FnPrepareRenderCell = void(__fastcall*)(void* scene, void* pass_ctx, void* grid_cell);
 using FnUpdateEntities    = void(__fastcall*)(void* world, void* focus_entity, float delta_t);
+using FnSqfVmExecute      = uintptr_t(__fastcall*)(void* a1, void* a2, uint32_t a3, void* a4);
 using FnCheckPause        = bool(__fastcall*)();
 using FnSubsys1970        = void(__fastcall*)(void* subsys, float delta_t, const Vec3* cam_pos);
 using FnSubsys1978        = void(__fastcall*)(void* subsys);
@@ -31,8 +32,10 @@ using VfnUpdateEntityC50  = void(__fastcall*)(void* entity, uint8_t is_focus, fl
 
 FnPrepareRenderCell g_orig_prepare_render = nullptr;
 FnUpdateEntities    g_orig_update_entities = nullptr;
+FnSqfVmExecute      g_orig_sqf_vm_execute = nullptr;
 void*               g_target_prepare_render = nullptr;
 void*               g_target_update_entities = nullptr;
+void*               g_target_sqf_vm_execute = nullptr;
 
 const uint8_t*      g_exe_base = nullptr;
 size_t              g_exe_size = 0;
@@ -56,6 +59,7 @@ AbBenchmarkController g_benchmark;
 std::atomic<float>  g_pub_obj_dist_m{1400.0f};
 std::atomic<float>  g_pub_shd_dist_m{180.0f};
 std::atomic<uint8_t> g_pub_sim_stride{1};
+std::atomic<bool>   g_pub_no_gain_rollback{false};
 
 // Per-frame accumulators (reset each Present) and published last-frame values
 std::atomic<uint32_t> g_acc_cells_rendered{0};
@@ -63,10 +67,47 @@ std::atomic<uint32_t> g_acc_cells_culled{0};
 std::atomic<uint32_t> g_acc_entities_updated{0};
 std::atomic<uint32_t> g_acc_entities_throttled{0};
 
+std::atomic<uint64_t> g_acc_sqf_qpc_ticks{0};
+std::atomic<uint64_t> g_acc_sqf_peak_ticks{0};
+std::atomic<uint32_t> g_acc_sqf_calls{0};
+double                g_qpc_to_ms = 0.0;
+
 std::atomic<uint32_t> g_last_cells_rendered{0};
 std::atomic<uint32_t> g_last_cells_culled{0};
 std::atomic<uint32_t> g_last_entities_updated{0};
 std::atomic<uint32_t> g_last_entities_throttled{0};
+
+std::atomic<float>    g_last_sqf_ms{0.0f};
+std::atomic<float>    g_last_sqf_peak_ms{0.0f};
+std::atomic<uint32_t> g_last_sqf_calls{0};
+
+thread_local uint32_t tl_sqf_depth = 0;
+
+uintptr_t __fastcall hooked_sqf_vm_execute(void* a1, void* a2, uint32_t a3, void* a4) {
+    g_acc_sqf_calls.fetch_add(1, std::memory_order_relaxed);
+    const uint32_t depth = tl_sqf_depth++;
+    LARGE_INTEGER t0{};
+    if (depth == 0) {
+        QueryPerformanceCounter(&t0);
+    }
+
+    const uintptr_t ret = g_orig_sqf_vm_execute(a1, a2, a3, a4);
+
+    --tl_sqf_depth;
+    if (depth == 0) {
+        LARGE_INTEGER t1{};
+        QueryPerformanceCounter(&t1);
+        const uint64_t dt = (t1.QuadPart > t0.QuadPart)
+            ? static_cast<uint64_t>(t1.QuadPart - t0.QuadPart)
+            : 0ull;
+        g_acc_sqf_qpc_ticks.fetch_add(dt, std::memory_order_relaxed);
+        uint64_t cur_peak = g_acc_sqf_peak_ticks.load(std::memory_order_relaxed);
+        while (dt > cur_peak &&
+               !g_acc_sqf_peak_ticks.compare_exchange_weak(cur_peak, dt, std::memory_order_relaxed)) {
+        }
+    }
+    return ret;
+}
 
 std::atomic<uint8_t> g_pub_bench_phase{0};
 std::atomic<float>   g_pub_bench_rem_s{0.0f};
@@ -436,11 +477,15 @@ uint8_t Rv4EngineHooks::install() {
     g_exe_size = static_cast<size_t>(mi.SizeOfImage);
 
     const Rv4SignatureReport sig = verify_rv4_v222_image(g_exe_base, g_exe_size);
-    if (!sig.prepare_render_ok && !sig.update_entities_ok) {
+    if (!sig.prepare_render_ok && !sig.update_entities_ok && !sig.sqf_vm_ok) {
         Logger::instance().warn("RV4Hooks",
             "Assinaturas RV4 v2.22 nao encontradas neste executavel - hooks nativos desativados com seguranca.");
         return 0;
     }
+
+    LARGE_INTEGER freq{};
+    QueryPerformanceFrequency(&freq);
+    g_qpc_to_ms = (freq.QuadPart > 0) ? (1000.0 / static_cast<double>(freq.QuadPart)) : 0.0;
 
     const MH_STATUS mh_init = MH_Initialize();
     if (mh_init != MH_OK && mh_init != MH_ERROR_ALREADY_INITIALIZED) {
@@ -483,6 +528,20 @@ uint8_t Rv4EngineHooks::install() {
         }
     }
 
+    if (sig.sqf_vm_ok) {
+        void* addr = const_cast<uint8_t*>(g_exe_base + rv4_v222::kRvaSqfVmExecute);
+        if (MH_CreateHook(addr, reinterpret_cast<void*>(&hooked_sqf_vm_execute),
+                          reinterpret_cast<void**>(&g_orig_sqf_vm_execute)) == MH_OK &&
+            MH_EnableHook(addr) == MH_OK) {
+            g_target_sqf_vm_execute = addr;
+            mask |= 0x04u;
+            Logger::instance().info("RV4Hooks",
+                "Instrumentacao SQF VM instalada em GameState::Execute (+0x3603A0)");
+        } else {
+            Logger::instance().warn("RV4Hooks", "Falha ao instalar instrumentacao SQF VM (+0x3603A0)");
+        }
+    }
+
     g_installed_mask.store(mask, std::memory_order_release);
     return mask;
 }
@@ -501,6 +560,11 @@ void Rv4EngineHooks::uninstall() {
         MH_DisableHook(g_target_update_entities);
         MH_RemoveHook(g_target_update_entities);
         g_target_update_entities = nullptr;
+    }
+    if (g_target_sqf_vm_execute) {
+        MH_DisableHook(g_target_sqf_vm_execute);
+        MH_RemoveHook(g_target_sqf_vm_execute);
+        g_target_sqf_vm_execute = nullptr;
     }
 }
 
@@ -525,6 +589,12 @@ void Rv4EngineHooks::on_present_frame(float last_frame_ms, float avg_frame_ms, u
     g_last_cells_culled.store(g_acc_cells_culled.exchange(0, std::memory_order_relaxed), std::memory_order_relaxed);
     g_last_entities_updated.store(g_acc_entities_updated.exchange(0, std::memory_order_relaxed), std::memory_order_relaxed);
     g_last_entities_throttled.store(g_acc_entities_throttled.exchange(0, std::memory_order_relaxed), std::memory_order_relaxed);
+
+    const uint64_t sqf_ticks = g_acc_sqf_qpc_ticks.exchange(0, std::memory_order_relaxed);
+    const uint64_t sqf_peak  = g_acc_sqf_peak_ticks.exchange(0, std::memory_order_relaxed);
+    g_last_sqf_calls.store(g_acc_sqf_calls.exchange(0, std::memory_order_relaxed), std::memory_order_relaxed);
+    g_last_sqf_ms.store(static_cast<float>(static_cast<double>(sqf_ticks) * g_qpc_to_ms), std::memory_order_relaxed);
+    g_last_sqf_peak_ms.store(static_cast<float>(static_cast<double>(sqf_peak) * g_qpc_to_ms), std::memory_order_relaxed);
 
     const SharedConfigPod cfg = read_cfg_lockfree();
 
@@ -565,6 +635,7 @@ void Rv4EngineHooks::on_present_frame(float last_frame_ms, float avg_frame_ms, u
     g_pub_obj_dist_m.store(g_adaptive.adaptive_obj_dist_m(), std::memory_order_relaxed);
     g_pub_shd_dist_m.store(g_adaptive.adaptive_shadow_dist_m(), std::memory_order_relaxed);
     g_pub_sim_stride.store(g_adaptive.active_sim_stride(), std::memory_order_relaxed);
+    g_pub_no_gain_rollback.store(g_adaptive.is_no_gain_rollback(), std::memory_order_relaxed);
 }
 
 Rv4HooksTelemetry Rv4EngineHooks::snapshot_telemetry() const noexcept {
@@ -573,6 +644,7 @@ Rv4HooksTelemetry Rv4EngineHooks::snapshot_telemetry() const noexcept {
     t.active_sim_stride = g_pub_sim_stride.load(std::memory_order_relaxed);
     t.bench_phase = static_cast<BenchmarkPhase>(g_pub_bench_phase.load(std::memory_order_relaxed));
     t.bypass_optimizations = g_bench_bypass.load(std::memory_order_relaxed);
+    t.no_gain_rollback = g_pub_no_gain_rollback.load(std::memory_order_relaxed);
 
     t.cells_rendered = g_last_cells_rendered.load(std::memory_order_relaxed);
     t.cells_culled = g_last_cells_culled.load(std::memory_order_relaxed);
@@ -581,6 +653,10 @@ Rv4HooksTelemetry Rv4EngineHooks::snapshot_telemetry() const noexcept {
 
     t.adaptive_obj_dist_m = g_pub_obj_dist_m.load(std::memory_order_relaxed);
     t.adaptive_shadow_dist_m = g_pub_shd_dist_m.load(std::memory_order_relaxed);
+
+    t.sqf_ms_per_frame = g_last_sqf_ms.load(std::memory_order_relaxed);
+    t.sqf_peak_block_ms = g_last_sqf_peak_ms.load(std::memory_order_relaxed);
+    t.sqf_calls_per_frame = g_last_sqf_calls.load(std::memory_order_relaxed);
 
     t.bench_phase_remaining_s = g_pub_bench_rem_s.load(std::memory_order_relaxed);
     t.bench_off_avg_fps = g_pub_bench_off_fps.load(std::memory_order_relaxed);

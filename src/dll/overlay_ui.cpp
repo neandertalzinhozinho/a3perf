@@ -104,7 +104,7 @@ void OverlayUI::render_imgui() {
 
     ImGui::SetNextWindowSize(ImVec2(620.0f, 560.0f), ImGuiCond_FirstUseEver);
     bool open = true;
-    if (!ImGui::Begin("A3Perf v0.5.0 - Multi-Core & RV4 Engine Control [F9]", &open, ImGuiWindowFlags_NoCollapse)) {
+    if (!ImGui::Begin("A3Perf v0.5.1 - Multi-Core & RV4 Engine Control [F9]", &open, ImGuiWindowFlags_NoCollapse)) {
         ImGui::End();
         if (!open) set_visible(false);
         return;
@@ -127,15 +127,22 @@ void OverlayUI::render_imgui() {
                 (cfg_local.pod.ccx1_isolate_secondary != 0) ? "SIM (0xFC0)" : "Misto (0xFFC)");
 
     ImGui::TextColored(
-        (rv4_live.hooks_active_mask == 3) ? ImVec4(0.32f, 0.95f, 0.48f, 1.0f) : ImVec4(0.95f, 0.72f, 0.25f, 1.0f),
-        "RV4 Hooks [0x%X]  |  Celulas: %u (Culled: %u)  |  Entidades: %u (Throt: %u, %ux)  |  ObjCut: %.0fm",
+        (rv4_live.hooks_active_mask == 7) ? ImVec4(0.32f, 0.95f, 0.48f, 1.0f) : ImVec4(0.95f, 0.72f, 0.25f, 1.0f),
+        "RV4 Hooks [0x%X]  |  Celulas: %u (Culled: %u)  |  Entidades: %u (Throt: %u, %ux)  |  ObjCut: %.0fm%s",
         static_cast<unsigned>(rv4_live.hooks_active_mask),
         rv4_live.cells_rendered,
         rv4_live.cells_culled,
         rv4_live.entities_updated,
         rv4_live.entities_throttled,
         static_cast<unsigned>(rv4_live.active_sim_stride),
-        rv4_live.adaptive_obj_dist_m);
+        rv4_live.adaptive_obj_dist_m,
+        rv4_live.no_gain_rollback ? " [Rollback SQF]" : "");
+    ImGui::TextColored(
+        (rv4_live.sqf_ms_per_frame > 6.0f) ? ImVec4(1.0f, 0.45f, 0.30f, 1.0f) : ImVec4(0.65f, 0.85f, 1.0f, 1.0f),
+        "SQF VM MainThread: %.2f ms/frame  |  Pico Bloco: %.2f ms  |  Chamadas/frame: %u",
+        rv4_live.sqf_ms_per_frame,
+        rv4_live.sqf_peak_block_ms,
+        rv4_live.sqf_calls_per_frame);
     ImGui::Separator();
 
     // Presets + 1-Click A/B Benchmark Bar

@@ -1,11 +1,14 @@
+param(
+    [string]$Version = "v0.5.0"
+)
 $ErrorActionPreference = "Stop"
 
 $root = "d:\PROJETOS\ARMA3PERFORMANCE"
 $build = Join-Path $root "build"
-$dist = Join-Path $root "dist"
+$dist = Join-Path $root ("builds\" + $Version)
 $modOut = Join-Path $dist "@a3perf"
 
-Write-Host "=== Packaging A3Perf Build 1 -> $dist ==="
+Write-Host "=== Packaging A3Perf $Version -> $dist ==="
 
 if (Test-Path $modOut) { Remove-Item -Recurse -Force $modOut }
 New-Item -ItemType Directory -Force -Path `
@@ -42,14 +45,16 @@ $presets = @{
         dynsim  = @{ enabled = $true; infantry_dist_m = 700; vehicle_dist_m = 1200; combat_grace_sec = 20 }
         auto_vd = @{ enabled = $true; target_fps = 65; min_view_distance = 650; max_view_distance = 2000; object_distance_ratio = 0.65 }
         hc      = @{ enabled = $true; count = 2; rebalance_interval_sec = 5; max_load_imbalance = 0.2; min_fps_threshold = 25; server_port = 2302 }
+        rv4_engine = @{ ccx1_isolate_secondary = $true; engine_culling_enabled = $true; engine_sim_lod_enabled = $true; engine_shadow_cull_enabled = $true; near_full_sim_dist_m = 160; shadow_max_dist_m = 130 }
     }
     "balanced.json" = @{
         preset = 1; enabled = $true; overlay_visible_on_start = $false; pin_client_to_ccx0 = $false
         worker_threads = 0; overlay_hotkey_vk = 120; apply_budget_ms = 0.5
-        culling = @{ enabled = $true; min_safe_dist_m = 120; max_dist_m = 1400; hysteresis_frames = 8; ray_step_m = 12 }
+        culling = @{ enabled = $true; min_safe_dist_m = 150; max_dist_m = 1400; hysteresis_frames = 8; ray_step_m = 12 }
         dynsim  = @{ enabled = $true; infantry_dist_m = 950; vehicle_dist_m = 1600; combat_grace_sec = 30 }
         auto_vd = @{ enabled = $true; target_fps = 60; min_view_distance = 800; max_view_distance = 2600; object_distance_ratio = 0.75 }
         hc      = @{ enabled = $true; count = 2; rebalance_interval_sec = 5; max_load_imbalance = 0.2; min_fps_threshold = 25; server_port = 2302 }
+        rv4_engine = @{ ccx1_isolate_secondary = $true; engine_culling_enabled = $true; engine_sim_lod_enabled = $true; engine_shadow_cull_enabled = $true; near_full_sim_dist_m = 200; shadow_max_dist_m = 180 }
     }
     "fidelity.json" = @{
         preset = 2; enabled = $true; overlay_visible_on_start = $false; pin_client_to_ccx0 = $false
@@ -58,14 +63,16 @@ $presets = @{
         dynsim  = @{ enabled = $true; infantry_dist_m = 1400; vehicle_dist_m = 2200; combat_grace_sec = 45 }
         auto_vd = @{ enabled = $false; target_fps = 50; min_view_distance = 1400; max_view_distance = 3800; object_distance_ratio = 0.85 }
         hc      = @{ enabled = $true; count = 2; rebalance_interval_sec = 5; max_load_imbalance = 0.2; min_fps_threshold = 25; server_port = 2302 }
+        rv4_engine = @{ ccx1_isolate_secondary = $true; engine_culling_enabled = $true; engine_sim_lod_enabled = $true; engine_shadow_cull_enabled = $false; near_full_sim_dist_m = 300; shadow_max_dist_m = 280 }
     }
     "multicore_hc.json" = @{
         preset = 3; enabled = $true; overlay_visible_on_start = $false; pin_client_to_ccx0 = $true
         worker_threads = 0; overlay_hotkey_vk = 120; apply_budget_ms = 0.5
-        culling = @{ enabled = $true; min_safe_dist_m = 130; max_dist_m = 1600; hysteresis_frames = 8; ray_step_m = 12 }
+        culling = @{ enabled = $true; min_safe_dist_m = 150; max_dist_m = 1600; hysteresis_frames = 8; ray_step_m = 12 }
         dynsim  = @{ enabled = $true; infantry_dist_m = 1100; vehicle_dist_m = 1800; combat_grace_sec = 35 }
         auto_vd = @{ enabled = $true; target_fps = 60; min_view_distance = 900; max_view_distance = 2800; object_distance_ratio = 0.78 }
         hc      = @{ enabled = $true; count = 2; rebalance_interval_sec = 4; max_load_imbalance = 0.15; min_fps_threshold = 28; server_port = 2302 }
+        rv4_engine = @{ ccx1_isolate_secondary = $true; engine_culling_enabled = $true; engine_sim_lod_enabled = $true; engine_shadow_cull_enabled = $true; near_full_sim_dist_m = 200; shadow_max_dist_m = 180 }
     }
 }
 

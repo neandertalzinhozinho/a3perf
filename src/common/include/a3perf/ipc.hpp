@@ -10,8 +10,8 @@
 namespace a3perf {
 
 constexpr uint32_t kIpcMagic = 0x41335046u; // 'A3PF'
-constexpr uint32_t kIpcVersion = 1u;
-constexpr const wchar_t* kDefaultIpcName = L"Local\\A3Perf_SharedState_v1";
+constexpr uint32_t kIpcVersion = 2u;
+constexpr const wchar_t* kDefaultIpcName = L"Local\\A3Perf_SharedState_v2";
 
 struct SharedHcSlot {
     uint32_t pid = 0;

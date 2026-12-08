@@ -26,6 +26,13 @@ enum class PresetId : uint8_t {
     Custom = 4
 };
 
+enum class BenchmarkPhase : uint8_t {
+    Idle = 0,
+    BaselineOff = 1, // 15s with A3Perf optimizations bypassed
+    ActiveOn = 2,    // 15s with A3Perf optimizations enabled
+    Completed = 3
+};
+
 struct Vec3 {
     float x = 0.0f;
     float y = 0.0f;
@@ -65,6 +72,27 @@ struct FrameTelemetry {
     float current_view_distance = 1600.0f;
     float current_object_distance = 1200.0f;
     ProcessRole role = ProcessRole::Unknown;
+
+    // v0.5.0: Native RV4 Engine Hooks & CCX1 L3 Isolation telemetry
+    uint8_t rv4_hooks_active = 0;   // bit0 = PrepareRender (+0x13B9280), bit1 = UpdateEntities (+0x13B3580)
+    uint8_t active_sim_stride = 1;  // 1, 2, or 4
+    uint8_t benchmark_phase = 0;    // BenchmarkPhase
+    uint8_t ccx1_isolated = 0;      // 1 = 0xFC0 (T6..T11), 0 = 0xFFC (T2..T11)
+
+    uint32_t cells_rendered = 0;
+    uint32_t cells_culled = 0;
+    uint32_t entities_updated = 0;
+    uint32_t entities_throttled = 0;
+
+    float adaptive_obj_dist_m = 1400.0f;
+    float adaptive_shadow_dist_m = 180.0f;
+
+    // v0.5.0: Automatic 30s A/B Benchmark (15s OFF -> 15s ON)
+    float bench_phase_remaining_s = 0.0f;
+    float bench_off_avg_fps = 0.0f;
+    float bench_off_p95_ms = 0.0f;
+    float bench_on_avg_fps = 0.0f;
+    float bench_on_p95_ms = 0.0f;
 };
 
 inline const char* role_to_string(ProcessRole r) noexcept {

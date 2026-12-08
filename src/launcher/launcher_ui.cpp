@@ -117,7 +117,7 @@ void LauncherUI::render() {
     const bool session_running = callbacks_.is_session_running ? callbacks_.is_session_running() : false;
 
     // Header
-    ImGui::TextColored(ImVec4(0.95f, 0.67f, 0.20f, 1.0f), "A3PERF MULTI-CORE COMMAND CENTER");
+    ImGui::TextColored(ImVec4(0.95f, 0.67f, 0.20f, 1.0f), "A3PERF v0.5.0 MULTI-CORE COMMAND CENTER");
     ImGui::SameLine(ImGui::GetWindowWidth() - 340.0f);
     ImGui::TextColored(client_online ? ImVec4(0.30f, 0.90f, 0.45f, 1.0f) : ImVec4(0.75f, 0.75f, 0.75f, 1.0f),
                        "Arma 3 DLL: %s", client_online ? "CONECTADA" : "Aguardando jogo");
@@ -202,23 +202,95 @@ void LauncherUI::render() {
         }
         if (active) ImGui::PopStyleColor();
     }
+
+    ImGui::SameLine();
+    const auto b_phase = static_cast<BenchmarkPhase>(client_ft_.benchmark_phase);
+    const bool b_running = client_online &&
+        (b_phase == BenchmarkPhase::BaselineOff || b_phase == BenchmarkPhase::ActiveOn);
+    ImGui::BeginDisabled(!client_online || b_running);
+    if (ImGui::Button("Benchmark A/B (30s)", ImVec2(165.0f, 26.0f))) {
+        config_.pod.benchmark_request_id += 1u;
+        if (config_.pod.benchmark_request_id == 0u) config_.pod.benchmark_request_id = 1u;
+        changed = true;
+        status_banner_ = "Benchmark A/B (15s OFF -> 15s ON) disparado no Arma 3!";
+    }
+    ImGui::EndDisabled();
+
+    if (b_running) {
+        ImGui::TextColored(ImVec4(1.0f, 0.80f, 0.25f, 1.0f),
+            "Benchmark A/B ativo no jogo: %s (%.1fs restantes)",
+            (b_phase == BenchmarkPhase::BaselineOff) ? "Fase 1/2 STOCK OFF" : "Fase 2/2 A3PERF ON",
+            client_ft_.bench_phase_remaining_s);
+    } else if (client_online && b_phase == BenchmarkPhase::Completed && client_ft_.bench_off_avg_fps > 0.1f) {
+        const float d_fps = client_ft_.bench_on_avg_fps - client_ft_.bench_off_avg_fps;
+        const float d_pct = (d_fps / client_ft_.bench_off_avg_fps) * 100.0f;
+        ImGui::TextColored(ImVec4(0.35f, 0.95f, 0.50f, 1.0f),
+            "Resultado A/B: OFF=%.1f FPS (p95 %.1fms) -> ON=%.1f FPS (p95 %.1fms) | Ganho: %+.1f FPS (%+.1f%%)",
+            client_ft_.bench_off_avg_fps, client_ft_.bench_off_p95_ms,
+            client_ft_.bench_on_avg_fps, client_ft_.bench_on_p95_ms,
+            d_fps, d_pct);
+    }
     ImGui::Separator();
 
     if (ImGui::BeginTabBar("LauncherTabs")) {
-        if (ImGui::BeginTabItem("Configuracoes & Workers")) {
+        if (ImGui::BeginTabItem("Configuracoes & Hooks RV4")) {
             bool master = config_.pod.enabled != 0;
             if (ImGui::Checkbox("Ativar Otimizacao A3Perf", &master)) {
                 config_.pod.enabled = master ? 1 : 0;
                 changed = true;
             }
             ImGui::SameLine();
+            bool ccx1_iso = config_.pod.ccx1_isolate_secondary != 0;
+            if (ImGui::Checkbox("Isolar Secundarias no CCX1 (T6-T11)", &ccx1_iso)) {
+                config_.pod.ccx1_isolate_secondary = ccx1_iso ? 1 : 0;
+                config_.pod.preset = static_cast<uint8_t>(PresetId::Custom);
+                changed = true;
+            }
+            ImGui::SameLine();
             bool pin_ccx0 = config_.pod.pin_client_to_ccx0 != 0;
-            if (ImGui::Checkbox("Fixar Cliente no CCX0 (Threads 0-5)", &pin_ccx0)) {
+            if (ImGui::Checkbox("Fixar Cliente CCX0 (Modo HC)", &pin_ccx0)) {
                 config_.pod.pin_client_to_ccx0 = pin_ccx0 ? 1 : 0;
                 changed = true;
             }
 
-            if (ImGui::SliderFloat("Budget Main Thread (ms/frame)", &config_.pod.apply_budget_ms, 0.15f, 2.0f, "%.2f ms")) {
+            if (ImGui::SliderFloat("FPS Alvo (60 FPS)", &config_.pod.target_fps, 30.0f, 120.0f, "%.0f FPS")) {
+                config_.pod.preset = static_cast<uint8_t>(PresetId::Custom);
+                changed = true;
+            }
+
+            ImGui::SeparatorText("Hooks Nativos RV4 v0.5 (Culling Visual & Anti-Bombardeio)");
+            bool eng_cull = config_.pod.engine_culling_enabled != 0;
+            if (ImGui::Checkbox("Culling Visual de Celulas (mantem 100% simulado)", &eng_cull)) {
+                config_.pod.engine_culling_enabled = eng_cull ? 1 : 0;
+                config_.pod.preset = static_cast<uint8_t>(PresetId::Custom);
+                changed = true;
+            }
+            ImGui::SameLine();
+            bool shd_cull = config_.pod.engine_shadow_cull_enabled != 0;
+            if (ImGui::Checkbox("Culling de Sombras Distantes", &shd_cull)) {
+                config_.pod.engine_shadow_cull_enabled = shd_cull ? 1 : 0;
+                config_.pod.preset = static_cast<uint8_t>(PresetId::Custom);
+                changed = true;
+            }
+            bool sim_lod = config_.pod.engine_sim_lod_enabled != 0;
+            if (ImGui::Checkbox("LOD Adaptativo de Entidades & Escudo Anti-Bombardeio", &sim_lod)) {
+                config_.pod.engine_sim_lod_enabled = sim_lod ? 1 : 0;
+                config_.pod.preset = static_cast<uint8_t>(PresetId::Custom);
+                changed = true;
+            }
+            if (ImGui::SliderFloat("Raio Seguro Minimo Visual (m)", &config_.pod.culling_min_safe_dist_m, 80.0f, 500.0f, "%.0f m")) {
+                config_.pod.preset = static_cast<uint8_t>(PresetId::Custom);
+                changed = true;
+            }
+            if (ImGui::SliderFloat("Distancia Maxima de Objetos (m)", &config_.pod.culling_max_dist_m, 450.0f, 3000.0f, "%.0f m")) {
+                config_.pod.preset = static_cast<uint8_t>(PresetId::Custom);
+                changed = true;
+            }
+            if (ImGui::SliderFloat("Distancia Maxima de Sombras (m)", &config_.pod.engine_shadow_max_dist_m, 80.0f, 450.0f, "%.0f m")) {
+                config_.pod.preset = static_cast<uint8_t>(PresetId::Custom);
+                changed = true;
+            }
+            if (ImGui::SliderFloat("Raio Full-Rate 1/1 Sim/Audio (m)", &config_.pod.engine_near_full_sim_dist_m, 80.0f, 600.0f, "%.0f m")) {
                 config_.pod.preset = static_cast<uint8_t>(PresetId::Custom);
                 changed = true;
             }
@@ -235,55 +307,20 @@ void LauncherUI::render() {
             if (ImGui::SliderFloat("FPS Minimo HC (gatilho de migracao)", &config_.pod.hc_min_fps_threshold, 15.0f, 45.0f, "%.0f FPS")) {
                 changed = true;
             }
-
-            ImGui::SeparatorText("Culling Local (Workers)");
-            bool cull = config_.pod.culling_enabled != 0;
-            if (ImGui::Checkbox("Ativar Culling de Unidades Ocultas", &cull)) {
-                config_.pod.culling_enabled = cull ? 1 : 0;
-                config_.pod.preset = static_cast<uint8_t>(PresetId::Custom);
-                changed = true;
-            }
-            if (ImGui::SliderFloat("Raio Seguro Minimo (m)", &config_.pod.culling_min_safe_dist_m, 40.0f, 400.0f, "%.0f m")) {
-                config_.pod.preset = static_cast<uint8_t>(PresetId::Custom);
-                changed = true;
-            }
-            if (ImGui::SliderFloat("Distancia Maxima Visivel (m)", &config_.pod.culling_max_dist_m, 500.0f, 3000.0f, "%.0f m")) {
-                config_.pod.preset = static_cast<uint8_t>(PresetId::Custom);
-                changed = true;
-            }
-
-            ImGui::SeparatorText("Simulacao Dinamica & Auto View Distance");
-            bool dynsim = config_.pod.dynsim_enabled != 0;
-            if (ImGui::Checkbox("Ativar Simulacao Dinamica em Lote", &dynsim)) {
-                config_.pod.dynsim_enabled = dynsim ? 1 : 0;
-                config_.pod.preset = static_cast<uint8_t>(PresetId::Custom);
-                changed = true;
-            }
-            bool autovd = config_.pod.auto_vd_enabled != 0;
-            if (ImGui::Checkbox("Ativar Auto View Distance", &autovd)) {
-                config_.pod.auto_vd_enabled = autovd ? 1 : 0;
-                config_.pod.preset = static_cast<uint8_t>(PresetId::Custom);
-                changed = true;
-            }
-            if (ImGui::SliderFloat("FPS Alvo", &config_.pod.target_fps, 30.0f, 120.0f, "%.0f FPS")) {
-                config_.pod.preset = static_cast<uint8_t>(PresetId::Custom);
-                changed = true;
-            }
-            if (ImGui::SliderFloat("View Distance Min (m)", &config_.pod.min_view_distance, 500.0f, 2000.0f, "%.0f m")) {
-                changed = true;
-            }
-            if (ImGui::SliderFloat("View Distance Max (m)", &config_.pod.max_view_distance, 1200.0f, 5000.0f, "%.0f m")) {
-                changed = true;
-            }
             ImGui::EndTabItem();
         }
 
         if (ImGui::BeginTabItem("Telemetria 12 Threads & Cluster HC")) {
             if (client_online) {
-                ImGui::Text("Jogo Ativo [%s] | FPS: %.1f | Frame Avg: %.2f ms (p95: %.2f ms) | Culled: %u/%u | VD: %.0fm",
+                ImGui::Text("Jogo Ativo [%s] | FPS: %.1f | Frame Avg: %.2f ms (p95: %.2f ms) | Hooks RV4: 0x%X",
                             role_to_string(client_ft_.role),
                             client_ft_.fps, client_ft_.avg_frame_time_ms, client_ft_.p95_frame_time_ms,
-                            client_ft_.units_culled, client_ft_.units_tracked, client_ft_.current_view_distance);
+                            static_cast<unsigned>(client_ft_.rv4_hooks_active));
+                ImGui::Text("Celulas Render: %u (Culled: %u) | Entidades: %u (Throt: %u, Stride: %ux) | ObjCut: %.0fm",
+                            client_ft_.cells_rendered, client_ft_.cells_culled,
+                            client_ft_.entities_updated, client_ft_.entities_throttled,
+                            static_cast<unsigned>(client_ft_.active_sim_stride),
+                            client_ft_.adaptive_obj_dist_m);
             } else {
                 ImGui::TextDisabled("Jogo offline - exibindo telemetria local da CPU.");
             }

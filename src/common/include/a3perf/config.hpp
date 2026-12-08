@@ -51,6 +51,15 @@ struct SharedConfigPod {
     float hc_min_fps_threshold = 25.0f;
     uint16_t server_port = 2302;
     uint16_t pad4 = 0;
+
+    // v0.5.0: Native RV4 Engine Hooks, CCX1 L3 Cache Isolation, & A/B Benchmark trigger
+    uint8_t ccx1_isolate_secondary = 1;  // 1 = steer secondary threads exclusively to CCX1 (0xFC0, T6..T11)
+    uint8_t engine_culling_enabled = 1;  // Hook Scene_ObjectListPrepareRender (+0x13B9280) - keeps 100% simulation
+    uint8_t engine_sim_lod_enabled = 1;  // Hook World_UpdateEntities (+0x13B3580) - bombardment & distant update LOD
+    uint8_t engine_shadow_cull_enabled = 1; // Cull distant grid cells in shadow cascade passes (passType >= 2)
+    float engine_near_full_sim_dist_m = 200.0f;
+    float engine_shadow_max_dist_m = 180.0f;
+    uint32_t benchmark_request_id = 0;   // Increment to trigger 30s A/B benchmark (15s OFF -> 15s ON)
 };
 
 struct A3PerfConfig {

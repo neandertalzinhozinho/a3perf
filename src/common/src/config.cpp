@@ -39,12 +39,18 @@ void A3PerfConfig::apply_preset(PresetId preset) {
             pod.hc_enabled = 1;
             pod.hc_count = 2;
             pod.pin_client_to_ccx0 = 1;
+            pod.ccx1_isolate_secondary = 1;
+            pod.engine_culling_enabled = 1;
+            pod.engine_sim_lod_enabled = 1;
+            pod.engine_shadow_cull_enabled = 1;
+            pod.engine_near_full_sim_dist_m = 160.0f;
+            pod.engine_shadow_max_dist_m = 130.0f;
             break;
 
         case PresetId::Balanced:
             pod.apply_budget_ms = 0.50f;
             pod.culling_enabled = 1;
-            pod.culling_min_safe_dist_m = 120.0f;
+            pod.culling_min_safe_dist_m = 150.0f;
             pod.culling_max_dist_m = 1400.0f;
             pod.culling_hysteresis_frames = 8;
             pod.culling_ray_step_m = 12.0f;
@@ -60,6 +66,12 @@ void A3PerfConfig::apply_preset(PresetId preset) {
             pod.hc_enabled = 1;
             pod.hc_count = 2;
             pod.pin_client_to_ccx0 = 0;
+            pod.ccx1_isolate_secondary = 1;
+            pod.engine_culling_enabled = 1;
+            pod.engine_sim_lod_enabled = 1;
+            pod.engine_shadow_cull_enabled = 1;
+            pod.engine_near_full_sim_dist_m = 200.0f;
+            pod.engine_shadow_max_dist_m = 180.0f;
             break;
 
         case PresetId::Fidelity:
@@ -81,12 +93,18 @@ void A3PerfConfig::apply_preset(PresetId preset) {
             pod.hc_enabled = 1;
             pod.hc_count = 2;
             pod.pin_client_to_ccx0 = 0;
+            pod.ccx1_isolate_secondary = 1;
+            pod.engine_culling_enabled = 1;
+            pod.engine_sim_lod_enabled = 1;
+            pod.engine_shadow_cull_enabled = 0;
+            pod.engine_near_full_sim_dist_m = 300.0f;
+            pod.engine_shadow_max_dist_m = 280.0f;
             break;
 
         case PresetId::MultiCoreHC:
             pod.apply_budget_ms = 0.50f;
             pod.culling_enabled = 1;
-            pod.culling_min_safe_dist_m = 130.0f;
+            pod.culling_min_safe_dist_m = 150.0f;
             pod.culling_max_dist_m = 1600.0f;
             pod.culling_hysteresis_frames = 8;
             pod.culling_ray_step_m = 12.0f;
@@ -105,6 +123,12 @@ void A3PerfConfig::apply_preset(PresetId preset) {
             pod.hc_max_load_imbalance = 0.15f;
             pod.hc_min_fps_threshold = 28.0f;
             pod.pin_client_to_ccx0 = 1;
+            pod.ccx1_isolate_secondary = 1;
+            pod.engine_culling_enabled = 1;
+            pod.engine_sim_lod_enabled = 1;
+            pod.engine_shadow_cull_enabled = 1;
+            pod.engine_near_full_sim_dist_m = 200.0f;
+            pod.engine_shadow_max_dist_m = 180.0f;
             break;
 
         case PresetId::Custom:
@@ -159,6 +183,15 @@ bool A3PerfConfig::save_to_file(const std::filesystem::path& path) const {
             {"max_load_imbalance", pod.hc_max_load_imbalance},
             {"min_fps_threshold", pod.hc_min_fps_threshold},
             {"server_port", pod.server_port}
+        };
+
+        j["rv4_engine"] = {
+            {"ccx1_isolate_secondary", pod.ccx1_isolate_secondary != 0},
+            {"engine_culling_enabled", pod.engine_culling_enabled != 0},
+            {"engine_sim_lod_enabled", pod.engine_sim_lod_enabled != 0},
+            {"engine_shadow_cull_enabled", pod.engine_shadow_cull_enabled != 0},
+            {"near_full_sim_dist_m", pod.engine_near_full_sim_dist_m},
+            {"shadow_max_dist_m", pod.engine_shadow_max_dist_m}
         };
 
         j["paths"] = {
@@ -226,6 +259,16 @@ bool A3PerfConfig::load_from_file(const std::filesystem::path& path) {
             pod.hc_max_load_imbalance = h.value("max_load_imbalance", pod.hc_max_load_imbalance);
             pod.hc_min_fps_threshold = h.value("min_fps_threshold", pod.hc_min_fps_threshold);
             pod.server_port = h.value("server_port", pod.server_port);
+        }
+
+        if (j.contains("rv4_engine")) {
+            const auto& r = j["rv4_engine"];
+            pod.ccx1_isolate_secondary = r.value("ccx1_isolate_secondary", pod.ccx1_isolate_secondary != 0) ? 1 : 0;
+            pod.engine_culling_enabled = r.value("engine_culling_enabled", pod.engine_culling_enabled != 0) ? 1 : 0;
+            pod.engine_sim_lod_enabled = r.value("engine_sim_lod_enabled", pod.engine_sim_lod_enabled != 0) ? 1 : 0;
+            pod.engine_shadow_cull_enabled = r.value("engine_shadow_cull_enabled", pod.engine_shadow_cull_enabled != 0) ? 1 : 0;
+            pod.engine_near_full_sim_dist_m = std::clamp(r.value("near_full_sim_dist_m", pod.engine_near_full_sim_dist_m), 50.0f, 1000.0f);
+            pod.engine_shadow_max_dist_m = std::clamp(r.value("shadow_max_dist_m", pod.engine_shadow_max_dist_m), 60.0f, 800.0f);
         }
 
         if (j.contains("paths")) {

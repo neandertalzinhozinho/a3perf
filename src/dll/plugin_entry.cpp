@@ -5,6 +5,7 @@
 #include "dynsim_runtime.hpp"
 #include "hc_runtime.hpp"
 #include "overlay_ui.hpp"
+#include "rv4_engine_hooks.hpp"
 #include "sqf_offload.hpp"
 
 #include "a3perf/config.hpp"
@@ -141,12 +142,13 @@ void ensure_core_init() {
     OverlayUI::instance().configure(&g_ipc, cfg_path, &g_profiler);
     OverlayUI::instance().set_config(g_config);
     OverlayUI::instance().set_visible(g_config.pod.overlay_visible_on_start != 0);
+    Rv4EngineHooks::instance().set_config(g_config.pod);
 
     // Open per-PID CSV telemetry file for empirical before/after benchmarking
     const auto csv_path = log_dir / ("a3perf_metrics_" + std::to_string(pid) + ".csv");
     g_csv_file.open(csv_path, std::ios::out | std::ios::trunc);
     if (g_csv_file.is_open()) {
-        g_csv_file << "elapsed_s,fps,avg_ms,p95_ms,cpu_total,T0,T1,T2,T3,T4,T5,T6,T7,T8,T9,T10,T11,main_tid,top_module,top_rva\n";
+        g_csv_file << "elapsed_s,fps,avg_ms,p95_ms,cpu_total,T0,T1,T2,T3,T4,T5,T6,T7,T8,T9,T10,T11,main_tid,cells_ren,cells_cull,ent_upd,ent_throt,stride,obj_dist_m,bench_phase,top_module,top_rva\n";
         g_csv_file.flush();
     }
     g_csv_start_tp = std::chrono::steady_clock::now();
@@ -156,7 +158,7 @@ void ensure_core_init() {
     uint64_t worker_mask = 0;
     const uint32_t cpus = g_cpu_telemetry.logical_cpu_count();
     if (cpus >= 12) {
-        worker_mask = 0x0FFCu; // threads 2..11
+        worker_mask = (g_config.pod.ccx1_isolate_secondary != 0) ? 0x0FC0u : 0x0FFCu;
     }
     g_workers.start(g_config.pod.worker_threads, worker_mask);
 
@@ -198,42 +200,78 @@ void set_high_res_timer(bool enable) {
     }
 }
 
-// OS-level CCX Thread Redistributor (v4 — Zero-Overhead Steady State):
+// OS-level CCX Thread Redistributor (v5 — Exclusive CCX1 L3 Cache Isolation + A/B Benchmark Bypass):
 // 1. Locks onto exact DX11 Present Thread ID as the authoritative RV4 Main Thread.
-// 2. Keeps arma3_x64.exe process at HIGH_PRIORITY_CLASS persistently.
-// 3. Sets RV4 Main Thread to ABOVE_NORMAL + IdealProcessor(0) (avoids starving GPU driver/audio).
-// 4. Scans for NEW threads only every 20s and applies affinity (0xFFC, T2..T11) + round-robin ideal CPU
-//    ONCE per TID (zero repeated kernel lock/affinity thrashing).
+// 2. When ccx1_isolate_secondary is active on 12-thread Ryzen (2 CCXs), steers all secondary engine/worker
+//    threads exclusively to CCX1 (mask 0xFC0 = T6..T11), dedicating 100% of CCX0 L3 cache to Main Thread T0!
+// 3. Re-applies immediately when mask/mode changes (e.g. F9 toggle or A/B Benchmark OFF <-> ON),
+//    and otherwise scans for new threads only once every 20s (zero steady-state overhead).
 class ThreadRedistributor {
 public:
-    void tick(bool enabled, uint32_t logical_cpus, uint32_t authoritative_main_tid) {
-        if (!enabled || logical_cpus < 6 || authoritative_main_tid == 0) return;
+    void tick(bool enabled,
+              bool ccx1_isolate,
+              bool bench_bypass,
+              uint32_t logical_cpus,
+              uint32_t authoritative_main_tid,
+              bool periodic_scan_due) {
+        if (logical_cpus < 6 || authoritative_main_tid == 0) return;
 
-        // Keep process priority at HIGH_PRIORITY_CLASS if engine resets it to Normal
-        if (GetPriorityClass(GetCurrentProcess()) != HIGH_PRIORITY_CLASS) {
-            SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+        const bool active_mode = enabled && !bench_bypass;
+        const DWORD desired_prio_class = active_mode ? HIGH_PRIORITY_CLASS : NORMAL_PRIORITY_CLASS;
+        if (GetPriorityClass(GetCurrentProcess()) != desired_prio_class) {
+            SetPriorityClass(GetCurrentProcess(), desired_prio_class);
+        }
+
+        DWORD_PTR desired_mask = static_cast<DWORD_PTR>((1ULL << std::min(logical_cpus, 63u)) - 1ULL);
+        uint32_t ideal_base = 2;
+        uint32_t ideal_span = (logical_cpus > 2) ? (logical_cpus - 2) : 1;
+
+        if (active_mode) {
+            if (logical_cpus >= 12 && ccx1_isolate) {
+                desired_mask = static_cast<DWORD_PTR>(0x0FC0u); // CCX1 only: T6..T11
+                ideal_base = 6;
+                ideal_span = 6;
+            } else if (logical_cpus >= 12) {
+                desired_mask = static_cast<DWORD_PTR>(0x0FFCu); // T2..T11
+                ideal_base = 2;
+                ideal_span = 10;
+            } else {
+                desired_mask = static_cast<DWORD_PTR>(((1ULL << logical_cpus) - 1ULL) & ~0x3ULL);
+            }
         }
 
         const DWORD my_pid = GetCurrentProcessId();
         const DWORD my_tid = GetCurrentThreadId();
         const DWORD main_tid = authoritative_main_tid;
 
+        const bool mode_changed = (desired_mask != last_applied_mask_) || (active_mode != last_active_mode_);
+        if (mode_changed) {
+            configured_tids_.clear();
+            last_applied_mask_ = desired_mask;
+            last_active_mode_ = active_mode;
+            last_main_tid_ = 0; // re-apply main thread priority for new mode
+        } else if (!periodic_scan_due && main_tid == last_main_tid_) {
+            return;
+        }
+
         if (main_tid != last_main_tid_) {
             last_main_tid_ = main_tid;
             configured_tids_.insert(main_tid);
             if (HANDLE hMain = OpenThread(THREAD_SET_INFORMATION | THREAD_SET_LIMITED_INFORMATION, FALSE, main_tid)) {
-                SetThreadPriority(hMain, THREAD_PRIORITY_ABOVE_NORMAL);
+                SetThreadPriority(hMain, active_mode ? THREAD_PRIORITY_ABOVE_NORMAL : THREAD_PRIORITY_NORMAL);
                 SetThreadIdealProcessor(hMain, 0);
                 CloseHandle(hMain);
             }
-            Logger::instance().info("Redist",
-                "ThreadRedistributor v4: Locked RV4 Main Thread (TID=" + std::to_string(main_tid) +
-                ", ABOVE_NORMAL on T0, process HIGH_PRIORITY_CLASS)");
+            char msg[192];
+            std::snprintf(msg, sizeof(msg),
+                          "ThreadRedistributor v5: Main Thread TID=%lu (%s on T0, secondary mask=0x%llX)",
+                          static_cast<unsigned long>(main_tid),
+                          active_mode ? "ABOVE_NORMAL" : "STOCK_NORMAL",
+                          static_cast<unsigned long long>(desired_mask));
+            Logger::instance().info("Redist", msg);
+        } else {
+            configured_tids_.insert(main_tid);
         }
-
-        const DWORD_PTR secondary_mask = (logical_cpus >= 12)
-            ? static_cast<DWORD_PTR>(0x0FFCu) // threads 2..11 (leaves T0-T1 clear for RV4 main thread)
-            : static_cast<DWORD_PTR>(((1ULL << logical_cpus) - 1ULL) & ~0x3ULL);
 
         uint32_t newly_steered = 0;
         HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
@@ -247,8 +285,10 @@ public:
                     if (configured_tids_.find(te.th32ThreadID) != configured_tids_.end()) continue;
 
                     if (HANDLE hSec = OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, FALSE, te.th32ThreadID)) {
-                        SetThreadAffinityMask(hSec, secondary_mask);
-                        const DWORD ideal = static_cast<DWORD>(2 + (next_ideal_idx_++ % (logical_cpus > 2 ? (logical_cpus - 2) : 1)));
+                        SetThreadAffinityMask(hSec, desired_mask);
+                        const DWORD ideal = active_mode
+                            ? static_cast<DWORD>(ideal_base + (next_ideal_idx_++ % ideal_span))
+                            : MAXIMUM_PROCESSORS;
                         SetThreadIdealProcessor(hSec, ideal);
                         CloseHandle(hSec);
                         configured_tids_.insert(te.th32ThreadID);
@@ -260,11 +300,12 @@ public:
         }
 
         if (newly_steered > 0) {
-            char msg[192];
+            char msg[200];
             std::snprintf(msg, sizeof(msg),
-                          "ThreadRedistributor v4: Steered %u new secondary thread(s) -> mask 0x%llX (total managed=%zu)",
+                          "ThreadRedistributor v5: Steered %u secondary thread(s) -> mask 0x%llX (%s, managed=%zu)",
                           newly_steered,
-                          static_cast<unsigned long long>(secondary_mask),
+                          static_cast<unsigned long long>(desired_mask),
+                          (desired_mask == 0x0FC0u) ? "CCX1-Exclusive" : (active_mode ? "T2..T11" : "Stock-All"),
                           configured_tids_.size());
             Logger::instance().info("Redist", msg);
         }
@@ -273,8 +314,32 @@ public:
 private:
     std::unordered_set<DWORD> configured_tids_;
     DWORD last_main_tid_ = 0;
+    DWORD_PTR last_applied_mask_ = 0;
+    bool last_active_mode_ = false;
     uint32_t next_ideal_idx_ = 0;
 };
+
+void populate_rv4_telemetry(FrameTelemetry& ft, const SharedConfigPod& cfg) {
+    const auto rv4 = Rv4EngineHooks::instance().snapshot_telemetry();
+    ft.rv4_hooks_active = rv4.hooks_active_mask;
+    ft.active_sim_stride = rv4.active_sim_stride;
+    ft.benchmark_phase = static_cast<uint8_t>(rv4.bench_phase);
+    ft.ccx1_isolated = (cfg.enabled != 0 && !rv4.bypass_optimizations && cfg.ccx1_isolate_secondary != 0) ? 1 : 0;
+
+    ft.cells_rendered = rv4.cells_rendered;
+    ft.cells_culled = rv4.cells_culled;
+    ft.entities_updated = rv4.entities_updated;
+    ft.entities_throttled = rv4.entities_throttled;
+
+    ft.adaptive_obj_dist_m = rv4.adaptive_obj_dist_m;
+    ft.adaptive_shadow_dist_m = rv4.adaptive_shadow_dist_m;
+
+    ft.bench_phase_remaining_s = rv4.bench_phase_remaining_s;
+    ft.bench_off_avg_fps = rv4.bench_off_avg_fps;
+    ft.bench_off_p95_ms = rv4.bench_off_p95_ms;
+    ft.bench_on_avg_fps = rv4.bench_on_avg_fps;
+    ft.bench_on_p95_ms = rv4.bench_on_p95_ms;
+}
 
 void write_csv_row(const FrameTelemetry& ft, const CpuSnapshot& cpu, uint32_t main_tid) {
     if (!g_csv_file.is_open()) return;
@@ -289,14 +354,18 @@ void write_csv_row(const FrameTelemetry& ft, const CpuSnapshot& cpu, uint32_t ma
                       static_cast<unsigned long long>(prof.top_rvas[0].rva_bucket));
     }
 
-    char line[512];
+    char line[640];
     std::snprintf(line, sizeof(line),
-                  "%.1f,%.1f,%.2f,%.2f,%.1f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%u,%s,%s\n",
+                  "%.1f,%.1f,%.2f,%.2f,%.1f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%u,%u,%u,%u,%u,%u,%.0f,%u,%s,%s\n",
                   elapsed, ft.fps, ft.avg_frame_time_ms, ft.p95_frame_time_ms, cpu.total_usage_pct,
                   cpu.core_usage_pct[0], cpu.core_usage_pct[1], cpu.core_usage_pct[2], cpu.core_usage_pct[3],
                   cpu.core_usage_pct[4], cpu.core_usage_pct[5], cpu.core_usage_pct[6], cpu.core_usage_pct[7],
                   cpu.core_usage_pct[8], cpu.core_usage_pct[9], cpu.core_usage_pct[10], cpu.core_usage_pct[11],
-                  main_tid, top_mod.c_str(), top_rva);
+                  main_tid,
+                  ft.cells_rendered, ft.cells_culled, ft.entities_updated, ft.entities_throttled,
+                  static_cast<unsigned>(ft.active_sim_stride), ft.adaptive_obj_dist_m,
+                  static_cast<unsigned>(ft.benchmark_phase),
+                  top_mod.c_str(), top_rva);
     g_csv_file << line;
     g_csv_file.flush();
 }
@@ -329,12 +398,16 @@ void log_profiler_summary() {
 void standalone_monitor_loop() {
     ensure_core_init();
 
-    if (is_gui_client_exe() && !Dx11Hook::instance().is_installed()) {
-        // Retry DX11 hook briefly if injected very early during Arma 3 boot
-        for (int attempt = 0; attempt < 20 && g_standalone_running.load(std::memory_order_acquire); ++attempt) {
-            if (Dx11Hook::instance().install()) break;
-            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    if (is_gui_client_exe()) {
+        if (!Dx11Hook::instance().is_installed()) {
+            // Retry DX11 hook briefly if injected very early during Arma 3 boot
+            for (int attempt = 0; attempt < 20 && g_standalone_running.load(std::memory_order_acquire); ++attempt) {
+                if (Dx11Hook::instance().install()) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            }
         }
+        // Install signature-verified native RV4 Visual Culling & Adaptive Sim LOD hooks
+        Rv4EngineHooks::instance().install();
     }
 
     ThreadRedistributor redist;
@@ -350,6 +423,7 @@ void standalone_monitor_loop() {
         if (g_ipc.read_config(incoming, g_last_cfg_seq)) {
             g_config.pod = incoming;
             OverlayUI::instance().set_config(g_config);
+            Rv4EngineHooks::instance().set_config(g_config.pod);
         }
 
         // Always lock profiler and redistributor to exact DX11 Present Thread ID
@@ -358,10 +432,16 @@ void standalone_monitor_loop() {
             g_profiler.set_target_tid(main_tid);
         }
 
-        // Run OS-level CCX Thread Redistributor v4 on startup (tick 2) and then only every 20s (zero overhead)
-        if (tick_count == 2 || (tick_count % 40) == 0) {
-            redist.tick(g_config.pod.enabled != 0, g_cpu_telemetry.logical_cpu_count(), main_tid);
-        }
+        // ThreadRedistributor v5 reacts immediately to mode/mask/benchmark transitions,
+        // and performs periodic thread discovery only once every 20s (40 ticks).
+        const bool periodic_scan = (tick_count == 2) || ((tick_count % 40) == 0);
+        redist.tick(
+            g_config.pod.enabled != 0,
+            g_config.pod.ccx1_isolate_secondary != 0,
+            Rv4EngineHooks::instance().is_benchmark_bypassing(),
+            g_cpu_telemetry.logical_cpu_count(),
+            main_tid,
+            periodic_scan);
 
         // Log profiler hotspot summary every 30 seconds (only when user enables Profiler in F9)
         if (g_profiler.is_running() && (tick_count % 60) == 0) {
@@ -383,6 +463,7 @@ void standalone_monitor_loop() {
         ft.p95_frame_time_ms = dx_stats.p95_ms;
         ft.fps = dx_stats.fps;
         ft.role = g_role;
+        populate_rv4_telemetry(ft, g_config.pod);
         g_last_ft = ft;
         g_last_cpu_total_pct = cpu.total_usage_pct;
 
@@ -399,13 +480,16 @@ void standalone_monitor_loop() {
 
         // Periodic 10-second telemetry snapshot to log file for verification
         if ((tick_count % 20) == 0) {
-            char msg[256];
+            char msg[320];
             std::snprintf(msg, sizeof(msg),
-                          "[Standalone] FPS=%.1f FrameAvg=%.2fms p95=%.2fms | CPU=%.1f%% (T0=%.0f%% T1=%.0f%% T6=%.0f%% T8=%.0f%% T10=%.0f%%)",
+                          "[Standalone] FPS=%.1f Avg=%.2fms p95=%.2fms | Cells=%u(Culled=%u) Ent=%u(Throt=%u Stride=%ux ObjCut=%.0fm) | CPU=%.1f%% (T0=%.0f%% T2=%.0f%% T6=%.0f%% T8=%.0f%%)",
                           ft.fps, ft.avg_frame_time_ms, ft.p95_frame_time_ms,
+                          ft.cells_rendered, ft.cells_culled,
+                          ft.entities_updated, ft.entities_throttled,
+                          static_cast<unsigned>(ft.active_sim_stride), ft.adaptive_obj_dist_m,
                           cpu.total_usage_pct,
-                          cpu.core_usage_pct[0], cpu.core_usage_pct[1],
-                          cpu.core_usage_pct[6], cpu.core_usage_pct[8], cpu.core_usage_pct[10]);
+                          cpu.core_usage_pct[0], cpu.core_usage_pct[2],
+                          cpu.core_usage_pct[6], cpu.core_usage_pct[8]);
             Logger::instance().info("Telemetry", msg);
         }
     }
@@ -427,6 +511,7 @@ void stop_standalone_runtime() {
     if (g_standalone_thread.joinable()) {
         g_standalone_thread.detach(); // Avoid loader-lock deadlock during DLL_PROCESS_DETACH
     }
+    Rv4EngineHooks::instance().uninstall();
     if (g_csv_file.is_open()) {
         g_csv_file.flush();
         g_csv_file.close();
@@ -540,6 +625,7 @@ void intercept::on_frame() {
         ft.current_view_distance = a3perf::g_dynsim_runtime.current_view_distance();
         ft.current_object_distance = a3perf::g_dynsim_runtime.current_object_distance();
         ft.role = a3perf::g_role;
+        a3perf::populate_rv4_telemetry(ft, a3perf::g_config.pod);
         a3perf::g_last_ft = ft;
         a3perf::g_last_cpu_total_pct = cpu.total_usage_pct;
 

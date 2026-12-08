@@ -1,5 +1,6 @@
 #include "dx11_hook.hpp"
 #include "overlay_ui.hpp"
+#include "rv4_engine_hooks.hpp"
 
 #include "a3perf/cpu_telemetry.hpp"
 #include "a3perf/logger.hpp"
@@ -129,11 +130,18 @@ void init_imgui_from_swapchain(IDXGISwapChain* swap_chain) {
 
 HRESULT __stdcall hooked_present(IDXGISwapChain* swap_chain, UINT sync_interval, UINT flags) {
     g_present_count.fetch_add(1, std::memory_order_relaxed);
-    g_present_tid.store(GetCurrentThreadId(), std::memory_order_relaxed);
+    const uint32_t cur_tid = GetCurrentThreadId();
+    g_present_tid.store(cur_tid, std::memory_order_relaxed);
+    float last_ms = 0.0f;
+    float avg_ms = 0.0f;
     {
         std::lock_guard<std::mutex> ft_lk(g_ft_mutex);
         g_present_tracker.tick();
+        last_ms = g_present_tracker.last_ms();
+        avg_ms = g_present_tracker.avg_ms();
     }
+
+    Rv4EngineHooks::instance().on_present_frame(last_ms, avg_ms, cur_tid);
 
     if (g_installed.load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lk(g_dx_mutex);
@@ -144,13 +152,43 @@ HRESULT __stdcall hooked_present(IDXGISwapChain* swap_chain, UINT sync_interval,
             if (!g_rtv) {
                 create_rtv(swap_chain);
             }
-            if (OverlayUI::instance().is_visible() && g_rtv && g_context) {
+            const auto rv4_tel = Rv4EngineHooks::instance().snapshot_telemetry();
+            const bool bench_hud = (rv4_tel.bench_phase == BenchmarkPhase::BaselineOff ||
+                                    rv4_tel.bench_phase == BenchmarkPhase::ActiveOn);
+            const bool menu_open = OverlayUI::instance().is_visible();
+
+            if ((menu_open || bench_hud) && g_rtv && g_context) {
                 ImGui_ImplDX11_NewFrame();
                 ImGui_ImplWin32_NewFrame();
                 ImGui::NewFrame();
 
-                ImGui::GetIO().MouseDrawCursor = true;
-                OverlayUI::instance().render_imgui();
+                ImGui::GetIO().MouseDrawCursor = menu_open;
+                if (menu_open) {
+                    OverlayUI::instance().render_imgui();
+                }
+                if (bench_hud && !menu_open) {
+                    ImGui::SetNextWindowPos(ImVec2(18.0f, 18.0f), ImGuiCond_Always);
+                    ImGui::SetNextWindowBgAlpha(0.82f);
+                    constexpr ImGuiWindowFlags hud_flags =
+                        ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                        ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
+                        ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoInputs;
+                    if (ImGui::Begin("##A3PerfBenchHUD", nullptr, hud_flags)) {
+                        if (rv4_tel.bench_phase == BenchmarkPhase::BaselineOff) {
+                            ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.25f, 1.0f),
+                                "[A3Perf Benchmark A/B] Fase 1/2 (STOCK OFF): %.1fs restantes  |  %.1f FPS",
+                                rv4_tel.bench_phase_remaining_s,
+                                (avg_ms > 0.1f) ? (1000.0f / avg_ms) : 0.0f);
+                        } else {
+                            ImGui::TextColored(ImVec4(0.30f, 0.95f, 0.45f, 1.0f),
+                                "[A3Perf Benchmark A/B] Fase 2/2 (A3PERF ON): %.1fs restantes  |  %.1f FPS (OFF=%.1f FPS)",
+                                rv4_tel.bench_phase_remaining_s,
+                                (avg_ms > 0.1f) ? (1000.0f / avg_ms) : 0.0f,
+                                rv4_tel.bench_off_avg_fps);
+                        }
+                    }
+                    ImGui::End();
+                }
 
                 ImGui::Render();
                 g_context->OMSetRenderTargets(1, &g_rtv, nullptr);

@@ -70,6 +70,7 @@ add_library(a3perf_common STATIC
     src/common/src/spatial_offload.cpp
     src/common/src/injector.cpp
     src/common/src/main_thread_profiler.cpp
+    src/common/src/rv4_controller.cpp
 )
 target_include_directories(a3perf_common PUBLIC
     "${CMAKE_SOURCE_DIR}/src/common/include"
@@ -87,6 +88,7 @@ add_library(a3perf_x64 SHARED
     src/dll/plugin_entry.cpp
     src/dll/dx11_hook.cpp
     src/dll/overlay_ui.cpp
+    src/dll/rv4_engine_hooks.cpp
     src/dll/hc_runtime.cpp
     src/dll/culling_runtime.cpp
     src/dll/dynsim_runtime.cpp
@@ -175,3 +177,7 @@ add_test(NAME Phase8_External_Injector COMMAND test_injector)
 add_executable(test_main_thread_profiler tests/test_main_thread_profiler.cpp)
 target_link_libraries(test_main_thread_profiler PRIVATE a3perf_common)
 add_test(NAME Phase9_MainThread_Profiler COMMAND test_main_thread_profiler)
+
+add_executable(test_rv4_hooks tests/test_rv4_hooks.cpp)
+target_link_libraries(test_rv4_hooks PRIVATE a3perf_common)
+add_test(NAME Phase10_RV4_Engine_Hooks COMMAND test_rv4_hooks)

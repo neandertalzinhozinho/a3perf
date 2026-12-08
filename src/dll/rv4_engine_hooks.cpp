@@ -1,0 +1,597 @@
+#include "rv4_engine_hooks.hpp"
+
+#include "a3perf/logger.hpp"
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <Windows.h>
+#include <Psapi.h>
+
+#include <MinHook.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <mutex>
+
+namespace a3perf {
+
+namespace {
+
+using FnPrepareRenderCell = void(__fastcall*)(void* scene, void* pass_ctx, void* grid_cell);
+using FnUpdateEntities    = void(__fastcall*)(void* world, void* focus_entity, float delta_t);
+using FnCheckPause        = bool(__fastcall*)();
+using FnSubsys1970        = void(__fastcall*)(void* subsys, float delta_t, const Vec3* cam_pos);
+using FnSubsys1978        = void(__fastcall*)(void* subsys);
+using VfnSoundListener48  = void(__fastcall*)(void* sound_scene, const Vec3* pos, const void* vel, const Vec3* dir, const Vec3* up);
+using VfnGetVisState1A8   = void*(__fastcall*)(void* entity);
+using VfnUpdateEntityC50  = void(__fastcall*)(void* entity, uint8_t is_focus, float delta_t);
+
+FnPrepareRenderCell g_orig_prepare_render = nullptr;
+FnUpdateEntities    g_orig_update_entities = nullptr;
+void*               g_target_prepare_render = nullptr;
+void*               g_target_update_entities = nullptr;
+
+const uint8_t*      g_exe_base = nullptr;
+size_t              g_exe_size = 0;
+FnCheckPause        g_fn_pause_a = nullptr;
+FnCheckPause        g_fn_pause_b = nullptr;
+FnSubsys1970        g_fn_subsys_1970 = nullptr;
+FnSubsys1978        g_fn_subsys_1978 = nullptr;
+
+std::mutex          g_hook_mutex;
+std::atomic<uint8_t> g_installed_mask{0};
+std::atomic<uint32_t> g_main_tid{0};
+std::atomic<uint32_t> g_frame_index{0};
+std::atomic<bool>   g_bench_bypass{false};
+
+// Seqlock-protected config copy so hooks never block on a mutex
+std::atomic<uint32_t> g_cfg_seq{0};
+SharedConfigPod     g_cfg_pod{};
+
+AdaptiveRv4Controller g_adaptive;
+AbBenchmarkController g_benchmark;
+std::atomic<float>  g_pub_obj_dist_m{1400.0f};
+std::atomic<float>  g_pub_shd_dist_m{180.0f};
+std::atomic<uint8_t> g_pub_sim_stride{1};
+
+// Per-frame accumulators (reset each Present) and published last-frame values
+std::atomic<uint32_t> g_acc_cells_rendered{0};
+std::atomic<uint32_t> g_acc_cells_culled{0};
+std::atomic<uint32_t> g_acc_entities_updated{0};
+std::atomic<uint32_t> g_acc_entities_throttled{0};
+
+std::atomic<uint32_t> g_last_cells_rendered{0};
+std::atomic<uint32_t> g_last_cells_culled{0};
+std::atomic<uint32_t> g_last_entities_updated{0};
+std::atomic<uint32_t> g_last_entities_throttled{0};
+
+std::atomic<uint8_t> g_pub_bench_phase{0};
+std::atomic<float>   g_pub_bench_rem_s{0.0f};
+std::atomic<float>   g_pub_bench_off_fps{0.0f};
+std::atomic<float>   g_pub_bench_off_p95{0.0f};
+std::atomic<float>   g_pub_bench_on_fps{0.0f};
+std::atomic<float>   g_pub_bench_on_p95{0.0f};
+
+SharedConfigPod read_cfg_lockfree() noexcept {
+    SharedConfigPod out{};
+    for (int retry = 0; retry < 8; ++retry) {
+        const uint32_t s0 = g_cfg_seq.load(std::memory_order_acquire);
+        if (s0 & 1u) continue;
+        out = g_cfg_pod;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const uint32_t s1 = g_cfg_seq.load(std::memory_order_relaxed);
+        if (s0 == s1) return out;
+    }
+    return out;
+}
+
+struct CellEvalInfoPod {
+    uint8_t pass_type;
+    float edge_dist_m;
+};
+
+// Pure POD + SEH helper: safely extracts camera position, pass type, and GridCell sphere distance.
+bool seh_extract_cell_info(const uint8_t* exe_base,
+                           const void* pass_ctx,
+                           const void* grid_cell,
+                           CellEvalInfoPod* out_info) noexcept {
+    if (!exe_base || !pass_ctx || !grid_cell || !out_info) return false;
+    __try {
+        const uintptr_t gworld = *reinterpret_cast<const uintptr_t*>(exe_base + rv4_v222::kRvaGWorld);
+        if (gworld < 0x10000u) return false;
+
+        const uintptr_t cam_frame = *reinterpret_cast<const uintptr_t*>(gworld + 0xDF0u);
+        if (cam_frame < 0x10000u) return false;
+
+        const uintptr_t inner_pass = *reinterpret_cast<const uintptr_t*>(pass_ctx);
+        if (inner_pass < 0x10000u) return false;
+
+        const uintptr_t cell_addr = reinterpret_cast<uintptr_t>(grid_cell);
+        const int32_t obj_count = *reinterpret_cast<const int32_t*>(cell_addr + 0x48u);
+        const int32_t grp_count = *reinterpret_cast<const int32_t*>(cell_addr + 0x60u);
+        if (obj_count <= 0 && grp_count <= 0) return false;
+
+        const Vec3 cam_pos = *reinterpret_cast<const Vec3*>(cam_frame + 0x2Cu);
+        const Vec3 cell_center = *reinterpret_cast<const Vec3*>(cell_addr + 0x20u);
+        const float cell_radius = *reinterpret_cast<const float*>(cell_addr + 0x2Cu);
+
+        if (!std::isfinite(cam_pos.x) || !std::isfinite(cam_pos.y) || !std::isfinite(cam_pos.z) ||
+            !std::isfinite(cell_center.x) || !std::isfinite(cell_center.y) || !std::isfinite(cell_center.z) ||
+            !std::isfinite(cell_radius) || cell_radius < 0.0f || cell_radius > 20000.0f) {
+            return false;
+        }
+
+        const float dx = cell_center.x - cam_pos.x;
+        const float dy = cell_center.y - cam_pos.y;
+        const float dz = cell_center.z - cam_pos.z;
+        const float center_dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+
+        out_info->pass_type = *reinterpret_cast<const uint8_t*>(inner_pass + 0x18u);
+        out_info->edge_dist_m = (center_dist > cell_radius) ? (center_dist - cell_radius) : 0.0f;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void __fastcall hooked_prepare_render_cell(void* scene, void* pass_ctx, void* grid_cell) {
+    if (g_bench_bypass.load(std::memory_order_relaxed)) {
+        g_acc_cells_rendered.fetch_add(1, std::memory_order_relaxed);
+        g_orig_prepare_render(scene, pass_ctx, grid_cell);
+        return;
+    }
+
+    const SharedConfigPod cfg = read_cfg_lockfree();
+    if (cfg.enabled == 0 || cfg.engine_culling_enabled == 0) {
+        g_acc_cells_rendered.fetch_add(1, std::memory_order_relaxed);
+        g_orig_prepare_render(scene, pass_ctx, grid_cell);
+        return;
+    }
+
+    CellEvalInfoPod info{};
+    if (!seh_extract_cell_info(g_exe_base, pass_ctx, grid_cell, &info)) {
+        g_orig_prepare_render(scene, pass_ctx, grid_cell);
+        return;
+    }
+
+    bool render = true;
+    const uint32_t cur_tid = GetCurrentThreadId();
+    const uint32_t main_tid = g_main_tid.load(std::memory_order_relaxed);
+    if (main_tid != 0 && cur_tid == main_tid) {
+        render = g_adaptive.should_render_cell(
+            reinterpret_cast<uintptr_t>(grid_cell), info.pass_type, info.edge_dist_m, cfg);
+    } else {
+        // Thread-safe fallback if an auxiliary worker ever invokes PrepareRenderCell
+        if (info.pass_type >= 2) {
+            render = (cfg.engine_shadow_cull_enabled == 0) ||
+                     (info.edge_dist_m <= g_pub_shd_dist_m.load(std::memory_order_relaxed));
+        } else {
+            const float safe_r = std::max(60.0f, cfg.culling_min_safe_dist_m);
+            render = (info.edge_dist_m <= safe_r) ||
+                     (info.edge_dist_m <= g_pub_obj_dist_m.load(std::memory_order_relaxed));
+        }
+    }
+
+    if (!render) {
+        g_acc_cells_culled.fetch_add(1, std::memory_order_relaxed);
+        return; // Skip draw-call submission; simulation & terrain remain 100% active!
+    }
+
+    g_acc_cells_rendered.fetch_add(1, std::memory_order_relaxed);
+    g_orig_prepare_render(scene, pass_ctx, grid_cell);
+}
+
+// Pure POD + SEH check: inspects entity array counts and decides if native passthrough is optimal.
+bool seh_inspect_world_arrays(const void* world,
+                              uint32_t* out_total_entities,
+                              bool* out_has_burst) noexcept {
+    if (!world || !out_total_entities || !out_has_burst) return false;
+    __try {
+        const uintptr_t w = reinterpret_cast<uintptr_t>(world);
+        uint32_t total = 0;
+        bool burst = false;
+        for (size_t a = 0; a < rv4_v222::kWorldEntityArrays.size(); ++a) {
+            const int32_t cnt = *reinterpret_cast<const int32_t*>(w + rv4_v222::kWorldEntityArrays[a].count_offset);
+            if (cnt < 0 || cnt > 200000) return false;
+            total += static_cast<uint32_t>(cnt);
+            if (!rv4_v222::kWorldEntityArrays[a].always_full_rate && cnt >= 220) {
+                burst = true;
+            }
+        }
+        *out_total_entities = total;
+        *out_has_burst = burst;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// Pure POD + SEH per-entity update helper so a single bad modded entity pointer cannot crash or abort the frame.
+void seh_process_single_entity(void* ent,
+                               const void* focus_entity,
+                               uintptr_t gworld_addr,
+                               const Vec3* cam_pos,
+                               float near_full_sq,
+                               uint8_t stride,
+                               uint32_t slot_hash,
+                               float delta_t,
+                               uint32_t* io_updated,
+                               uint32_t* io_throttled) noexcept {
+    if (!ent) return;
+    __try {
+        const uintptr_t e_addr = reinterpret_cast<uintptr_t>(ent);
+        const uint8_t flags_1cd = *reinterpret_cast<const uint8_t*>(e_addr + 0x1CDu);
+        if ((flags_1cd & 0x30u) != 0) {
+            return;
+        }
+
+        const uintptr_t vtbl = *reinterpret_cast<const uintptr_t*>(e_addr);
+        if (vtbl < 0x10000u) return;
+
+        auto vfn_get_vis = *reinterpret_cast<VfnGetVisState1A8 const*>(vtbl + 0x1A8u);
+        void* vis = vfn_get_vis(ent);
+
+        bool full_rate = (stride <= 1u) || (ent == focus_entity);
+        if (!full_rate && vis != nullptr) {
+            const Vec3 e_pos = *reinterpret_cast<const Vec3*>(reinterpret_cast<uintptr_t>(vis) + 0x2Cu);
+            const float dx = e_pos.x - cam_pos->x;
+            const float dy = e_pos.y - cam_pos->y;
+            const float dz = e_pos.z - cam_pos->z;
+            if ((dx * dx + dy * dy + dz * dz) <= near_full_sq) {
+                full_rate = true;
+            }
+        }
+
+        if (!full_rate && ((slot_hash % stride) != 0u)) {
+            ++(*io_throttled);
+            return;
+        }
+
+        const uintptr_t cur_gworld = *reinterpret_cast<const uintptr_t*>(gworld_addr);
+        bool allow_focus = true;
+        if (cur_gworld >= 0x10000u) {
+            const uint8_t b_2e63 = *reinterpret_cast<const uint8_t*>(cur_gworld + 0x2E63u);
+            const uintptr_t p_1828 = *reinterpret_cast<const uintptr_t*>(cur_gworld + 0x1828u);
+            allow_focus = (b_2e63 == 0u) || (p_1828 == 0u);
+        }
+        const uint8_t is_focus = (allow_focus && (ent == focus_entity)) ? 1u : 0u;
+        const float dt_eff = full_rate ? delta_t : std::min(0.10f, delta_t * static_cast<float>(stride));
+
+        const uintptr_t vtbl_after = *reinterpret_cast<const uintptr_t*>(e_addr);
+        auto vfn_upd_c50 = *reinterpret_cast<VfnUpdateEntityC50 const*>(vtbl_after + 0xC50u);
+        vfn_upd_c50(ent, is_focus, dt_eff);
+        ++(*io_updated);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        // Safely skip malformed entity
+    }
+}
+
+// Pure POD + SEH execution of World::UpdateEntities (0x1413B3580) with time-slicing & bombardment burst shield.
+// Returns false ONLY if pre-loop header pointers were unready (allowing clean fallback to original).
+bool seh_execute_throttled_update_entities(const uint8_t* exe_base,
+                                           void* world,
+                                           void* focus_entity,
+                                           float delta_t,
+                                           uint32_t frame_idx,
+                                           const SharedConfigPod* cfg,
+                                           uint32_t* out_updated,
+                                           uint32_t* out_throttled) noexcept {
+    if (!exe_base || !world || !cfg) return false;
+    __try {
+        void* sound_scene = *reinterpret_cast<void* const*>(exe_base + rv4_v222::kRvaGSoundScene);
+        const uintptr_t sound_gate = *reinterpret_cast<const uintptr_t*>(exe_base + rv4_v222::kRvaSoundGate);
+        if (!sound_scene || sound_gate == 0u) {
+            return true; // Native function exits immediately when GSoundScene or gate is null
+        }
+
+        const uintptr_t w = reinterpret_cast<uintptr_t>(world);
+        const uintptr_t cam_frame = *reinterpret_cast<const uintptr_t*>(w + 0xDF0u);
+        if (cam_frame < 0x10000u) {
+            return false; // Let native handle edge state
+        }
+
+        const Vec3* cam_up  = reinterpret_cast<const Vec3*>(cam_frame + 0x14u);
+        const Vec3* cam_dir = reinterpret_cast<const Vec3*>(cam_frame + 0x20u);
+        const Vec3* cam_pos = reinterpret_cast<const Vec3*>(cam_frame + 0x2Cu);
+        const void* cam_vel = reinterpret_cast<const void*>(cam_frame + 0x268u);
+
+        const uintptr_t ss_vtbl = *reinterpret_cast<const uintptr_t*>(sound_scene);
+        auto vfn_listener = *reinterpret_cast<VfnSoundListener48 const*>(ss_vtbl + 0x48u);
+        vfn_listener(sound_scene, cam_pos, cam_vel, cam_dir, cam_up);
+
+        const Vec3 cam_pos_val = *cam_pos;
+        const float near_r = std::max(50.0f, cfg->engine_near_full_sim_dist_m);
+        const float near_sq = near_r * near_r;
+        const uintptr_t gworld_global_addr = reinterpret_cast<uintptr_t>(exe_base + rv4_v222::kRvaGWorld);
+
+        bool pause_checked = false;
+        bool is_paused = false;
+
+        uint32_t updated = 0;
+        uint32_t throttled = 0;
+
+        for (size_t a = 0; a < rv4_v222::kWorldEntityArrays.size(); ++a) {
+            const auto& desc = rv4_v222::kWorldEntityArrays[a];
+            if (desc.pause_gated) {
+                if (!pause_checked) {
+                    pause_checked = true;
+                    const uint8_t flag_fd = *reinterpret_cast<const uint8_t*>(exe_base + rv4_v222::kRvaPauseFlag);
+                    is_paused = g_fn_pause_a() || g_fn_pause_b() || (flag_fd != 0u);
+                }
+                if (is_paused) {
+                    continue;
+                }
+            }
+
+            const int32_t count = *reinterpret_cast<const int32_t*>(w + desc.count_offset);
+            if (count <= 0) continue;
+
+            const uint8_t stride = g_adaptive.compute_array_stride(a, count, *cfg);
+            for (int32_t i = 0; i < count; ++i) {
+                // Re-read data pointer each iteration just like native assembly in case callback mutates array
+                void* const* arr = *reinterpret_cast<void* const* const*>(w + desc.ptr_offset);
+                if (!arr) break;
+                void* ent = arr[i];
+                const uint32_t slot_hash = static_cast<uint32_t>(i) + frame_idx;
+                seh_process_single_entity(
+                    ent, focus_entity, gworld_global_addr, &cam_pos_val,
+                    near_sq, stride, slot_hash, delta_t, &updated, &throttled);
+            }
+        }
+
+        if (void* sub1970 = *reinterpret_cast<void* const*>(w + 0x1970u)) {
+            g_fn_subsys_1970(sub1970, delta_t, cam_pos);
+        }
+        if (void* sub1978 = *reinterpret_cast<void* const*>(w + 0x1978u)) {
+            g_fn_subsys_1978(sub1978);
+        }
+
+        *out_updated = updated;
+        *out_throttled = throttled;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return true; // Avoid double-running if exception happened mid-frame
+    }
+}
+
+void __fastcall hooked_update_entities(void* world, void* focus_entity, float delta_t) {
+    if (g_bench_bypass.load(std::memory_order_relaxed)) {
+        uint32_t total = 0;
+        bool burst = false;
+        if (seh_inspect_world_arrays(world, &total, &burst)) {
+            g_acc_entities_updated.fetch_add(total, std::memory_order_relaxed);
+        }
+        g_orig_update_entities(world, focus_entity, delta_t);
+        return;
+    }
+
+    const SharedConfigPod cfg = read_cfg_lockfree();
+    if (cfg.enabled == 0 || cfg.engine_sim_lod_enabled == 0 ||
+        !std::isfinite(delta_t) || delta_t <= 0.0f || delta_t > 0.5f) {
+        uint32_t total = 0;
+        bool burst = false;
+        if (seh_inspect_world_arrays(world, &total, &burst)) {
+            g_acc_entities_updated.fetch_add(total, std::memory_order_relaxed);
+        }
+        g_orig_update_entities(world, focus_entity, delta_t);
+        return;
+    }
+
+    uint32_t total_entities = 0;
+    bool has_bombardment_burst = false;
+    if (!seh_inspect_world_arrays(world, &total_entities, &has_bombardment_burst)) {
+        g_orig_update_entities(world, focus_entity, delta_t);
+        return;
+    }
+
+    // Fast path: when cruising at target FPS (stride == 1) and no bombardment burst is active,
+    // execute 100% native function with zero wrapper overhead.
+    if (g_adaptive.active_sim_stride() <= 1 && !has_bombardment_burst) {
+        g_acc_entities_updated.fetch_add(total_entities, std::memory_order_relaxed);
+        g_orig_update_entities(world, focus_entity, delta_t);
+        return;
+    }
+
+    uint32_t updated = 0;
+    uint32_t throttled = 0;
+    const uint32_t fidx = g_frame_index.load(std::memory_order_relaxed);
+    if (!seh_execute_throttled_update_entities(
+            g_exe_base, world, focus_entity, delta_t, fidx, &cfg, &updated, &throttled)) {
+        g_orig_update_entities(world, focus_entity, delta_t);
+        return;
+    }
+
+    g_acc_entities_updated.fetch_add(updated, std::memory_order_relaxed);
+    g_acc_entities_throttled.fetch_add(throttled, std::memory_order_relaxed);
+}
+
+} // namespace
+
+Rv4EngineHooks& Rv4EngineHooks::instance() {
+    static Rv4EngineHooks inst;
+    return inst;
+}
+
+Rv4EngineHooks::~Rv4EngineHooks() {
+    uninstall();
+}
+
+uint8_t Rv4EngineHooks::install() {
+    std::lock_guard<std::mutex> lk(g_hook_mutex);
+    const uint8_t existing = g_installed_mask.load(std::memory_order_acquire);
+    if (existing != 0) return existing;
+
+    HMODULE hExe = GetModuleHandleW(nullptr);
+    if (!hExe) return 0;
+
+    MODULEINFO mi{};
+    if (!GetModuleInformation(GetCurrentProcess(), hExe, &mi, sizeof(mi))) {
+        return 0;
+    }
+
+    g_exe_base = reinterpret_cast<const uint8_t*>(mi.lpBaseOfDll);
+    g_exe_size = static_cast<size_t>(mi.SizeOfImage);
+
+    const Rv4SignatureReport sig = verify_rv4_v222_image(g_exe_base, g_exe_size);
+    if (!sig.prepare_render_ok && !sig.update_entities_ok) {
+        Logger::instance().warn("RV4Hooks",
+            "Assinaturas RV4 v2.22 nao encontradas neste executavel - hooks nativos desativados com seguranca.");
+        return 0;
+    }
+
+    const MH_STATUS mh_init = MH_Initialize();
+    if (mh_init != MH_OK && mh_init != MH_ERROR_ALREADY_INITIALIZED) {
+        Logger::instance().error("RV4Hooks", "Falha em MH_Initialize para hooks RV4");
+        return 0;
+    }
+
+    uint8_t mask = 0;
+
+    if (sig.prepare_render_ok) {
+        void* addr = const_cast<uint8_t*>(g_exe_base + rv4_v222::kRvaPrepareRenderCell);
+        if (MH_CreateHook(addr, reinterpret_cast<void*>(&hooked_prepare_render_cell),
+                          reinterpret_cast<void**>(&g_orig_prepare_render)) == MH_OK &&
+            MH_EnableHook(addr) == MH_OK) {
+            g_target_prepare_render = addr;
+            mask |= 0x01u;
+            Logger::instance().info("RV4Hooks",
+                "Hook Culling Visual Nativo instalado em Scene::ObjectListPrepareRender (+0x13B9280)");
+        } else {
+            Logger::instance().warn("RV4Hooks", "Falha ao instalar hook PrepareRenderCell (+0x13B9280)");
+        }
+    }
+
+    if (sig.update_entities_ok) {
+        g_fn_pause_a     = reinterpret_cast<FnCheckPause>(const_cast<uint8_t*>(g_exe_base + rv4_v222::kRvaCheckPauseA));
+        g_fn_pause_b     = reinterpret_cast<FnCheckPause>(const_cast<uint8_t*>(g_exe_base + rv4_v222::kRvaCheckPauseB));
+        g_fn_subsys_1970 = reinterpret_cast<FnSubsys1970>(const_cast<uint8_t*>(g_exe_base + rv4_v222::kRvaSubsys1970));
+        g_fn_subsys_1978 = reinterpret_cast<FnSubsys1978>(const_cast<uint8_t*>(g_exe_base + rv4_v222::kRvaSubsys1978));
+
+        void* addr = const_cast<uint8_t*>(g_exe_base + rv4_v222::kRvaUpdateEntities);
+        if (MH_CreateHook(addr, reinterpret_cast<void*>(&hooked_update_entities),
+                          reinterpret_cast<void**>(&g_orig_update_entities)) == MH_OK &&
+            MH_EnableHook(addr) == MH_OK) {
+            g_target_update_entities = addr;
+            mask |= 0x02u;
+            Logger::instance().info("RV4Hooks",
+                "Hook LOD Adaptativo & Anti-Bombardeio instalado em World::UpdateEntities (+0x13B3580)");
+        } else {
+            Logger::instance().warn("RV4Hooks", "Falha ao instalar hook UpdateEntities (+0x13B3580)");
+        }
+    }
+
+    g_installed_mask.store(mask, std::memory_order_release);
+    return mask;
+}
+
+void Rv4EngineHooks::uninstall() {
+    std::lock_guard<std::mutex> lk(g_hook_mutex);
+    if (g_installed_mask.exchange(0, std::memory_order_acq_rel) == 0) {
+        return;
+    }
+    if (g_target_prepare_render) {
+        MH_DisableHook(g_target_prepare_render);
+        MH_RemoveHook(g_target_prepare_render);
+        g_target_prepare_render = nullptr;
+    }
+    if (g_target_update_entities) {
+        MH_DisableHook(g_target_update_entities);
+        MH_RemoveHook(g_target_update_entities);
+        g_target_update_entities = nullptr;
+    }
+}
+
+uint8_t Rv4EngineHooks::active_mask() const noexcept {
+    return g_installed_mask.load(std::memory_order_acquire);
+}
+
+void Rv4EngineHooks::set_config(const SharedConfigPod& cfg) noexcept {
+    const uint32_t s = g_cfg_seq.load(std::memory_order_relaxed);
+    g_cfg_seq.store(s + 1u, std::memory_order_release);
+    g_cfg_pod = cfg;
+    std::atomic_thread_fence(std::memory_order_release);
+    g_cfg_seq.store(s + 2u, std::memory_order_release);
+}
+
+void Rv4EngineHooks::on_present_frame(float last_frame_ms, float avg_frame_ms, uint32_t main_tid) noexcept {
+    g_main_tid.store(main_tid, std::memory_order_relaxed);
+    g_frame_index.fetch_add(1, std::memory_order_relaxed);
+
+    // Publish and reset per-frame counters
+    g_last_cells_rendered.store(g_acc_cells_rendered.exchange(0, std::memory_order_relaxed), std::memory_order_relaxed);
+    g_last_cells_culled.store(g_acc_cells_culled.exchange(0, std::memory_order_relaxed), std::memory_order_relaxed);
+    g_last_entities_updated.store(g_acc_entities_updated.exchange(0, std::memory_order_relaxed), std::memory_order_relaxed);
+    g_last_entities_throttled.store(g_acc_entities_throttled.exchange(0, std::memory_order_relaxed), std::memory_order_relaxed);
+
+    const SharedConfigPod cfg = read_cfg_lockfree();
+
+    // Advance automatic 30s A/B Benchmark state machine if requested
+    g_benchmark.check_trigger(cfg.benchmark_request_id);
+    g_benchmark.on_frame_ms(last_frame_ms);
+
+    const bool bypass = g_benchmark.should_bypass_optimizations();
+    g_bench_bypass.store(bypass, std::memory_order_relaxed);
+
+    g_pub_bench_phase.store(static_cast<uint8_t>(g_benchmark.phase()), std::memory_order_relaxed);
+    g_pub_bench_rem_s.store(g_benchmark.phase_remaining_sec(), std::memory_order_relaxed);
+    g_pub_bench_off_fps.store(g_benchmark.off_avg_fps(), std::memory_order_relaxed);
+    g_pub_bench_off_p95.store(g_benchmark.off_p95_ms(), std::memory_order_relaxed);
+    g_pub_bench_on_fps.store(g_benchmark.on_avg_fps(), std::memory_order_relaxed);
+    g_pub_bench_on_p95.store(g_benchmark.on_p95_ms(), std::memory_order_relaxed);
+
+    if (g_benchmark.consume_completed_event()) {
+        const float off_fps = g_benchmark.off_avg_fps();
+        const float on_fps  = g_benchmark.on_avg_fps();
+        const float delta_fps = on_fps - off_fps;
+        const float pct = (off_fps > 0.1f) ? ((delta_fps / off_fps) * 100.0f) : 0.0f;
+        char msg[256];
+        std::snprintf(msg, sizeof(msg),
+                      "RESULTADO BENCHMARK A/B: OFF=%.1f FPS (p95 %.2fms) -> ON=%.1f FPS (p95 %.2fms) | Ganho: %+.1f FPS (%+.1f%%)",
+                      off_fps, g_benchmark.off_p95_ms(),
+                      on_fps, g_benchmark.on_p95_ms(),
+                      delta_fps, pct);
+        Logger::instance().info("Benchmark", msg);
+    }
+
+    // Update adaptive 60 FPS visual & simulation LOD thresholds
+    const float dt_sec = (std::isfinite(last_frame_ms) && last_frame_ms > 0.1f && last_frame_ms < 250.0f)
+        ? (last_frame_ms * 0.001f)
+        : 0.0166f;
+    g_adaptive.update_frame_budget(dt_sec, avg_frame_ms, cfg);
+
+    g_pub_obj_dist_m.store(g_adaptive.adaptive_obj_dist_m(), std::memory_order_relaxed);
+    g_pub_shd_dist_m.store(g_adaptive.adaptive_shadow_dist_m(), std::memory_order_relaxed);
+    g_pub_sim_stride.store(g_adaptive.active_sim_stride(), std::memory_order_relaxed);
+}
+
+Rv4HooksTelemetry Rv4EngineHooks::snapshot_telemetry() const noexcept {
+    Rv4HooksTelemetry t{};
+    t.hooks_active_mask = g_installed_mask.load(std::memory_order_relaxed);
+    t.active_sim_stride = g_pub_sim_stride.load(std::memory_order_relaxed);
+    t.bench_phase = static_cast<BenchmarkPhase>(g_pub_bench_phase.load(std::memory_order_relaxed));
+    t.bypass_optimizations = g_bench_bypass.load(std::memory_order_relaxed);
+
+    t.cells_rendered = g_last_cells_rendered.load(std::memory_order_relaxed);
+    t.cells_culled = g_last_cells_culled.load(std::memory_order_relaxed);
+    t.entities_updated = g_last_entities_updated.load(std::memory_order_relaxed);
+    t.entities_throttled = g_last_entities_throttled.load(std::memory_order_relaxed);
+
+    t.adaptive_obj_dist_m = g_pub_obj_dist_m.load(std::memory_order_relaxed);
+    t.adaptive_shadow_dist_m = g_pub_shd_dist_m.load(std::memory_order_relaxed);
+
+    t.bench_phase_remaining_s = g_pub_bench_rem_s.load(std::memory_order_relaxed);
+    t.bench_off_avg_fps = g_pub_bench_off_fps.load(std::memory_order_relaxed);
+    t.bench_off_p95_ms = g_pub_bench_off_p95.load(std::memory_order_relaxed);
+    t.bench_on_avg_fps = g_pub_bench_on_fps.load(std::memory_order_relaxed);
+    t.bench_on_p95_ms = g_pub_bench_on_p95.load(std::memory_order_relaxed);
+    return t;
+}
+
+bool Rv4EngineHooks::is_benchmark_bypassing() const noexcept {
+    return g_bench_bypass.load(std::memory_order_relaxed);
+}
+
+} // namespace a3perf

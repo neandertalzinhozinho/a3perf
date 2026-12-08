@@ -1,0 +1,285 @@
+#include "a3perf/rv4_controller.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+namespace a3perf {
+
+namespace {
+
+constexpr uint8_t kSigPrepareRender[16] = {
+    0x48, 0x8B, 0xC4, 0x4C, 0x89, 0x40, 0x18, 0x48,
+    0x89, 0x48, 0x08, 0x55, 0x53, 0x56, 0x57, 0x41
+};
+
+constexpr uint8_t kSigUpdateEntities[16] = {
+    0x40, 0x56, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x48,
+    0x48, 0x8B, 0xF1, 0x0F, 0x29, 0x74, 0x24, 0x30
+};
+
+constexpr uint8_t kSigCheckPausePrefix[7] = {
+    0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x15
+};
+
+constexpr uint8_t kSigSubsys1970[14] = {
+    0x48, 0x89, 0x5C, 0x24, 0x10, 0x57, 0x48,
+    0x83, 0xEC, 0x60, 0x48, 0x8B, 0x51, 0x48
+};
+
+constexpr uint8_t kSigSubsys1978[14] = {
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48,
+    0x8B, 0xD9, 0xE8, 0xD2, 0x01, 0x00, 0x00
+};
+
+bool match_bytes(const uint8_t* base, size_t image_size, uint32_t rva, const uint8_t* sig, size_t len) noexcept {
+    if (!base || static_cast<size_t>(rva) + len > image_size) return false;
+    return std::memcmp(base + rva, sig, len) == 0;
+}
+
+} // namespace
+
+Rv4SignatureReport verify_rv4_v222_image(const uint8_t* image_base, size_t image_size) noexcept {
+    Rv4SignatureReport rep{};
+    if (!image_base || image_size < 0x02560000u) {
+        return rep;
+    }
+
+    rep.prepare_render_ok = match_bytes(
+        image_base, image_size, rv4_v222::kRvaPrepareRenderCell, kSigPrepareRender, sizeof(kSigPrepareRender));
+
+    const bool upd_prolog = match_bytes(
+        image_base, image_size, rv4_v222::kRvaUpdateEntities, kSigUpdateEntities, sizeof(kSigUpdateEntities));
+    const bool pause_a = match_bytes(
+        image_base, image_size, rv4_v222::kRvaCheckPauseA, kSigCheckPausePrefix, sizeof(kSigCheckPausePrefix));
+    const bool pause_b = match_bytes(
+        image_base, image_size, rv4_v222::kRvaCheckPauseB, kSigCheckPausePrefix, sizeof(kSigCheckPausePrefix));
+    const bool sub_1970 = match_bytes(
+        image_base, image_size, rv4_v222::kRvaSubsys1970, kSigSubsys1970, sizeof(kSigSubsys1970));
+    const bool sub_1978 = match_bytes(
+        image_base, image_size, rv4_v222::kRvaSubsys1978, kSigSubsys1978, sizeof(kSigSubsys1978));
+
+    // Verify RIP-relative `mov rax, qword ptr [GWorld]` at kRvaUpdateEntities + 0xB0 (0x013B3630)
+    const uint32_t mov_gworld_rva = rv4_v222::kRvaUpdateEntities + 0xB0u;
+    bool gworld_ok = false;
+    if (static_cast<size_t>(mov_gworld_rva) + 7 <= image_size) {
+        const uint8_t* insn = image_base + mov_gworld_rva;
+        if (insn[0] == 0x48 && insn[1] == 0x8B && insn[2] == 0x05) {
+            int32_t disp = 0;
+            std::memcpy(&disp, insn + 3, sizeof(int32_t));
+            const int64_t target = static_cast<int64_t>(mov_gworld_rva) + 7 + static_cast<int64_t>(disp);
+            if (target > 0 && static_cast<uint64_t>(target) + 8 <= image_size) {
+                rep.resolved_gworld_rva = static_cast<uint32_t>(target);
+                gworld_ok = (rep.resolved_gworld_rva == rv4_v222::kRvaGWorld);
+            }
+        }
+    }
+
+    rep.update_entities_ok = upd_prolog && pause_a && pause_b && sub_1970 && sub_1978 && gworld_ok;
+    return rep;
+}
+
+AdaptiveRv4Controller::AdaptiveRv4Controller() noexcept = default;
+
+void AdaptiveRv4Controller::reset(const SharedConfigPod& cfg) noexcept {
+    adaptive_obj_dist_m_ = std::clamp(cfg.culling_max_dist_m, 350.0f, 4000.0f);
+    adaptive_shadow_dist_m_ = std::clamp(cfg.engine_shadow_max_dist_m, 80.0f, 600.0f);
+    active_sim_stride_ = 1;
+    for (auto& slot : cell_cache_) {
+        slot.tag = 0;
+        slot.culled = false;
+    }
+}
+
+void AdaptiveRv4Controller::update_frame_budget(
+    float dt_sec, float avg_frame_ms, const SharedConfigPod& cfg) noexcept {
+    const float clamped_dt = std::clamp(dt_sec, 0.001f, 0.25f);
+    const float min_obj = std::max(cfg.culling_min_safe_dist_m + 120.0f, 320.0f);
+    const float max_obj = std::max(min_obj, cfg.culling_max_dist_m);
+    const float max_shd = std::clamp(cfg.engine_shadow_max_dist_m, 80.0f, 600.0f);
+    const float min_shd = std::min(90.0f, max_shd);
+
+    if (cfg.enabled == 0) {
+        adaptive_obj_dist_m_ = max_obj;
+        adaptive_shadow_dist_m_ = max_shd;
+        active_sim_stride_ = 1;
+        return;
+    }
+
+    if (avg_frame_ms <= 0.1f || !std::isfinite(avg_frame_ms)) {
+        adaptive_obj_dist_m_ = std::clamp(adaptive_obj_dist_m_, min_obj, max_obj);
+        adaptive_shadow_dist_m_ = std::clamp(adaptive_shadow_dist_m_, min_shd, max_shd);
+        return;
+    }
+
+    const float target_fps = std::clamp(cfg.target_fps, 30.0f, 144.0f);
+    const float target_ms = 1000.0f / target_fps;
+
+    // 1. Slew-rate-limited adaptive object render cutoff (max 90 m/s shrink, 55 m/s recovery -> zero pop-in)
+    if (avg_frame_ms > target_ms * 1.06f) {
+        const float overload_ratio = std::min(2.0f, (avg_frame_ms - target_ms) / target_ms);
+        adaptive_obj_dist_m_ -= (35.0f + 55.0f * overload_ratio) * clamped_dt;
+        adaptive_shadow_dist_m_ -= (25.0f + 35.0f * overload_ratio) * clamped_dt;
+    } else if (avg_frame_ms < target_ms * 0.90f) {
+        adaptive_obj_dist_m_ += 55.0f * clamped_dt;
+        adaptive_shadow_dist_m_ += 30.0f * clamped_dt;
+    }
+
+    adaptive_obj_dist_m_ = std::clamp(adaptive_obj_dist_m_, min_obj, max_obj);
+    adaptive_shadow_dist_m_ = std::clamp(adaptive_shadow_dist_m_, min_shd, max_shd);
+
+    // 2. Hysteretic entity update stride (1x -> 2x -> 4x)
+    if (cfg.engine_sim_lod_enabled == 0) {
+        active_sim_stride_ = 1;
+    } else {
+        if (avg_frame_ms > target_ms * 1.45f) {
+            active_sim_stride_ = 4;
+        } else if (avg_frame_ms > target_ms * 1.08f && active_sim_stride_ < 2) {
+            active_sim_stride_ = 2;
+        } else if (active_sim_stride_ == 4 && avg_frame_ms < target_ms * 1.25f) {
+            active_sim_stride_ = 2;
+        } else if (active_sim_stride_ == 2 && avg_frame_ms < target_ms * 0.95f) {
+            active_sim_stride_ = 1;
+        }
+    }
+}
+
+bool AdaptiveRv4Controller::should_render_cell(
+    uintptr_t cell_ptr, uint8_t pass_type, float edge_dist_m, const SharedConfigPod& cfg) noexcept {
+    if (cfg.enabled == 0 || cfg.engine_culling_enabled == 0) {
+        return true;
+    }
+
+    if (!std::isfinite(edge_dist_m) || edge_dist_m <= 0.0f) {
+        return true;
+    }
+
+    // Shadow cascade passes (pass_type >= 2)
+    if (pass_type >= 2) {
+        if (cfg.engine_shadow_cull_enabled == 0) {
+            return true;
+        }
+        return edge_dist_m <= adaptive_shadow_dist_m_;
+    }
+
+    // Main camera & PiP passes: always preserve close combat radius
+    const float safe_radius = std::max(60.0f, cfg.culling_min_safe_dist_m);
+    if (edge_dist_m <= safe_radius) {
+        return true;
+    }
+
+    const size_t idx = static_cast<size_t>((cell_ptr >> 6) ^ (cell_ptr >> 18)) & (kHysteresisSlots - 1);
+    auto& slot = cell_cache_[idx];
+
+    bool cull = false;
+    if (slot.tag == cell_ptr) {
+        if (slot.culled) {
+            // Stay culled until cell enters inside (cutoff - band)
+            cull = (edge_dist_m > std::max(safe_radius, adaptive_obj_dist_m_ - kHysteresisBandM));
+        } else {
+            // Stay visible until cell exceeds (cutoff + band)
+            cull = (edge_dist_m > adaptive_obj_dist_m_ + kHysteresisBandM);
+        }
+    } else {
+        cull = (edge_dist_m > adaptive_obj_dist_m_);
+        slot.tag = cell_ptr;
+    }
+    slot.culled = cull;
+    return !cull;
+}
+
+uint8_t AdaptiveRv4Controller::compute_array_stride(
+    size_t array_idx, int32_t array_count, const SharedConfigPod& cfg) const noexcept {
+    if (cfg.enabled == 0 || cfg.engine_sim_lod_enabled == 0) {
+        return 1;
+    }
+    if (array_idx < rv4_v222::kWorldEntityArrays.size() &&
+        rv4_v222::kWorldEntityArrays[array_idx].always_full_rate) {
+        return 1;
+    }
+
+    uint8_t stride = active_sim_stride_;
+    // Instant Frame-0 Bombardment / Explosion Cloudlet Burst Shield
+    if (array_count >= 500 && stride < 4) {
+        stride = 4;
+    } else if (array_count >= 220 && stride < 2) {
+        stride = 2;
+    }
+    return stride;
+}
+
+void AbBenchmarkController::check_trigger(uint32_t request_id) noexcept {
+    if (request_id != 0 && request_id != last_request_id_) {
+        last_request_id_ = request_id;
+        start_now();
+    } else if (last_request_id_ == 0) {
+        last_request_id_ = request_id;
+    }
+}
+
+void AbBenchmarkController::start_now() noexcept {
+    phase_ = BenchmarkPhase::BaselineOff;
+    phase_elapsed_sec_ = 0.0f;
+    completed_event_pending_ = false;
+    current_samples_ms_.clear();
+    current_samples_ms_.reserve(2048);
+    off_avg_fps_ = 0.0f;
+    off_p95_ms_ = 0.0f;
+    on_avg_fps_ = 0.0f;
+    on_p95_ms_ = 0.0f;
+}
+
+void AbBenchmarkController::on_frame_ms(float frame_ms) noexcept {
+    if (!is_running()) return;
+    if (!std::isfinite(frame_ms) || frame_ms <= 0.1f || frame_ms > 250.0f) return;
+
+    phase_elapsed_sec_ += frame_ms * 0.001f;
+    if (phase_elapsed_sec_ >= kWarmupDiscardSec) {
+        current_samples_ms_.push_back(frame_ms);
+    }
+
+    if (phase_elapsed_sec_ >= kPhaseDurationSec) {
+        if (phase_ == BenchmarkPhase::BaselineOff) {
+            compute_stats(current_samples_ms_, off_avg_fps_, off_p95_ms_);
+            current_samples_ms_.clear();
+            phase_elapsed_sec_ = 0.0f;
+            phase_ = BenchmarkPhase::ActiveOn;
+        } else if (phase_ == BenchmarkPhase::ActiveOn) {
+            compute_stats(current_samples_ms_, on_avg_fps_, on_p95_ms_);
+            current_samples_ms_.clear();
+            phase_elapsed_sec_ = 0.0f;
+            phase_ = BenchmarkPhase::Completed;
+            completed_event_pending_ = true;
+        }
+    }
+}
+
+float AbBenchmarkController::phase_remaining_sec() const noexcept {
+    if (!is_running()) return 0.0f;
+    return std::max(0.0f, kPhaseDurationSec - phase_elapsed_sec_);
+}
+
+bool AbBenchmarkController::consume_completed_event() noexcept {
+    if (!completed_event_pending_) return false;
+    completed_event_pending_ = false;
+    return true;
+}
+
+void AbBenchmarkController::compute_stats(
+    std::vector<float>& samples_ms, float& out_fps, float& out_p95_ms) noexcept {
+    if (samples_ms.empty()) {
+        out_fps = 0.0f;
+        out_p95_ms = 0.0f;
+        return;
+    }
+    double sum = 0.0;
+    for (float v : samples_ms) sum += static_cast<double>(v);
+    const float avg_ms = static_cast<float>(sum / static_cast<double>(samples_ms.size()));
+    out_fps = (avg_ms > 0.01f) ? (1000.0f / avg_ms) : 0.0f;
+
+    std::sort(samples_ms.begin(), samples_ms.end());
+    const size_t idx95 = std::min(samples_ms.size() - 1, (samples_ms.size() * 95) / 100);
+    out_p95_ms = samples_ms[idx95];
+}
+
+} // namespace a3perf

@@ -1,4 +1,5 @@
 #include "overlay_ui.hpp"
+#include "rv4_engine_hooks.hpp"
 
 #include "a3perf/logger.hpp"
 
@@ -38,6 +39,7 @@ void OverlayUI::update_telemetry(const FrameTelemetry& ft, const CpuSnapshot& cp
 }
 
 void OverlayUI::sync_config_locked() {
+    Rv4EngineHooks::instance().set_config(config_.pod);
     if (ipc_ && ipc_->is_open()) {
         ipc_->publish_config(config_.pod);
     }
@@ -100,9 +102,9 @@ void OverlayUI::render_imgui() {
         ipc_ptr = ipc_;
     }
 
-    ImGui::SetNextWindowSize(ImVec2(560.0f, 470.0f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(620.0f, 560.0f), ImGuiCond_FirstUseEver);
     bool open = true;
-    if (!ImGui::Begin("A3Perf Multi-Core Control [F9]", &open, ImGuiWindowFlags_NoCollapse)) {
+    if (!ImGui::Begin("A3Perf v0.5.0 - Multi-Core & RV4 Engine Control [F9]", &open, ImGuiWindowFlags_NoCollapse)) {
         ImGui::End();
         if (!open) set_visible(false);
         return;
@@ -111,25 +113,32 @@ void OverlayUI::render_imgui() {
         set_visible(false);
     }
 
+    // Read fresh per-frame RV4 counters directly for zero-lag UI feedback
+    const auto rv4_live = Rv4EngineHooks::instance().snapshot_telemetry();
+
     bool changed = false;
 
     // Status Header
-    ImGui::Text("Modo: %s  |  FPS: %.1f  |  Frame: %.2f ms (p95: %.2f ms)  |  CPU: %.1f%%",
-                role_to_string(ft_local.role),
+    ImGui::Text("FPS: %.1f  |  Frame: %.2f ms (p95: %.2f ms)  |  CPU: %.1f%%  |  CCX1 Isolado: %s",
                 ft_local.fps,
                 ft_local.avg_frame_time_ms,
                 ft_local.p95_frame_time_ms,
-                cpu_local.total_usage_pct);
-    ImGui::Text("Budget Aplicacao: %.3f / %.2f ms  |  Culled: %u/%u  |  VD: %.0fm / Obj: %.0fm",
-                ft_local.apply_budget_used_ms,
-                cfg_local.pod.apply_budget_ms,
-                ft_local.units_culled,
-                ft_local.units_tracked,
-                ft_local.current_view_distance,
-                ft_local.current_object_distance);
+                cpu_local.total_usage_pct,
+                (cfg_local.pod.ccx1_isolate_secondary != 0) ? "SIM (0xFC0)" : "Misto (0xFFC)");
+
+    ImGui::TextColored(
+        (rv4_live.hooks_active_mask == 3) ? ImVec4(0.32f, 0.95f, 0.48f, 1.0f) : ImVec4(0.95f, 0.72f, 0.25f, 1.0f),
+        "RV4 Hooks [0x%X]  |  Celulas: %u (Culled: %u)  |  Entidades: %u (Throt: %u, %ux)  |  ObjCut: %.0fm",
+        static_cast<unsigned>(rv4_live.hooks_active_mask),
+        rv4_live.cells_rendered,
+        rv4_live.cells_culled,
+        rv4_live.entities_updated,
+        rv4_live.entities_throttled,
+        static_cast<unsigned>(rv4_live.active_sim_stride),
+        rv4_live.adaptive_obj_dist_m);
     ImGui::Separator();
 
-    // Presets Bar
+    // Presets + 1-Click A/B Benchmark Bar
     ImGui::Text("Presets:");
     ImGui::SameLine();
     const struct { const char* label; PresetId id; } preset_btns[] = {
@@ -148,54 +157,91 @@ void OverlayUI::render_imgui() {
         }
         if (active) ImGui::PopStyleColor();
     }
+
+    ImGui::SameLine();
+    const bool bench_running = (rv4_live.bench_phase == BenchmarkPhase::BaselineOff ||
+                                rv4_live.bench_phase == BenchmarkPhase::ActiveOn);
+    ImGui::BeginDisabled(bench_running);
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.16f, 0.50f, 0.30f, 1.0f));
+    if (ImGui::Button("Benchmark A/B (30s)")) {
+        cfg_local.pod.benchmark_request_id += 1u;
+        if (cfg_local.pod.benchmark_request_id == 0u) cfg_local.pod.benchmark_request_id = 1u;
+        changed = true;
+    }
+    ImGui::PopStyleColor();
+    ImGui::EndDisabled();
+
+    if (bench_running) {
+        ImGui::TextColored(ImVec4(1.0f, 0.80f, 0.25f, 1.0f),
+            ">> Benchmark A/B em andamento: %s (%.1fs restantes) - pode fechar o F9 durante o teste!",
+            (rv4_live.bench_phase == BenchmarkPhase::BaselineOff) ? "Fase 1/2 STOCK OFF" : "Fase 2/2 A3PERF ON",
+            rv4_live.bench_phase_remaining_s);
+    } else if (rv4_live.bench_phase == BenchmarkPhase::Completed && rv4_live.bench_off_avg_fps > 0.1f) {
+        const float d_fps = rv4_live.bench_on_avg_fps - rv4_live.bench_off_avg_fps;
+        const float d_pct = (d_fps / rv4_live.bench_off_avg_fps) * 100.0f;
+        ImGui::TextColored(ImVec4(0.35f, 0.95f, 0.50f, 1.0f),
+            "Ultimo Benchmark A/B: OFF=%.1f FPS (p95 %.1fms) -> ON=%.1f FPS (p95 %.1fms)  |  Ganho: %+.1f FPS (%+.1f%%)",
+            rv4_live.bench_off_avg_fps, rv4_live.bench_off_p95_ms,
+            rv4_live.bench_on_avg_fps, rv4_live.bench_on_p95_ms,
+            d_fps, d_pct);
+    }
     ImGui::Separator();
 
     if (ImGui::BeginTabBar("A3PerfTabs")) {
-        if (ImGui::BeginTabItem("Otimizadores")) {
+        if (ImGui::BeginTabItem("Otimizadores (v0.5)")) {
             bool master = cfg_local.pod.enabled != 0;
             if (ImGui::Checkbox("Ativar Motor A3Perf (Master)", &master)) {
                 cfg_local.pod.enabled = master ? 1 : 0;
                 changed = true;
             }
-            if (ImGui::SliderFloat("Budget Main Thread (ms/frame)", &cfg_local.pod.apply_budget_ms, 0.15f, 2.0f, "%.2f ms")) {
+            ImGui::SameLine();
+            if (ImGui::SliderFloat("FPS Alvo", &cfg_local.pod.target_fps, 30.0f, 120.0f, "%.0f FPS")) {
                 cfg_local.pod.preset = static_cast<uint8_t>(PresetId::Custom);
                 changed = true;
             }
 
-            ImGui::SeparatorText("Culling & Oclusao (Workers)");
-            bool cull = cfg_local.pod.culling_enabled != 0;
-            if (ImGui::Checkbox("Ativar Culling Local (hideObject)", &cull)) {
-                cfg_local.pod.culling_enabled = cull ? 1 : 0;
-                cfg_local.pod.preset = static_cast<uint8_t>(PresetId::Custom);
-                changed = true;
-            }
-            if (ImGui::SliderFloat("Raio Seguro Minimo (m)", &cfg_local.pod.culling_min_safe_dist_m, 40.0f, 400.0f, "%.0f m")) {
-                cfg_local.pod.preset = static_cast<uint8_t>(PresetId::Custom);
-                changed = true;
-            }
-            if (ImGui::SliderFloat("Distancia Maxima Visivel (m)", &cfg_local.pod.culling_max_dist_m, 500.0f, 3000.0f, "%.0f m")) {
+            ImGui::SeparatorText("CPU & Cache L3 (Ryzen 2-CCX Topology)");
+            bool ccx1_iso = cfg_local.pod.ccx1_isolate_secondary != 0;
+            if (ImGui::Checkbox("Isolar Threads Secundarias no CCX1 (T6-T11) [Cache L3 100% para T0]", &ccx1_iso)) {
+                cfg_local.pod.ccx1_isolate_secondary = ccx1_iso ? 1 : 0;
                 cfg_local.pod.preset = static_cast<uint8_t>(PresetId::Custom);
                 changed = true;
             }
 
-            ImGui::SeparatorText("Simulacao Dinamica & Auto View Distance");
-            bool dynsim = cfg_local.pod.dynsim_enabled != 0;
-            if (ImGui::Checkbox("Ativar Simulacao Dinamica em Lote", &dynsim)) {
-                cfg_local.pod.dynsim_enabled = dynsim ? 1 : 0;
+            ImGui::SeparatorText("Culling Visual Nativo RV4 (100% Simulado, 0 Draw Calls Distantes)");
+            bool eng_cull = cfg_local.pod.engine_culling_enabled != 0;
+            if (ImGui::Checkbox("Ativar Culling Visual de Celulas (Scene::PrepareRender)", &eng_cull)) {
+                cfg_local.pod.engine_culling_enabled = eng_cull ? 1 : 0;
                 cfg_local.pod.preset = static_cast<uint8_t>(PresetId::Custom);
                 changed = true;
             }
-            if (ImGui::SliderFloat("Raio Infantaria (m)", &cfg_local.pod.dynsim_infantry_dist_m, 400.0f, 2000.0f, "%.0f m")) {
+            bool shd_cull = cfg_local.pod.engine_shadow_cull_enabled != 0;
+            if (ImGui::Checkbox("Ativar Culling de Sombras Distantes (Shadow Cascades)", &shd_cull)) {
+                cfg_local.pod.engine_shadow_cull_enabled = shd_cull ? 1 : 0;
                 cfg_local.pod.preset = static_cast<uint8_t>(PresetId::Custom);
                 changed = true;
             }
-            bool autovd = cfg_local.pod.auto_vd_enabled != 0;
-            if (ImGui::Checkbox("Ativar Auto View Distance", &autovd)) {
-                cfg_local.pod.auto_vd_enabled = autovd ? 1 : 0;
+            if (ImGui::SliderFloat("Raio Seguro Minimo (m)", &cfg_local.pod.culling_min_safe_dist_m, 80.0f, 500.0f, "%.0f m")) {
                 cfg_local.pod.preset = static_cast<uint8_t>(PresetId::Custom);
                 changed = true;
             }
-            if (ImGui::SliderFloat("FPS Alvo (Auto VD)", &cfg_local.pod.target_fps, 30.0f, 120.0f, "%.0f FPS")) {
+            if (ImGui::SliderFloat("Distancia Maxima de Objetos (m)", &cfg_local.pod.culling_max_dist_m, 450.0f, 3000.0f, "%.0f m")) {
+                cfg_local.pod.preset = static_cast<uint8_t>(PresetId::Custom);
+                changed = true;
+            }
+            if (ImGui::SliderFloat("Distancia Maxima de Sombras (m)", &cfg_local.pod.engine_shadow_max_dist_m, 80.0f, 450.0f, "%.0f m")) {
+                cfg_local.pod.preset = static_cast<uint8_t>(PresetId::Custom);
+                changed = true;
+            }
+
+            ImGui::SeparatorText("LOD Adaptativo de Entidades & Escudo Anti-Bombardeio");
+            bool sim_lod = cfg_local.pod.engine_sim_lod_enabled != 0;
+            if (ImGui::Checkbox("Ativar Time-Slicing de Entidades Distantes / Explosoes", &sim_lod)) {
+                cfg_local.pod.engine_sim_lod_enabled = sim_lod ? 1 : 0;
+                cfg_local.pod.preset = static_cast<uint8_t>(PresetId::Custom);
+                changed = true;
+            }
+            if (ImGui::SliderFloat("Raio Full-Rate 1/1 Combate Proximo (m)", &cfg_local.pod.engine_near_full_sim_dist_m, 80.0f, 600.0f, "%.0f m")) {
                 cfg_local.pod.preset = static_cast<uint8_t>(PresetId::Custom);
                 changed = true;
             }

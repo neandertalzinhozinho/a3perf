@@ -1,32 +1,33 @@
 # A3Perf (`@a3perf`) — Arma 3 Multi-Core & RV4 Engine Performance Optimizer
 
-Otimizador nativo em **C++20 (x64 / MSVC / MinHook / DX11 Dear ImGui)** + **Command Center Externo (`a3perf_launcher.exe`)** projetado para eliminar o gargalo single-thread da Main Thread do Arma 3 (v2.22, **sem BattlEye**) e distribuir carga entre os CCXs da CPU (otimizado para **AMD Ryzen 5 4600G — 6C/12T, 2 CCXs** + **RTX 5060 Ti**), mirando **60 FPS estáveis** em batalhas massivas com dezenas de mods.
+Otimizador nativo em **C++20 (x64 / MSVC / MinHook / DX11 Dear ImGui)** projetado para eliminar o gargalo single-thread da Main Thread (`T0`) do Arma 3 (`v2.22`, **sem BattlEye**), mirando **60 FPS estáveis** em batalhas massivas com **50+ mods** — **100% universal** (qualquer modo de jogo, qualquer modpack, zero edição manual de mods).
 
-> **Status Atual:** **`v0.5.0-pre-alpha`** — Pacote Único Universal auto-injetável empacotado em [`builds/v0.5.0/`](file:///d:/PROJETOS/ARMA3PERFORMANCE/builds/v0.5.0/) (**10/10 suítes CTest aprovadas**).
-
----
-
-## Destaques da Arquitetura (`v0.5.0`)
-
-- **Auto-Injeção Universal (Zero Edição de Mods):**
-  - Abra o Arma 3 normalmente pelo **Launcher Oficial da Steam** com qualquer preset de 50+ mods (com BattlEye desligado). O `a3perf_launcher.exe` detecta `arma3_x64.exe` e injeta a `a3perf_x64.dll` automaticamente.
-- **Culling Visual Nativo no Motor RV4 (`Scene::ObjectListPrepareRender` `+0x13B9280`):**
-  - Desacopla visibilidade gráfica da simulação: **100% das unidades, veículos, tiros, triggers e o terreno/montanhas continuam ativos e simulados**, enquanto células 50×50 m de objetos e cascatas de sombras distantes deixam de gerar draw calls na Main Thread (`T0`), com raio seguro mínimo e histerese `±18 m` anti-*flicker*.
-- **LOD Adaptativo de Entidades & Escudo Anti-Bombardeio (`World::UpdateEntities` `+0x13B3580`):**
-  - Mantém o jogador, veículos primários/mísseis e o combate próximo (`<= 200 m`) em **`1/1` (full-rate)**, aplicando *time-slicing* (`2x`/`4x` com `dt` compensado) em entidades distantes e no **frame 0** de surtos de explosões/bombardeios.
-- **Isolamento Exclusivo de Cache L3 no CCX1 (`ThreadRedistributor v5` — `0xFC0`):**
-  - Fixa a Main Thread real (identificada pelo DX11 `Present TID`) em `T0` (`ABOVE_NORMAL`, processo `HIGH_PRIORITY_CLASS`, timer NT `0,5 ms`) e isola todas as threads secundárias no **CCX1 (`T6–T11`, máscara `0xFC0`)**, dedicando 100% do cache L3 do **CCX0** à Main Thread.
-- **Overlay In-Game (`F9`) & Benchmark A/B Automático (`15s OFF → 15s ON`):**
-  - Painel tático Dear ImGui dentro do jogo sincronizado via memória compartilhada (`Local\A3Perf_SharedState_v2`) com o `a3perf_launcher.exe`, telemetria CSV de 1s, Profiler RIP de 40 Hz sob demanda e botão **Benchmark A/B (30s)** de 1 clique.
-- **Builds Versionadas Isoladas:**
-  - Cada versão é empacotada em sua própria pasta (`builds\v0.4.0\`, `builds\v0.5.0\`, etc.) via `tools\package_dist.ps1 -Version "vX.Y.Z"`.
+> **Status Atual:** **`v0.7.1-pre-alpha`** — empacotado em [`builds/v0.7.1/`](file:///d:/PROJETOS/ARMA3PERFORMANCE/builds/v0.7.1/) (**10/10 suítes CTest aprovadas**, 5 hooks nativos RV4 `0x1F` + Async `.rpt` Offload + Detector ao vivo Top 5 SQF Offenders).
 
 ---
 
-## Documentação do Projeto
-- **Planejamento Consolidado `v0.5.0` → `v0.6.0` (Engenharia Reversa RV4 & Roadmap):** [PLANEJAMENTO_V05.md](PLANEJAMENTO_V05.md)
-- **Histórico Completo de Arquitetura e Validação por Fase (`Fase 1` a `Fase 10`):** [PLANEJAMENTO_MOD.md](PLANEJAMENTO_MOD.md)
-- **Guia Prático de Uso, Benchmark A/B e Diagnóstico (`v0.5.0`):** [COMO_TESTAR.md](COMO_TESTAR.md)
+## O que já está funcionando na `v0.7.1`
+
+- **Topologia `Core 0` Exclusivo + 5 Núcleos Físicos (`ThreadRedistributor v7` — `0xFFC`):**
+  - Mantém `Core 0` (`T0` + irmão SMT `T1` vazio) exclusivo para a Main Thread e distribui os 9 workers nativos do RV4 + driver NVIDIA 1-para-1 nos 5 núcleos físicos livres (`T2, T4, T6, T8, T10`).
+  - Ganho comprovado em Benchmark A/B real: **`+5,8 FPS (+16,6%)` e `-8,32 ms (-21,3%)` no p95**.
+- **5 Hooks Nativos no Motor RV4 (`Arma3_x64.exe` v2.22, `RV4 Hooks [0x1F]`):**
+  1. `Scene::ObjectListPrepareRender (+0x13B9280)`: Culling visual puro de células 50×50 m e sombras distantes (100% da simulação e terreno intactos).
+  2. `World::UpdateEntities (+0x13B3580)`: LOD adaptativo & escudo anti-bombardeio (com fast-path nativo em `No-Gain Rollback`).
+  3. `GameState::Execute (+0x3603A0)`: Instrumentação QPC da VM SQF com split **`Scheduled` vs `Unscheduled`** e **Detector ao vivo dos Top 5 SQF Offenders** (extrai nome do `.sqf` / expressão direto do `VMContext`).
+  4. `ScriptVM::Simulate (+0x373E20)`: Limitador adaptativo do budget de scripts `spawn` para cortar stutters/p95.
+  5. `cSim::DoWork (+0x1388740)`: Virtual HC embutido nos 5 workers paralelos do `GJobManager`.
+- **Offload Assíncrono do `.rpt` (`WriteFile` / `FlushFileBuffers` → CCX1):**
+  - Tira 100% dos stalls de escrita/flush de logs `.rpt` da Thread 0.
+- **Overlay In-Game (`F9`), Benchmark A/B (`15s OFF → 15s ON`) & Modo Host LAN HC-only:**
+  - Sincronizado via memória compartilhada (`Local\A3Perf_SharedState_v6`), com auto-injeção universal e captura automática da lista de mods.
+
+---
+
+## Documentação Oficial
+- **Planejamento Mestre Consolidado (`v0.1.0` → `v0.7.1` → `v1.0.0`):** [PLANEJAMENTO_MESTRE.md](PLANEJAMENTO_MESTRE.md)
+- **Guia Prático de Uso, F9 e Benchmark A/B (`v0.7.1`):** [COMO_TESTAR.md](COMO_TESTAR.md)
+- **Análise de Engenharia Reversa RV4 & Virtual HC:** [ANALISE_RE_RV4_V053.md](ANALISE_RE_RV4_V053.md) | [ULTRAPERFARMA3/PLANO_VIRTUAL_HC_IA.md](ULTRAPERFARMA3/PLANO_VIRTUAL_HC_IA.md)
 
 ## Requisitos
-- Windows 10/11 x64 + Arma 3 x64 (v2.22) **sem BattlEye** (desative a caixa BattlEye no Launcher da Steam).
+- Windows 10/11 x64 + Arma 3 x64 (`v2.22`) **sem BattlEye** (desmarque BattlEye no Launcher oficial da Steam).

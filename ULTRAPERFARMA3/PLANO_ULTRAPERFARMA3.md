@@ -1,19 +1,20 @@
 # ULTRAPERFARMA3 — Plano da Bridge Multithread Pura no Executável (`Arma3_x64.exe` v2.22)
 
-**Criado em:** 08/12/2026  
+**Criado em:** 08/12/2026 | **Atualizado em:** 09/12/2026 (`v0.7.1`)  
 **Objetivo:** Transformar o máximo possível do gargalo da Thread 0 (`Main Thread`) em processamento paralelo real nos núcleos livres do Ryzen 5 4600G (`6C/12T`), **100% dentro do `Arma3_x64.exe`, sem Headless Client e sem lista de mods**, evitando `ACCESS_VIOLATION`.
 
 ---
 
-## 1. Linha de Base já Conquistada e Validada (`v0.6.1`)
+## 1. Linha de Base já Conquistada e Validada (`v0.7.1`)
 
-- **Build estável atual:** `builds/v0.6.1/` (commit `eb912a8`, tag `v0.6.1-pre-alpha`, **10/10 CTests PASS**).
-- **Ganho comprovado in-process (Teste 1, missão `[AAL]` + 46 mods):**
-  - Stock `OFF`: `34,9 FPS` (`p95 = 38,97 ms`)
-  - A3Perf `ON`: **`40,7 FPS`** (`p95 = 30,65 ms`) → **`+5,8 FPS (+16,6%)` e `-8,32 ms (-21,3%)` no p95**.
-- **Topologia de CPU validada (`ThreadRedistributor v7`):**
-  - Core 0 (`T0` + irmão SMT `T1` vazio) exclusivo para a **Main Thread**.
-  - Máscara `0xFFC` (**5 núcleos físicos inteiros: `T2, T4, T6, T8, T10`** + irmãos SMT) para os **5 workers nativos Prio 15 + 4 workers Prio 13 + driver NVIDIA**.
+- **Build estável atual:** `builds/v0.7.1/` (commit `9f538f7`, tag `v0.7.1-pre-alpha`, **10/10 CTests PASS**).
+- **Já implementado e validado em campo (`v0.6.0` → `v0.7.1`):**
+  - **Topologia `Core 0` exclusivo (`T0+T1`) + `0xFFC` (5 cores físicos `T2..T11`):** ganho comprovado de **`+5,8 FPS (+16,6%)` e `-8,32 ms (-21,3%)` no p95**.
+  - **Offload Assíncrono Lock-Free de `.rpt` (`WriteFile`/`FlushFileBuffers` → CCX1):** concluído na `v0.7.0`.
+  - **Virtual HC embutido em `cSim::DoWork (+0x1388740)`:** concluído na `v0.7.0`; provou que `cSim` já roda **`99,7%` paralelo** (`Par=800..2609` vs `Def=0..7`).
+  - **Detector ao vivo dos Top 5 SQF Offenders (`VMContext::callStack` + `RStringData`):** concluído na `v0.7.1`.
+- **Próxima frente de Engenharia Reversa Pesada (`v0.8.0`, via Ghidra 12.2 + REA CLI):**
+  - Decompilar o despachante nativo de **`MissionEventHandlers` (`EachFrame`/`Draw3D`)**, **`World::SimulateAI (+0x13C2110)`** e **`GLandscape::Simulate (+0x1957320)`** para atacar os `7–12 ms/frame` de `SQF Unscheduled` e a fatia restante de IA/simulação na Thread 0. Ver **[PLANEJAMENTO_MESTRE.md](../PLANEJAMENTO_MESTRE.md)**.
 
 ---
 

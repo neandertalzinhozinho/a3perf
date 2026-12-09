@@ -1,5 +1,7 @@
 # Relatório Técnico de Teste — A3Perf `v0.5.0`
 
+> **Status:** **Registro Histórico (`v0.5.0`).** Todos os 3 problemas identificados aqui foram resolvidos nas versões `v0.5.1`–`v0.7.1`. Ver **[PLANEJAMENTO_MESTRE.md](PLANEJAMENTO_MESTRE.md)** para o estado atual.
+
 **Data:** 2026-12-07  
 **Sessão analisada:** `arma3_x64.exe` (PID `26160`, build `2.22.154220`, ~50+ mods + missão `[AAL]` com 68 grupos / 158 unidades / 24 veículos / 320 scripts `spawn`)  
 **Hardware:** AMD Ryzen 5 4600G (6C/12T, 2 CCXs) + NVIDIA GeForce RTX 5060 Ti + 24 GB RAM  

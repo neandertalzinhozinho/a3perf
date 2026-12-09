@@ -1,6 +1,7 @@
 # Mod de Performance Multi-Core — Arma 3 (`@a3perf`)
 
-> **Documento vivo:** atualizar a seção **Progresso e Validação por Fase** ao final de **cada etapa concluída**, registrando o que foi implementado, comandos de build, resultados de testes/validações e eventuais pendências.
+> **Status:** **Documento Histórico (Fases Iniciais `v0.1.0`–`v0.4.0`).**  
+> Para o estado atual (**`v0.7.1-pre-alpha`**), mapa completo de engenharia reversa e roadmap oficial até a `v1.0.0`, consulte **[PLANEJAMENTO_MESTRE.md](PLANEJAMENTO_MESTRE.md)**.
 
 ---
 

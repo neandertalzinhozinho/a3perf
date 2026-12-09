@@ -1,5 +1,7 @@
 # Análise de Engenharia Reversa do Motor RV4 (`Arma3_x64.exe` v2.22) e Plano Técnico (`v0.5.3` vs `v0.6.0`)
 
+> **Status:** **Implementado e Validado (`v0.6.0` → `v0.7.1`).** Todas as descobertas deste documento já estão em produção na **`v0.7.1`** (`Core 0 + 0xFFC`, 5 hooks nativos `0x1F`, Async `.rpt`, Top 5 SQF Offenders). Ver **[PLANEJAMENTO_MESTRE.md](PLANEJAMENTO_MESTRE.md)** para a próxima fase (`v0.8.0`).
+
 **Data:** 08/12/2026  
 **Alvo analisado:** `D:\Steam\steamapps\common\Arma 3\arma3_x64.exe` (v2.22.154220, `ImageBase = 0x140000000`)  
 **Hardware de referência:** AMD Ryzen 5 4600G (6C/12T, 2 CCXs: `CCX0 = T0..T5`, `CCX1 = T6..T11`) + RTX 5060 Ti + 24 GB RAM  

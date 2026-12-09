@@ -1,5 +1,8 @@
 # Planejamento Técnico Consolidado — A3Perf Universal (`v0.5.0` → `v0.6.0`+)
 
+> **Status:** **Documento Histórico da Fase `v0.5.0` (Concluído e Superado).**  
+> A versão estável atual é **`v0.7.1-pre-alpha`** (`builds/v0.7.1/`, 5 hooks nativos RV4 `0x1F` + Async `.rpt` + Detector Top 5 SQF Offenders). Consulte **[PLANEJAMENTO_MESTRE.md](PLANEJAMENTO_MESTRE.md)** como fonte única de verdade.
+
 ## 1. Arquitetura Oficial: Pacote Único Injetado Universal
 - **Formato único por versão:** cada build é gerada em uma pasta exclusiva `d:\PROJETOS\ARMA3PERFORMANCE\builds\vX.Y.Z\` (atual: `builds\v0.5.0\`), contendo `a3perf_launcher.exe` e `@a3perf\intercept\a3perf_x64.dll` — sem sobrescrever builds anteriores e sem alterar nenhum arquivo original do Arma 3.
 - **Zero edição manual de mods:** o usuário abre o Arma 3 normalmente pelo **Launcher Oficial da Steam** com qualquer preset de mods (50+ mods, sem BattlEye / `-useBE=0`), e o `a3perf_launcher.exe` detecta `arma3_x64.exe` e injeta `a3perf_x64.dll` automaticamente (`LoadLibraryW`).

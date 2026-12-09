@@ -1,5 +1,8 @@
 # ULTRAPERFARMA3 — Engenharia Reversa do Loop de Simulação & Plano do Virtual HC Embutido na DLL
 
+> **Status (`09/12/2026`):** **Pilar 1 (`cSim::DoWork +0x1388740`) e Pilar 2 (`Async .rpt Offload`) IMPLEMENTADOS e VALIDADOS na `v0.7.0`–`v0.7.1`** (`10+ min` em campo sem crash com `166 IAs` e `341 spawns`).  
+> A telemetria empírica provou que `cSim::DoWork` já roda **`99,7%` paralelo** (`Par=800..2609` vs `Def=0..7`) e que o gargalo #1 restante na Thread 0 é **`SQF Unscheduled` (`7–12 ms/frame`) + `World::SimulateAI`**. Ver **[PLANEJAMENTO_MESTRE.md](../PLANEJAMENTO_MESTRE.md)**.
+
 **Data:** 08/12/2026  
 **Alvo:** `Arma3_x64.exe` v2.22.154220 (`ImageBase = 0x140000000`)  
 **Objetivo:** 100% dentro da `a3perf_x64.dll` (zero processo extra, zero porta de rede, zero lista de mods), funcionando em **qualquer modo de jogo** (Singleplayer, Host LAN, Editor, MP) com **qualquer mod**.

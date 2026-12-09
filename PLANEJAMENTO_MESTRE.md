@@ -65,13 +65,18 @@ Para cravar **60 FPS**, o frame inteiro na Thread 0 precisa caber em **`16,67 ms
 - **Ação:** Testar `builds/v0.7.1/a3perf_launcher.exe` na missão pesada (`[AAL]` + 46 mods) e coletar no F9 / log (`[SQFTop]`) os **nomes exatos dos Top 5 arquivos `.sqf` / expressões** que consomem os `10–12 ms/frame` de `SQF Unscheduled`.
 - **Critério de conclusão:** Lista real com os nomes exatos dos scripts/mods culpados e seus `ms/s` na Thread 0.
 
-### Etapa 2 — `v0.8.0` (O Grande Salto In-Process: Throttling Cirúrgico de `SQF Unscheduled`)
-- **O que construir (100% dentro da DLL, zero HC, zero lista de mods, qualquer modo de jogo):**
-  1. **Rate-Limiter Seletivo de `EachFrame` Pesados em `GameState::Execute (+0x3603A0)`:**
+### Etapa 2 — `v0.8.0` (O Grande Salto In-Process: Engenharia Reversa Profunda + Throttling Cirúrgico de `SQF Unscheduled` & `EachFrame`)
+- **Toolchain de Engenharia Reversa disponível na máquina:** **Ghidra 12.2 (`D:\TOOLS\ghidra_12.2_PUBLIC` com decompilador x64 nativo + JDK 25)** via **REA CLI (`rea.cmd` v6.10.1)**, além de IDA Pro / Frida se necessário.
+- **Alvos de decompilação profunda em `Arma3_x64.exe` v2.22 (antes de compilar a `v0.8.0`):**
+  1. **Despachante nativo de `MissionEventHandlers` (`EachFrame` / `Draw3D`)** e `GameState::Execute (+0x3603A0)` — mapear a estrutura exata do array de handlers `EachFrame` (ID, código compilado `GameDataCode`, ponteiro de string/nome) para throttlar handlers pesados **antes** mesmo de inicializar o `VMContext` (zero overhead de setup da VM!).
+  2. **`World::SimulateAI (+0x13C2110)` & `AICenter` (`GWorld + 0x1828/+0x1830`)** — entender quanto da Thread 0 é gasto em `AICenter::Simulate` / `AISubgroup` / `AIBrain` e se é possível aplicar LOD temporal nativo de pensamento de IA distante (> 500 m fora de combate) sem alterar comportamento próximo.
+  3. **`GLandscape::Simulate (+0x1957320)` & Raycasts / Visibilidade** — verificar se há trabalho síncrono redundante na Thread 0 passível de cache ou fatiamento seguro.
+- **O que construir na `v0.8.0` (100% dentro da DLL, zero HC, zero lista de mods, qualquer modo de jogo):**
+  1. **Rate-Limiter Seletivo de `EachFrame` / `SQF Unscheduled` Pesados:**
      - Permite definir no painel **F9** (ou automático sob carga `< 60 FPS`) um divisor de frequência (`1/2`, `1/3`, `1/4`) **apenas para os blocos `EachFrame` pesados** identificados (ex.: `> 2 ms/frame` que não sejam câmera/input/tiro/balística), mantendo 100% dos outros scripts em `1/1`.
      - Lista branca de segurança + toggle individual por offender direto no painel **F9** (1 clique para throttlar um mod pesado sem precisar desinstalar o mod!).
   2. **Refinamento do `No-Gain Rollback`:** considerar também o ganho de SQF/VHC separadamente do ganho de Culling Visual.
-- **Meta mensurável da `v0.8.0`:** sair de `~41 FPS (24 ms)` para **`55–62+ FPS (16–18 ms)`** no Benchmark A/B em combate pesado **sem precisar de Headless Client**.
+- **Meta mensurável da `v0.8.0`:** sair de `~35–41 FPS (24–28 ms)` para **`55–62+ FPS (16–18 ms)`** no Benchmark A/B em combate pesado **sem precisar de Headless Client**.
 
 ### Etapa 3 — `v0.9.0` (Tudo-em-Um dentro do `@a3perf` — Sem Launcher Externo Obrigatório)
 - **O que construir:**

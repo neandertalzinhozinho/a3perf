@@ -9,7 +9,7 @@
 namespace a3perf {
 
 struct Rv4HooksTelemetry {
-    uint8_t hooks_active_mask = 0; // bit0=PrepareRender, bit1=UpdateEntities, bit2=SqfVmTimer, bit3=ScriptVmBudget
+    uint8_t hooks_active_mask = 0; // bit0=Prep, bit1=UpdEnt, bit2=SqfVm, bit3=ScriptVm, bit4=VirtualHC(cSim)
     uint8_t active_sim_stride = 1;
     BenchmarkPhase bench_phase = BenchmarkPhase::Idle;
     bool bypass_optimizations = false;
@@ -29,6 +29,11 @@ struct Rv4HooksTelemetry {
     float sqf_unsched_ms_per_frame = 0.0f;
     uint32_t sqf_calls_per_frame = 0;
     uint32_t sqf_sched_clamps_per_frame = 0;
+
+    uint32_t vhc_parallel_sim = 0;
+    uint32_t vhc_deferred_kept = 0;
+    uint32_t vhc_deferred_throttled = 0;
+    uint32_t rpt_async_writes = 0;
 
     float bench_phase_remaining_s = 0.0f;
     float bench_off_avg_fps = 0.0f;

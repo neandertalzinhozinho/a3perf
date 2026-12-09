@@ -158,7 +158,7 @@ void LauncherUI::render() {
     const bool session_running = callbacks_.is_session_running ? callbacks_.is_session_running() : false;
 
     // Header
-    ImGui::TextColored(ImVec4(0.95f, 0.67f, 0.20f, 1.0f), "A3PERF v0.6.1 MULTI-CORE COMMAND CENTER");
+    ImGui::TextColored(ImVec4(0.95f, 0.67f, 0.20f, 1.0f), "A3PERF v0.7.0 VIRTUAL HC & MULTI-CORE CENTER");
     ImGui::SameLine(ImGui::GetWindowWidth() - 420.0f);
     ImGui::TextColored(client_online ? ImVec4(0.30f, 0.90f, 0.45f, 1.0f) : ImVec4(0.75f, 0.75f, 0.75f, 1.0f),
                        "Arma 3 DLL: %s", client_online ? "CONECTADA" : "Aguardando jogo");
@@ -310,6 +310,23 @@ void LauncherUI::render() {
                 config_.pod.preset = static_cast<uint8_t>(PresetId::Custom);
                 changed = true;
             }
+            bool vhc_on = config_.pod.virtual_hc_enabled != 0;
+            if (ImGui::Checkbox("Virtual HC Embutido em cSim::DoWork (+0x1388740 - 100% Universal)", &vhc_on)) {
+                config_.pod.virtual_hc_enabled = vhc_on ? 1 : 0;
+                config_.pod.preset = static_cast<uint8_t>(PresetId::Custom);
+                changed = true;
+            }
+            ImGui::SameLine();
+            bool rpt_on = config_.pod.async_rpt_enabled != 0;
+            if (ImGui::Checkbox("Offload Assincrono .rpt (CCX1)", &rpt_on)) {
+                config_.pod.async_rpt_enabled = rpt_on ? 1 : 0;
+                config_.pod.preset = static_cast<uint8_t>(PresetId::Custom);
+                changed = true;
+            }
+            if (ImGui::SliderFloat("Raio Full-Rate Virtual HC (m)", &config_.pod.virtual_hc_near_dist_m, 80.0f, 1000.0f, "%.0f m")) {
+                config_.pod.preset = static_cast<uint8_t>(PresetId::Custom);
+                changed = true;
+            }
             bool eng_cull = config_.pod.engine_culling_enabled != 0;
             if (ImGui::Checkbox("Culling Visual de Celulas (mantem 100% simulado)", &eng_cull)) {
                 config_.pod.engine_culling_enabled = eng_cull ? 1 : 0;
@@ -380,6 +397,11 @@ void LauncherUI::render() {
                             client_ft_.sqf_peak_block_ms,
                             client_ft_.sqf_calls_per_frame,
                             client_ft_.sqf_sched_clamps_per_frame);
+                ImGui::Text("Virtual HC (cSim): Paralelo=%u | MainThread Deferred=%u (Throt=%u) | Async RPT=%u/f",
+                            client_ft_.vhc_parallel_sim,
+                            client_ft_.vhc_deferred_kept,
+                            client_ft_.vhc_deferred_throttled,
+                            client_ft_.rpt_async_writes);
             } else {
                 ImGui::TextDisabled("Jogo offline - exibindo telemetria local da CPU.");
             }

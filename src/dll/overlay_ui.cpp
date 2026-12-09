@@ -104,7 +104,7 @@ void OverlayUI::render_imgui() {
 
     ImGui::SetNextWindowSize(ImVec2(620.0f, 560.0f), ImGuiCond_FirstUseEver);
     bool open = true;
-    if (!ImGui::Begin("A3Perf v0.6.1 - Multi-Core & RV4 Engine Control [F9]", &open, ImGuiWindowFlags_NoCollapse)) {
+    if (!ImGui::Begin("A3Perf v0.7.0 - Virtual HC & RV4 Multi-Core Control [F9]", &open, ImGuiWindowFlags_NoCollapse)) {
         ImGui::End();
         if (!open) set_visible(false);
         return;
@@ -146,6 +146,12 @@ void OverlayUI::render_imgui() {
         rv4_live.sqf_peak_block_ms,
         rv4_live.sqf_calls_per_frame,
         rv4_live.sqf_sched_clamps_per_frame);
+    ImGui::TextColored(ImVec4(0.45f, 0.95f, 0.65f, 1.0f),
+        "Virtual HC (cSim): Paralelo=%u  |  MainThread Deferred=%u (Throttled=%u)  |  Async RPT=%u/f",
+        rv4_live.vhc_parallel_sim,
+        rv4_live.vhc_deferred_kept,
+        rv4_live.vhc_deferred_throttled,
+        rv4_live.rpt_async_writes);
     ImGui::Separator();
 
     // Presets + 1-Click A/B Benchmark Bar
@@ -198,7 +204,7 @@ void OverlayUI::render_imgui() {
     ImGui::Separator();
 
     if (ImGui::BeginTabBar("A3PerfTabs")) {
-        if (ImGui::BeginTabItem("Otimizadores (v0.6)")) {
+        if (ImGui::BeginTabItem("Otimizadores (v0.7)")) {
             bool master = cfg_local.pod.enabled != 0;
             if (ImGui::Checkbox("Ativar Motor A3Perf (Master)", &master)) {
                 cfg_local.pod.enabled = master ? 1 : 0;
@@ -226,6 +232,24 @@ void OverlayUI::render_imgui() {
                 changed = true;
             }
             if (ImGui::SliderFloat("Budget Maximo SQF Scheduled (ms)", &cfg_local.pod.sqf_sched_budget_ms, 0.5f, 6.0f, "%.1f ms")) {
+                cfg_local.pod.preset = static_cast<uint8_t>(PresetId::Custom);
+                changed = true;
+            }
+
+            ImGui::SeparatorText("Virtual HC Embutido (+0x1388740) & Async RPT I/O (100% Universal)");
+            bool vhc_on = cfg_local.pod.virtual_hc_enabled != 0;
+            if (ImGui::Checkbox("Virtual HC Embutido (Triagem Paralela nos Workers cSim)", &vhc_on)) {
+                cfg_local.pod.virtual_hc_enabled = vhc_on ? 1 : 0;
+                cfg_local.pod.preset = static_cast<uint8_t>(PresetId::Custom);
+                changed = true;
+            }
+            if (ImGui::SliderFloat("Raio Full-Rate Virtual HC (m)", &cfg_local.pod.virtual_hc_near_dist_m, 80.0f, 1000.0f, "%.0f m")) {
+                cfg_local.pod.preset = static_cast<uint8_t>(PresetId::Custom);
+                changed = true;
+            }
+            bool rpt_on = cfg_local.pod.async_rpt_enabled != 0;
+            if (ImGui::Checkbox("Offload Assincrono do .rpt para CCX1 (Zero Stall de Disco na T0)", &rpt_on)) {
+                cfg_local.pod.async_rpt_enabled = rpt_on ? 1 : 0;
                 cfg_local.pod.preset = static_cast<uint8_t>(PresetId::Custom);
                 changed = true;
             }

@@ -74,7 +74,7 @@ struct FrameTelemetry {
     ProcessRole role = ProcessRole::Unknown;
 
     // v0.5.0+: Native RV4 Engine Hooks & Core0/0xFFC Thread Topology telemetry
-    uint8_t rv4_hooks_active = 0;   // bit0=PrepareRender, bit1=UpdateEntities, bit2=SqfVmTimer, bit3=ScriptVmBudget
+    uint8_t rv4_hooks_active = 0;   // bit0=PrepRender, bit1=UpdEnt, bit2=SqfVm, bit3=ScriptVm, bit4=VirtualHC(cSim)
     uint8_t active_sim_stride = 1;  // 1, 2, or 4
     uint8_t benchmark_phase = 0;    // BenchmarkPhase
     uint8_t ccx1_isolated = 0;      // 1 = 0xFC0 (T6..T11), 0 = 0xFFC (T2..T11, Core0 T0+T1 exclusive)
@@ -96,6 +96,12 @@ struct FrameTelemetry {
     float sqf_unsched_ms_per_frame = 0.0f;  // Unscheduled (call/EachFrame/EH, canSuspend=0)
     uint32_t sqf_calls_per_frame = 0;
     uint32_t sqf_sched_clamps_per_frame = 0; // Times ScriptVM::Simulate budget was clamped
+
+    // v0.7.0: Embedded Virtual HC (cSim::DoWork +0x1388740) & Async RPT Offload
+    uint32_t vhc_parallel_sim = 0;
+    uint32_t vhc_deferred_kept = 0;
+    uint32_t vhc_deferred_throttled = 0;
+    uint32_t rpt_async_writes = 0;
 
     // v0.5.0: Automatic 30s A/B Benchmark (15s OFF -> 15s ON)
     float bench_phase_remaining_s = 0.0f;

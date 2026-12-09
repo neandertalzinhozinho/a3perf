@@ -201,7 +201,10 @@ bool A3PerfConfig::save_to_file(const std::filesystem::path& path) const {
             {"near_full_sim_dist_m", pod.engine_near_full_sim_dist_m},
             {"shadow_max_dist_m", pod.engine_shadow_max_dist_m},
             {"sqf_sched_limiter_enabled", pod.sqf_sched_limiter_enabled != 0},
-            {"sqf_sched_budget_ms", pod.sqf_sched_budget_ms}
+            {"sqf_sched_budget_ms", pod.sqf_sched_budget_ms},
+            {"virtual_hc_enabled", pod.virtual_hc_enabled != 0},
+            {"virtual_hc_near_dist_m", pod.virtual_hc_near_dist_m},
+            {"async_rpt_enabled", pod.async_rpt_enabled != 0}
         };
 
         j["paths"] = {
@@ -281,6 +284,9 @@ bool A3PerfConfig::load_from_file(const std::filesystem::path& path) {
             pod.engine_shadow_max_dist_m = std::clamp(r.value("shadow_max_dist_m", pod.engine_shadow_max_dist_m), 60.0f, 800.0f);
             pod.sqf_sched_limiter_enabled = r.value("sqf_sched_limiter_enabled", pod.sqf_sched_limiter_enabled != 0) ? 1 : 0;
             pod.sqf_sched_budget_ms = std::clamp(r.value("sqf_sched_budget_ms", pod.sqf_sched_budget_ms), 0.5f, 6.0f);
+            pod.virtual_hc_enabled = r.value("virtual_hc_enabled", pod.virtual_hc_enabled != 0) ? 1 : 0;
+            pod.virtual_hc_near_dist_m = std::clamp(r.value("virtual_hc_near_dist_m", pod.virtual_hc_near_dist_m), 80.0f, 1000.0f);
+            pod.async_rpt_enabled = r.value("async_rpt_enabled", pod.async_rpt_enabled != 0) ? 1 : 0;
         }
 
         if (j.contains("paths")) {

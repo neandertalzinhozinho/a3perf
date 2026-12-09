@@ -28,6 +28,11 @@ constexpr uint8_t kSigScriptVmSimulate[16] = {
     0x32, 0x00, 0x48, 0x8B, 0xD9, 0x0F, 0x29, 0x74
 };
 
+constexpr uint8_t kSigCSimDoWork[16] = {
+    0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89, 0x74,
+    0x24, 0x18, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48
+};
+
 constexpr uint8_t kSigCheckPausePrefix[7] = {
     0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x15
 };
@@ -63,6 +68,9 @@ Rv4SignatureReport verify_rv4_v222_image(const uint8_t* image_base, size_t image
 
     rep.script_vm_sim_ok = match_bytes(
         image_base, image_size, rv4_v222::kRvaScriptVmSimulate, kSigScriptVmSimulate, sizeof(kSigScriptVmSimulate));
+
+    rep.csim_dowork_ok = match_bytes(
+        image_base, image_size, rv4_v222::kRvaCSimDoWork, kSigCSimDoWork, sizeof(kSigCSimDoWork));
 
     const bool upd_prolog = match_bytes(
         image_base, image_size, rv4_v222::kRvaUpdateEntities, kSigUpdateEntities, sizeof(kSigUpdateEntities));

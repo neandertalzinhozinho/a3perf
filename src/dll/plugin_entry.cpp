@@ -441,6 +441,11 @@ void populate_rv4_telemetry(FrameTelemetry& ft, const SharedConfigPod& cfg) {
     ft.sqf_calls_per_frame = rv4.sqf_calls_per_frame;
     ft.sqf_sched_clamps_per_frame = rv4.sqf_sched_clamps_per_frame;
 
+    ft.vhc_parallel_sim = rv4.vhc_parallel_sim;
+    ft.vhc_deferred_kept = rv4.vhc_deferred_kept;
+    ft.vhc_deferred_throttled = rv4.vhc_deferred_throttled;
+    ft.rpt_async_writes = rv4.rpt_async_writes;
+
     ft.bench_phase_remaining_s = rv4.bench_phase_remaining_s;
     ft.bench_off_avg_fps = rv4.bench_off_avg_fps;
     ft.bench_off_p95_ms = rv4.bench_off_p95_ms;
@@ -588,14 +593,15 @@ void standalone_monitor_loop() {
 
         // Periodic 10-second telemetry snapshot to log file for verification
         if ((tick_count % 20) == 0) {
-            char msg[448];
+            char msg[512];
             std::snprintf(msg, sizeof(msg),
-                          "[Standalone] FPS=%.1f Avg=%.2fms p95=%.2fms | SQF=%.2fms(sch=%.2f unsch=%.2f pk=%.2f c=%u clmp=%u) | Cells=%u(Cull=%u) Ent=%u(Throt=%u %ux Obj=%.0fm%s) | CPU=%.1f%% (T0=%.0f%% T2=%.0f%% T6=%.0f%% T8=%.0f%%)",
+                          "[Standalone] FPS=%.1f Avg=%.2fms p95=%.2fms | SQF=%.2fms(sch=%.2f unsch=%.2f pk=%.2f clmp=%u) | VHC(Par=%u Def=%u Throt=%u RPT=%u) | Cells=%u(Cull=%u) Ent=%u(%ux Obj=%.0fm%s) | CPU=%.1f%% (T0=%.0f%% T2=%.0f%% T6=%.0f%% T8=%.0f%%)",
                           ft.fps, ft.avg_frame_time_ms, ft.p95_frame_time_ms,
                           ft.sqf_ms_per_frame, ft.sqf_sched_ms_per_frame, ft.sqf_unsched_ms_per_frame,
-                          ft.sqf_peak_block_ms, ft.sqf_calls_per_frame, ft.sqf_sched_clamps_per_frame,
+                          ft.sqf_peak_block_ms, ft.sqf_sched_clamps_per_frame,
+                          ft.vhc_parallel_sim, ft.vhc_deferred_kept, ft.vhc_deferred_throttled, ft.rpt_async_writes,
                           ft.cells_rendered, ft.cells_culled,
-                          ft.entities_updated, ft.entities_throttled,
+                          ft.entities_updated,
                           static_cast<unsigned>(ft.active_sim_stride), ft.adaptive_obj_dist_m,
                           ft.no_gain_rollback ? " ROLLBACK" : "",
                           cpu.total_usage_pct,

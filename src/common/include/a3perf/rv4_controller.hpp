@@ -16,6 +16,7 @@ constexpr uint32_t kRvaPrepareRenderCell = 0x013B9280u;
 constexpr uint32_t kRvaUpdateEntities    = 0x013B3580u;
 constexpr uint32_t kRvaSqfVmExecute      = 0x003603A0u;
 constexpr uint32_t kRvaScriptVmSimulate  = 0x00373E20u;
+constexpr uint32_t kRvaCSimDoWork        = 0x01388740u;
 constexpr uint32_t kRvaCheckPauseA       = 0x01A914C0u;
 constexpr uint32_t kRvaCheckPauseB       = 0x01A913F0u;
 constexpr uint32_t kRvaSubsys1970        = 0x00B4ED40u;
@@ -57,6 +58,7 @@ struct Rv4SignatureReport {
     bool update_entities_ok = false;
     bool sqf_vm_ok = false;
     bool script_vm_sim_ok = false;
+    bool csim_dowork_ok = false;
     uint32_t resolved_gworld_rva = 0;
 };
 

@@ -13,8 +13,14 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
+#include <cstring>
+#include <cwctype>
+#include <deque>
 #include <mutex>
+#include <thread>
+#include <vector>
 
 namespace a3perf {
 
@@ -24,6 +30,9 @@ using FnPrepareRenderCell = void(__fastcall*)(void* scene, void* pass_ctx, void*
 using FnUpdateEntities    = void(__fastcall*)(void* world, void* focus_entity, float delta_t);
 using FnSqfVmExecute      = bool(__fastcall*)(void* a1, void* a2, uint32_t a3, void* a4, void* a5);
 using FnScriptVmSimulate  = bool(__fastcall*)(void* script_vm, float delta_t, float time_budget_sec);
+using FnCSimDoWork        = void(__fastcall*)(void* job);
+using FnWriteFile         = BOOL(WINAPI*)(HANDLE, LPCVOID, DWORD, LPDWORD, LPOVERLAPPED);
+using FnFlushFileBuffers  = BOOL(WINAPI*)(HANDLE);
 using FnCheckPause        = bool(__fastcall*)();
 using FnSubsys1970        = void(__fastcall*)(void* subsys, float delta_t, const Vec3* cam_pos);
 using FnSubsys1978        = void(__fastcall*)(void* subsys);
@@ -35,10 +44,16 @@ FnPrepareRenderCell g_orig_prepare_render = nullptr;
 FnUpdateEntities    g_orig_update_entities = nullptr;
 FnSqfVmExecute      g_orig_sqf_vm_execute = nullptr;
 FnScriptVmSimulate  g_orig_script_vm_sim = nullptr;
+FnCSimDoWork        g_orig_csim_dowork = nullptr;
+FnWriteFile         g_orig_write_file = nullptr;
+FnFlushFileBuffers  g_orig_flush_file_buffers = nullptr;
 void*               g_target_prepare_render = nullptr;
 void*               g_target_update_entities = nullptr;
 void*               g_target_sqf_vm_execute = nullptr;
 void*               g_target_script_vm_sim = nullptr;
+void*               g_target_csim_dowork = nullptr;
+void*               g_target_write_file = nullptr;
+void*               g_target_flush_file = nullptr;
 
 const uint8_t*      g_exe_base = nullptr;
 size_t              g_exe_size = 0;
@@ -76,6 +91,10 @@ std::atomic<uint64_t> g_acc_sqf_unsched_ticks{0};
 std::atomic<uint64_t> g_acc_sqf_peak_ticks{0};
 std::atomic<uint32_t> g_acc_sqf_calls{0};
 std::atomic<uint32_t> g_acc_sqf_sched_clamps{0};
+std::atomic<uint32_t> g_acc_vhc_parallel{0};
+std::atomic<uint32_t> g_acc_vhc_def_kept{0};
+std::atomic<uint32_t> g_acc_vhc_def_throt{0};
+std::atomic<uint32_t> g_acc_rpt_async_writes{0};
 double                g_qpc_to_ms = 0.0;
 std::atomic<float>    g_last_avg_frame_ms{16.6f};
 
@@ -90,6 +109,244 @@ std::atomic<float>    g_last_sqf_unsched_ms{0.0f};
 std::atomic<float>    g_last_sqf_peak_ms{0.0f};
 std::atomic<uint32_t> g_last_sqf_calls{0};
 std::atomic<uint32_t> g_last_sqf_sched_clamps{0};
+std::atomic<uint32_t> g_last_vhc_parallel{0};
+std::atomic<uint32_t> g_last_vhc_def_kept{0};
+std::atomic<uint32_t> g_last_vhc_def_throt{0};
+std::atomic<uint32_t> g_last_rpt_async_writes{0};
+
+SharedConfigPod read_cfg_lockfree() noexcept;
+
+// v0.7.0: Async RPT I/O Offload queue (runs on CCX1 so Main Thread never stalls on .rpt disk writes)
+struct AsyncRptChunk {
+    HANDLE handle;
+    std::vector<uint8_t> data;
+};
+std::atomic<HANDLE>     g_rpt_handle{INVALID_HANDLE_VALUE};
+std::mutex              g_rpt_mutex;
+std::condition_variable g_rpt_cv;
+std::deque<AsyncRptChunk> g_rpt_queue;
+size_t                  g_rpt_queued_bytes = 0;
+std::atomic<bool>       g_rpt_worker_running{false};
+std::thread             g_rpt_worker_thread;
+constexpr size_t        kMaxRptQueuedBytes = 4u * 1024u * 1024u; // 4 MB cap
+
+bool is_rpt_file_handle(HANDLE hFile) noexcept {
+    if (hFile == nullptr || hFile == INVALID_HANDLE_VALUE) return false;
+    if (GetFileType(hFile) != FILE_TYPE_DISK) return false;
+    wchar_t path_buf[MAX_PATH]{};
+    const DWORD len = GetFinalPathNameByHandleW(hFile, path_buf, MAX_PATH - 1, FILE_NAME_NORMALIZED);
+    if (len < 4 || len >= MAX_PATH) return false;
+    return std::towlower(path_buf[len - 4]) == L'.' &&
+           std::towlower(path_buf[len - 3]) == L'r' &&
+           std::towlower(path_buf[len - 2]) == L'p' &&
+           std::towlower(path_buf[len - 1]) == L't';
+}
+
+void rpt_worker_loop() {
+    // Steer RPT I/O writer to CCX1 (T6..T11) so it never touches Core 0 Main Thread
+    DWORD_PTR pm = 0, sm = 0;
+    if (GetProcessAffinityMask(GetCurrentProcess(), &pm, &sm)) {
+        const DWORD_PTR ccx1 = static_cast<DWORD_PTR>(0x0FC0u) & sm;
+        if (ccx1 != 0) SetThreadAffinityMask(GetCurrentThread(), ccx1);
+    }
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+
+    for (;;) {
+        std::deque<AsyncRptChunk> batch;
+        {
+            std::unique_lock<std::mutex> lk(g_rpt_mutex);
+            g_rpt_cv.wait(lk, []() {
+                return !g_rpt_queue.empty() || !g_rpt_worker_running.load(std::memory_order_acquire);
+            });
+            if (g_rpt_queue.empty() && !g_rpt_worker_running.load(std::memory_order_acquire)) {
+                break;
+            }
+            batch.swap(g_rpt_queue);
+            g_rpt_queued_bytes = 0;
+        }
+        for (const auto& chunk : batch) {
+            if (g_orig_write_file && chunk.handle != INVALID_HANDLE_VALUE && !chunk.data.empty()) {
+                DWORD written = 0;
+                g_orig_write_file(chunk.handle, chunk.data.data(),
+                                  static_cast<DWORD>(chunk.data.size()), &written, nullptr);
+            }
+        }
+    }
+}
+
+BOOL WINAPI hooked_write_file(HANDLE hFile, LPCVOID lpBuffer, DWORD nNumberOfBytesToWrite,
+                              LPDWORD lpNumberOfBytesWritten, LPOVERLAPPED lpOverlapped) {
+    if (lpOverlapped == nullptr && lpBuffer != nullptr &&
+        nNumberOfBytesToWrite > 0 && nNumberOfBytesToWrite <= 65536 &&
+        g_rpt_worker_running.load(std::memory_order_relaxed)) {
+        HANDLE known_rpt = g_rpt_handle.load(std::memory_order_relaxed);
+        bool match = (known_rpt != INVALID_HANDLE_VALUE && hFile == known_rpt);
+        if (!match && known_rpt == INVALID_HANDLE_VALUE && is_rpt_file_handle(hFile)) {
+            g_rpt_handle.compare_exchange_strong(known_rpt, hFile, std::memory_order_release);
+            match = true;
+        }
+        if (match && !g_bench_bypass.load(std::memory_order_relaxed)) {
+            const SharedConfigPod cfg = read_cfg_lockfree();
+            if (cfg.enabled != 0 && cfg.async_rpt_enabled != 0) {
+                bool enqueued = false;
+                {
+                    std::lock_guard<std::mutex> lk(g_rpt_mutex);
+                    if (g_rpt_queued_bytes + nNumberOfBytesToWrite <= kMaxRptQueuedBytes) {
+                        AsyncRptChunk chunk;
+                        chunk.handle = hFile;
+                        chunk.data.resize(nNumberOfBytesToWrite);
+                        std::memcpy(chunk.data.data(), lpBuffer, nNumberOfBytesToWrite);
+                        g_rpt_queued_bytes += nNumberOfBytesToWrite;
+                        g_rpt_queue.push_back(std::move(chunk));
+                        enqueued = true;
+                    }
+                }
+                if (enqueued) {
+                    g_rpt_cv.notify_one();
+                    g_acc_rpt_async_writes.fetch_add(1, std::memory_order_relaxed);
+                    if (lpNumberOfBytesWritten) *lpNumberOfBytesWritten = nNumberOfBytesToWrite;
+                    return TRUE;
+                }
+            }
+        }
+    }
+    return g_orig_write_file(hFile, lpBuffer, nNumberOfBytesToWrite, lpNumberOfBytesWritten, lpOverlapped);
+}
+
+BOOL WINAPI hooked_flush_file_buffers(HANDLE hFile) {
+    const HANDLE known_rpt = g_rpt_handle.load(std::memory_order_relaxed);
+    if (known_rpt != INVALID_HANDLE_VALUE && hFile == known_rpt &&
+        !g_bench_bypass.load(std::memory_order_relaxed) &&
+        g_rpt_worker_running.load(std::memory_order_relaxed)) {
+        const SharedConfigPod cfg = read_cfg_lockfree();
+        if (cfg.enabled != 0 && cfg.async_rpt_enabled != 0) {
+            return TRUE; // Async worker handles batched disk writes on CCX1
+        }
+    }
+    return g_orig_flush_file_buffers(hFile);
+}
+
+// Pure POD + SEH helper: runs inside RV4 parallel worker threads (cSim::DoWork +0x1388740)
+// to filter distant non-critical entities out of the Main Thread deferred queue with zero Thread 0 cost.
+void seh_vhc_filter_csim_deferred(const uint8_t* exe_base,
+                                  void* job,
+                                  uint32_t frame_idx,
+                                  uint8_t stride,
+                                  float near_dist_m,
+                                  bool do_filter,
+                                  uint32_t* out_parallel,
+                                  uint32_t* out_kept,
+                                  uint32_t* out_throt) noexcept {
+    if (!exe_base || !job) return;
+    __try {
+        const uintptr_t j = reinterpret_cast<uintptr_t>(job);
+        const int64_t chunk_cnt = *reinterpret_cast<const int64_t*>(j + 0x28u);
+        int32_t def_cnt = *reinterpret_cast<const int32_t*>(j + 0x40u);
+        if (chunk_cnt < 0 || chunk_cnt > 100000 || def_cnt < 0 || def_cnt > 100000) return;
+
+        const uint32_t par = (chunk_cnt > def_cnt) ? static_cast<uint32_t>(chunk_cnt - def_cnt) : 0u;
+        *out_parallel = par;
+
+        if (!do_filter || stride <= 1u || def_cnt == 0) {
+            *out_kept = static_cast<uint32_t>(def_cnt);
+            *out_throt = 0u;
+            return;
+        }
+
+        const uintptr_t gworld = *reinterpret_cast<const uintptr_t*>(exe_base + rv4_v222::kRvaGWorld);
+        if (gworld < 0x10000u) {
+            *out_kept = static_cast<uint32_t>(def_cnt);
+            return;
+        }
+        const uintptr_t cam_frame = *reinterpret_cast<const uintptr_t*>(gworld + 0xDF0u);
+        if (cam_frame < 0x10000u) {
+            *out_kept = static_cast<uint32_t>(def_cnt);
+            return;
+        }
+        const Vec3 cam_pos = *reinterpret_cast<const Vec3*>(cam_frame + 0x2Cu);
+        if (!std::isfinite(cam_pos.x) || !std::isfinite(cam_pos.y) || !std::isfinite(cam_pos.z)) {
+            *out_kept = static_cast<uint32_t>(def_cnt);
+            return;
+        }
+
+        void** def_arr = *reinterpret_cast<void***>(j + 0x38u);
+        if (!def_arr) {
+            *out_kept = static_cast<uint32_t>(def_cnt);
+            return;
+        }
+
+        const float near_sq = near_dist_m * near_dist_m;
+        int32_t write_idx = 0;
+        uint32_t throt = 0;
+
+        for (int32_t i = 0; i < def_cnt; ++i) {
+            void* ent = def_arr[i];
+            if (!ent) continue;
+
+            bool keep = true;
+            const uintptr_t e_addr = reinterpret_cast<uintptr_t>(ent);
+            const int32_t refcnt = *reinterpret_cast<const int32_t*>(e_addr + 0x08u);
+            if (refcnt > 1) {
+                const uintptr_t vtbl = *reinterpret_cast<const uintptr_t*>(e_addr);
+                if (vtbl >= 0x10000u) {
+                    auto vfn_get_vis = *reinterpret_cast<VfnGetVisState1A8 const*>(vtbl + 0x1A8u);
+                    void* vis = vfn_get_vis(ent);
+                    if (vis != nullptr) {
+                        const Vec3 e_pos = *reinterpret_cast<const Vec3*>(reinterpret_cast<uintptr_t>(vis) + 0x2Cu);
+                        if (std::isfinite(e_pos.x) && std::isfinite(e_pos.y) && std::isfinite(e_pos.z)) {
+                            const float dx = e_pos.x - cam_pos.x;
+                            const float dy = e_pos.y - cam_pos.y;
+                            const float dz = e_pos.z - cam_pos.z;
+                            const float dist_sq = dx * dx + dy * dy + dz * dz;
+                            if (dist_sq > near_sq) {
+                                const uint32_t slot_hash = static_cast<uint32_t>((e_addr >> 4) + frame_idx);
+                                if ((slot_hash % stride) != 0u) {
+                                    keep = false;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (keep) {
+                def_arr[write_idx++] = ent;
+            } else {
+                // Mirror cSim::DoWork's `lock inc dword ptr [rax+8]` safely (refcnt > 1 guaranteed above)
+                InterlockedDecrement(reinterpret_cast<volatile LONG*>(e_addr + 0x08u));
+                ++throt;
+            }
+        }
+
+        *reinterpret_cast<int32_t*>(j + 0x40u) = write_idx;
+        *out_kept = static_cast<uint32_t>(write_idx);
+        *out_throt = throt;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        // Leave native deferred queue untouched on any unexpected pointer layout
+    }
+}
+
+void __fastcall hooked_csim_dowork(void* job) {
+    // 1. Run native RV4 parallel simulation in this worker thread first
+    g_orig_csim_dowork(job);
+
+    // 2. Embedded Virtual HC: triage Main Thread deferred queue right here inside the worker thread!
+    const SharedConfigPod cfg = read_cfg_lockfree();
+    const bool bypass = g_bench_bypass.load(std::memory_order_relaxed);
+    const bool rollback = g_pub_no_gain_rollback.load(std::memory_order_relaxed);
+    const uint8_t stride = g_pub_sim_stride.load(std::memory_order_relaxed);
+    const bool do_filter = (!bypass && !rollback && cfg.enabled != 0 && cfg.virtual_hc_enabled != 0 && stride > 1u);
+
+    uint32_t par = 0, kept = 0, throt = 0;
+    seh_vhc_filter_csim_deferred(
+        g_exe_base, job, g_frame_index.load(std::memory_order_relaxed),
+        stride, std::max(80.0f, cfg.virtual_hc_near_dist_m), do_filter,
+        &par, &kept, &throt);
+
+    g_acc_vhc_parallel.fetch_add(par, std::memory_order_relaxed);
+    g_acc_vhc_def_kept.fetch_add(kept, std::memory_order_relaxed);
+    g_acc_vhc_def_throt.fetch_add(throt, std::memory_order_relaxed);
+}
 
 thread_local uint32_t tl_sqf_depth = 0;
 
@@ -528,7 +785,7 @@ uint8_t Rv4EngineHooks::install() {
     g_exe_size = static_cast<size_t>(mi.SizeOfImage);
 
     const Rv4SignatureReport sig = verify_rv4_v222_image(g_exe_base, g_exe_size);
-    if (!sig.prepare_render_ok && !sig.update_entities_ok && !sig.sqf_vm_ok && !sig.script_vm_sim_ok) {
+    if (!sig.prepare_render_ok && !sig.update_entities_ok && !sig.sqf_vm_ok && !sig.script_vm_sim_ok && !sig.csim_dowork_ok) {
         Logger::instance().warn("RV4Hooks",
             "Assinaturas RV4 v2.22 nao encontradas neste executavel - hooks nativos desativados com seguranca.");
         return 0;
@@ -607,6 +864,40 @@ uint8_t Rv4EngineHooks::install() {
         }
     }
 
+    if (sig.csim_dowork_ok) {
+        void* addr = const_cast<uint8_t*>(g_exe_base + rv4_v222::kRvaCSimDoWork);
+        if (MH_CreateHook(addr, reinterpret_cast<void*>(&hooked_csim_dowork),
+                          reinterpret_cast<void**>(&g_orig_csim_dowork)) == MH_OK &&
+            MH_EnableHook(addr) == MH_OK) {
+            g_target_csim_dowork = addr;
+            mask |= 0x10u;
+            Logger::instance().info("RV4Hooks",
+                "Virtual HC Embutido instalado em cSim::DoWork (+0x1388740) [triagem paralela nos workers]");
+        } else {
+            Logger::instance().warn("RV4Hooks", "Falha ao instalar Virtual HC em cSim::DoWork (+0x1388740)");
+        }
+    }
+
+    // v0.7.0: Install Async RPT I/O offload (WriteFile / FlushFileBuffers -> CCX1 worker thread)
+    if (HMODULE hK32 = GetModuleHandleW(L"kernel32.dll")) {
+        void* pWrite = reinterpret_cast<void*>(GetProcAddress(hK32, "WriteFile"));
+        void* pFlush = reinterpret_cast<void*>(GetProcAddress(hK32, "FlushFileBuffers"));
+        if (pWrite && pFlush &&
+            MH_CreateHook(pWrite, reinterpret_cast<void*>(&hooked_write_file),
+                          reinterpret_cast<void**>(&g_orig_write_file)) == MH_OK &&
+            MH_CreateHook(pFlush, reinterpret_cast<void*>(&hooked_flush_file_buffers),
+                          reinterpret_cast<void**>(&g_orig_flush_file_buffers)) == MH_OK) {
+            g_rpt_worker_running.store(true, std::memory_order_release);
+            g_rpt_worker_thread = std::thread(rpt_worker_loop);
+            if (MH_EnableHook(pWrite) == MH_OK && MH_EnableHook(pFlush) == MH_OK) {
+                g_target_write_file = pWrite;
+                g_target_flush_file = pFlush;
+                Logger::instance().info("RV4Hooks",
+                    "Offload Assincrono de .rpt ativado (WriteFile/FlushFileBuffers -> CCX1)");
+            }
+        }
+    }
+
     g_installed_mask.store(mask, std::memory_order_release);
     return mask;
 }
@@ -635,6 +926,27 @@ void Rv4EngineHooks::uninstall() {
         MH_DisableHook(g_target_script_vm_sim);
         MH_RemoveHook(g_target_script_vm_sim);
         g_target_script_vm_sim = nullptr;
+    }
+    if (g_target_csim_dowork) {
+        MH_DisableHook(g_target_csim_dowork);
+        MH_RemoveHook(g_target_csim_dowork);
+        g_target_csim_dowork = nullptr;
+    }
+    if (g_target_write_file) {
+        MH_DisableHook(g_target_write_file);
+        MH_RemoveHook(g_target_write_file);
+        g_target_write_file = nullptr;
+    }
+    if (g_target_flush_file) {
+        MH_DisableHook(g_target_flush_file);
+        MH_RemoveHook(g_target_flush_file);
+        g_target_flush_file = nullptr;
+    }
+    if (g_rpt_worker_running.exchange(false, std::memory_order_acq_rel)) {
+        g_rpt_cv.notify_all();
+        if (g_rpt_worker_thread.joinable()) {
+            g_rpt_worker_thread.join();
+        }
     }
 }
 
@@ -673,6 +985,11 @@ void Rv4EngineHooks::on_present_frame(float last_frame_ms, float avg_frame_ms, u
     g_last_sqf_sched_ms.store(static_cast<float>(static_cast<double>(sqf_sched_ticks) * g_qpc_to_ms), std::memory_order_relaxed);
     g_last_sqf_unsched_ms.store(static_cast<float>(static_cast<double>(sqf_unsched_ticks) * g_qpc_to_ms), std::memory_order_relaxed);
     g_last_sqf_peak_ms.store(static_cast<float>(static_cast<double>(sqf_peak) * g_qpc_to_ms), std::memory_order_relaxed);
+
+    g_last_vhc_parallel.store(g_acc_vhc_parallel.exchange(0, std::memory_order_relaxed), std::memory_order_relaxed);
+    g_last_vhc_def_kept.store(g_acc_vhc_def_kept.exchange(0, std::memory_order_relaxed), std::memory_order_relaxed);
+    g_last_vhc_def_throt.store(g_acc_vhc_def_throt.exchange(0, std::memory_order_relaxed), std::memory_order_relaxed);
+    g_last_rpt_async_writes.store(g_acc_rpt_async_writes.exchange(0, std::memory_order_relaxed), std::memory_order_relaxed);
 
     const SharedConfigPod cfg = read_cfg_lockfree();
 
@@ -738,6 +1055,11 @@ Rv4HooksTelemetry Rv4EngineHooks::snapshot_telemetry() const noexcept {
     t.sqf_peak_block_ms = g_last_sqf_peak_ms.load(std::memory_order_relaxed);
     t.sqf_calls_per_frame = g_last_sqf_calls.load(std::memory_order_relaxed);
     t.sqf_sched_clamps_per_frame = g_last_sqf_sched_clamps.load(std::memory_order_relaxed);
+
+    t.vhc_parallel_sim = g_last_vhc_parallel.load(std::memory_order_relaxed);
+    t.vhc_deferred_kept = g_last_vhc_def_kept.load(std::memory_order_relaxed);
+    t.vhc_deferred_throttled = g_last_vhc_def_throt.load(std::memory_order_relaxed);
+    t.rpt_async_writes = g_last_rpt_async_writes.load(std::memory_order_relaxed);
 
     t.bench_phase_remaining_s = g_pub_bench_rem_s.load(std::memory_order_relaxed);
     t.bench_off_avg_fps = g_pub_bench_off_fps.load(std::memory_order_relaxed);

@@ -35,6 +35,9 @@ struct Rv4HooksTelemetry {
     uint32_t vhc_deferred_throttled = 0;
     uint32_t rpt_async_writes = 0;
 
+    uint32_t sqf_offender_count = 0;
+    SqfOffenderEntry sqf_offenders[kMaxSqfOffenders]{};
+
     float bench_phase_remaining_s = 0.0f;
     float bench_off_avg_fps = 0.0f;
     float bench_off_p95_ms = 0.0f;

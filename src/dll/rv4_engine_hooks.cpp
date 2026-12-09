@@ -350,7 +350,180 @@ void __fastcall hooked_csim_dowork(void* job) {
 
 thread_local uint32_t tl_sqf_depth = 0;
 
-SharedConfigPod read_cfg_lockfree() noexcept;
+// v0.7.1: Live Top 5 SQF Offenders tracker (tracks scripts/expressions >= 0.40ms over 1-second windows)
+constexpr size_t kSqfOffenderPoolSize = 48;
+struct SqfOffenderAccum {
+    char label[72]{};
+    double total_ms = 0.0;
+    float peak_ms = 0.0f;
+    uint32_t calls = 0;
+    uint8_t is_scheduled = 0;
+    bool used = false;
+};
+std::mutex g_sqf_offender_mutex;
+SqfOffenderAccum g_sqf_offender_acc[kSqfOffenderPoolSize]{};
+float g_sqf_offender_window_sec = 0.0f;
+uint32_t g_pub_sqf_offender_count = 0;
+SqfOffenderEntry g_pub_sqf_offenders[kMaxSqfOffenders]{};
+
+bool seh_try_read_rstring(uintptr_t rstr_ptr, char* out, size_t out_cap, bool* out_looks_like_path) noexcept {
+    if (rstr_ptr < 0x10000u || rstr_ptr > 0x00007FFFFFFFFFFFu || !out || out_cap < 8) return false;
+    __try {
+        const int32_t refcnt = *reinterpret_cast<const int32_t*>(rstr_ptr + 0x00u);
+        const uint64_t len   = *reinterpret_cast<const uint64_t*>(rstr_ptr + 0x08u);
+        if (refcnt < 1 || refcnt > 5000000 || len < 4 || len > 131072) return false;
+
+        const char* txt = reinterpret_cast<const char*>(rstr_ptr + 0x10u);
+        // Quick ASCII printability check on first few bytes
+        size_t check_n = (len < 12) ? static_cast<size_t>(len) : 12u;
+        size_t printable = 0;
+        for (size_t i = 0; i < check_n; ++i) {
+            const unsigned char c = static_cast<unsigned char>(txt[i]);
+            if (c == 0) break;
+            if ((c >= 32 && c < 127) || c == '\t' || c == '\r' || c == '\n') ++printable;
+        }
+        if (printable * 4 < check_n * 3) return false;
+
+        // Skip leading whitespace and `#line N ` directive if present
+        size_t start = 0;
+        const size_t max_scan = (len < 256) ? static_cast<size_t>(len) : 256u;
+        while (start < max_scan && (txt[start] == ' ' || txt[start] == '\t' || txt[start] == '\r' || txt[start] == '\n')) {
+            ++start;
+        }
+        if (start + 6 < max_scan && std::memcmp(txt + start, "#line ", 6) == 0) {
+            start += 6;
+            while (start < max_scan && txt[start] >= '0' && txt[start] <= '9') ++start;
+            while (start < max_scan && (txt[start] == ' ' || txt[start] == '"')) ++start;
+        }
+
+        bool has_path_hint = false;
+        size_t w = 0;
+        for (size_t i = start; i < max_scan && w + 1 < out_cap; ++i) {
+            const unsigned char c = static_cast<unsigned char>(txt[i]);
+            if (c == 0) break;
+            if (c == '"' && has_path_hint) break;
+            if (c == '\\' || c == '/') has_path_hint = true;
+            if (c == '\r' || c == '\n' || c == '\t') {
+                if (w > 0 && out[w - 1] != ' ') out[w++] = ' ';
+            } else if (c >= 32 && c < 127) {
+                out[w++] = static_cast<char>(c);
+            }
+        }
+        while (w > 0 && out[w - 1] == ' ') --w;
+        if (w < 3) return false;
+        out[w] = '\0';
+
+        if (std::strstr(out, ".sqf") != nullptr || std::strstr(out, ".SQF") != nullptr ||
+            std::strstr(out, ".fsm") != nullptr || std::strstr(out, ".hpp") != nullptr) {
+            has_path_hint = true;
+        }
+        if (out_looks_like_path) *out_looks_like_path = has_path_hint;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void seh_extract_sqf_label(void* vm_ctx, void* game_state, char* out_buf, size_t out_cap) noexcept {
+    if (!out_buf || out_cap < 8) return;
+    out_buf[0] = '\0';
+    __try {
+        char best_fallback[72]{};
+        if (vm_ctx != nullptr) {
+            const uintptr_t vm = reinterpret_cast<uintptr_t>(vm_ctx);
+            const int32_t stack_sz = *reinterpret_cast<const int32_t*>(vm + 0x10u);
+            if (stack_sz > 0 && stack_sz <= 1024) {
+                const uintptr_t* arr = *reinterpret_cast<const uintptr_t* const*>(vm + 0x08u);
+                if (arr != nullptr) {
+                    // Inspect top frame first, then root frame (arr[0]) for file path or expression
+                    const int32_t indices[2] = { stack_sz - 1, 0 };
+                    const int32_t n_idx = (stack_sz > 1) ? 2 : 1;
+                    for (int k = 0; k < n_idx; ++k) {
+                        const uintptr_t item = arr[indices[k]];
+                        if (item < 0x10000u) continue;
+                        for (uint32_t off = 0x18u; off <= 0x68u; off += 0x08u) {
+                            const uintptr_t cand = *reinterpret_cast<const uintptr_t*>(item + off);
+                            char tmp[72]{};
+                            bool is_path = false;
+                            if (seh_try_read_rstring(cand, tmp, sizeof(tmp), &is_path)) {
+                                if (is_path) {
+                                    std::strncpy(out_buf, tmp, out_cap - 1);
+                                    out_buf[out_cap - 1] = '\0';
+                                    return;
+                                }
+                                if (best_fallback[0] == '\0') {
+                                    std::strncpy(best_fallback, tmp, sizeof(best_fallback) - 1);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (best_fallback[0] != '\0') {
+            std::strncpy(out_buf, best_fallback, out_cap - 1);
+            out_buf[out_cap - 1] = '\0';
+            return;
+        }
+        if (game_state != nullptr) {
+            const uintptr_t gs = reinterpret_cast<uintptr_t>(game_state);
+            const uintptr_t eval_ctx = *reinterpret_cast<const uintptr_t*>(gs + 0x268u);
+            if (eval_ctx >= 0x10000u) {
+                const uintptr_t rstr = *reinterpret_cast<const uintptr_t*>(eval_ctx + 0x28u);
+                bool is_path = false;
+                if (seh_try_read_rstring(rstr, out_buf, out_cap, &is_path)) {
+                    return;
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    if (out_buf[0] == '\0') {
+        std::strncpy(out_buf, "<sqf_anonymous>", out_cap - 1);
+        out_buf[out_cap - 1] = '\0';
+    }
+}
+
+void record_sqf_offender(const char* label, double dt_ms, bool is_scheduled) noexcept {
+    if (!label || label[0] == '\0' || dt_ms < 0.40) return;
+    std::lock_guard<std::mutex> lk(g_sqf_offender_mutex);
+    const uint8_t sched_flag = is_scheduled ? 1u : 0u;
+    int empty_slot = -1;
+    int min_slot = 0;
+    double min_total = 1e18;
+
+    for (size_t i = 0; i < kSqfOffenderPoolSize; ++i) {
+        if (!g_sqf_offender_acc[i].used) {
+            if (empty_slot < 0) empty_slot = static_cast<int>(i);
+            continue;
+        }
+        if (g_sqf_offender_acc[i].is_scheduled == sched_flag &&
+            std::strcmp(g_sqf_offender_acc[i].label, label) == 0) {
+            g_sqf_offender_acc[i].total_ms += dt_ms;
+            if (static_cast<float>(dt_ms) > g_sqf_offender_acc[i].peak_ms) {
+                g_sqf_offender_acc[i].peak_ms = static_cast<float>(dt_ms);
+            }
+            ++g_sqf_offender_acc[i].calls;
+            return;
+        }
+        if (g_sqf_offender_acc[i].total_ms < min_total) {
+            min_total = g_sqf_offender_acc[i].total_ms;
+            min_slot = static_cast<int>(i);
+        }
+    }
+
+    const int dst = (empty_slot >= 0) ? empty_slot : min_slot;
+    if (empty_slot < 0 && dt_ms <= min_total) return;
+
+    auto& e = g_sqf_offender_acc[dst];
+    std::strncpy(e.label, label, sizeof(e.label) - 1);
+    e.label[sizeof(e.label) - 1] = '\0';
+    e.total_ms = dt_ms;
+    e.peak_ms = static_cast<float>(dt_ms);
+    e.calls = 1;
+    e.is_scheduled = sched_flag;
+    e.used = true;
+}
 
 bool __fastcall hooked_sqf_vm_execute(void* a1, void* a2, uint32_t a3, void* a4, void* a5) {
     g_acc_sqf_calls.fetch_add(1, std::memory_order_relaxed);
@@ -358,7 +531,9 @@ bool __fastcall hooked_sqf_vm_execute(void* a1, void* a2, uint32_t a3, void* a4,
     const bool is_scheduled = (a5 != nullptr) &&
         (*reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(a5) + 0x08u) != 0u);
     LARGE_INTEGER t0{};
+    char label_buf[72]{};
     if (depth == 0) {
+        seh_extract_sqf_label(a1, a2, label_buf, sizeof(label_buf));
         QueryPerformanceCounter(&t0);
     }
 
@@ -366,6 +541,7 @@ bool __fastcall hooked_sqf_vm_execute(void* a1, void* a2, uint32_t a3, void* a4,
         uint32_t depth;
         bool is_scheduled;
         LARGE_INTEGER t0;
+        const char* label;
         ~SqfTimingGuard() {
             --tl_sqf_depth;
             if (depth == 0) {
@@ -384,9 +560,13 @@ bool __fastcall hooked_sqf_vm_execute(void* a1, void* a2, uint32_t a3, void* a4,
                 while (dt > cur_peak &&
                        !g_acc_sqf_peak_ticks.compare_exchange_weak(cur_peak, dt, std::memory_order_relaxed)) {
                 }
+                const double dt_ms = static_cast<double>(dt) * g_qpc_to_ms;
+                if (dt_ms >= 0.40) {
+                    record_sqf_offender(label, dt_ms, is_scheduled);
+                }
             }
         }
-    } guard{depth, is_scheduled, t0};
+    } guard{depth, is_scheduled, t0, label_buf};
 
     return g_orig_sqf_vm_execute(a1, a2, a3, a4, a5);
 }
@@ -1027,6 +1207,36 @@ void Rv4EngineHooks::on_present_frame(float last_frame_ms, float avg_frame_ms, u
         : 0.0166f;
     g_adaptive.update_frame_budget(dt_sec, avg_frame_ms, cfg);
 
+    // v0.7.1: Publish Top 5 SQF Offenders every 1.0 second
+    {
+        std::lock_guard<std::mutex> lk(g_sqf_offender_mutex);
+        g_sqf_offender_window_sec += dt_sec;
+        if (g_sqf_offender_window_sec >= 1.0f) {
+            const float inv_sec = 1.0f / std::max(0.5f, g_sqf_offender_window_sec);
+            SqfOffenderEntry ranked[kSqfOffenderPoolSize]{};
+            size_t count = 0;
+            for (size_t i = 0; i < kSqfOffenderPoolSize; ++i) {
+                if (!g_sqf_offender_acc[i].used) continue;
+                auto& r = ranked[count++];
+                std::memcpy(r.label, g_sqf_offender_acc[i].label, sizeof(r.label));
+                r.total_ms_per_sec = static_cast<float>(g_sqf_offender_acc[i].total_ms) * inv_sec;
+                r.peak_ms = g_sqf_offender_acc[i].peak_ms;
+                r.calls_per_sec = static_cast<uint32_t>(static_cast<float>(g_sqf_offender_acc[i].calls) * inv_sec + 0.5f);
+                r.is_scheduled = g_sqf_offender_acc[i].is_scheduled;
+                g_sqf_offender_acc[i] = {};
+            }
+            std::sort(ranked, ranked + count, [](const SqfOffenderEntry& a, const SqfOffenderEntry& b) {
+                return a.total_ms_per_sec > b.total_ms_per_sec;
+            });
+            const size_t pub_n = std::min(count, static_cast<size_t>(kMaxSqfOffenders));
+            g_pub_sqf_offender_count = static_cast<uint32_t>(pub_n);
+            for (size_t i = 0; i < pub_n; ++i) {
+                g_pub_sqf_offenders[i] = ranked[i];
+            }
+            g_sqf_offender_window_sec = 0.0f;
+        }
+    }
+
     g_pub_obj_dist_m.store(g_adaptive.adaptive_obj_dist_m(), std::memory_order_relaxed);
     g_pub_shd_dist_m.store(g_adaptive.adaptive_shadow_dist_m(), std::memory_order_relaxed);
     g_pub_sim_stride.store(g_adaptive.active_sim_stride(), std::memory_order_relaxed);
@@ -1060,6 +1270,14 @@ Rv4HooksTelemetry Rv4EngineHooks::snapshot_telemetry() const noexcept {
     t.vhc_deferred_kept = g_last_vhc_def_kept.load(std::memory_order_relaxed);
     t.vhc_deferred_throttled = g_last_vhc_def_throt.load(std::memory_order_relaxed);
     t.rpt_async_writes = g_last_rpt_async_writes.load(std::memory_order_relaxed);
+
+    {
+        std::lock_guard<std::mutex> lk(g_sqf_offender_mutex);
+        t.sqf_offender_count = g_pub_sqf_offender_count;
+        for (uint32_t i = 0; i < t.sqf_offender_count && i < kMaxSqfOffenders; ++i) {
+            t.sqf_offenders[i] = g_pub_sqf_offenders[i];
+        }
+    }
 
     t.bench_phase_remaining_s = g_pub_bench_rem_s.load(std::memory_order_relaxed);
     t.bench_off_avg_fps = g_pub_bench_off_fps.load(std::memory_order_relaxed);

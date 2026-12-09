@@ -446,6 +446,11 @@ void populate_rv4_telemetry(FrameTelemetry& ft, const SharedConfigPod& cfg) {
     ft.vhc_deferred_throttled = rv4.vhc_deferred_throttled;
     ft.rpt_async_writes = rv4.rpt_async_writes;
 
+    ft.sqf_offender_count = rv4.sqf_offender_count;
+    for (uint32_t i = 0; i < ft.sqf_offender_count && i < kMaxSqfOffenders; ++i) {
+        ft.sqf_offenders[i] = rv4.sqf_offenders[i];
+    }
+
     ft.bench_phase_remaining_s = rv4.bench_phase_remaining_s;
     ft.bench_off_avg_fps = rv4.bench_off_avg_fps;
     ft.bench_off_p95_ms = rv4.bench_off_p95_ms;
@@ -608,6 +613,22 @@ void standalone_monitor_loop() {
                           cpu.core_usage_pct[0], cpu.core_usage_pct[2],
                           cpu.core_usage_pct[6], cpu.core_usage_pct[8]);
             Logger::instance().info("Telemetry", msg);
+            if (ft.sqf_offender_count > 0) {
+                std::string off_msg = "Top SQF Offenders (>=0.4ms):";
+                const uint32_t show_n = std::min(ft.sqf_offender_count, 3u);
+                for (uint32_t i = 0; i < show_n; ++i) {
+                    char obuf[160];
+                    std::snprintf(obuf, sizeof(obuf), " #%u[%s %.1fms/s pk=%.1fms %u/s '%s']",
+                                  i + 1,
+                                  ft.sqf_offenders[i].is_scheduled ? "SCH" : "UNSCH",
+                                  ft.sqf_offenders[i].total_ms_per_sec,
+                                  ft.sqf_offenders[i].peak_ms,
+                                  ft.sqf_offenders[i].calls_per_sec,
+                                  ft.sqf_offenders[i].label);
+                    off_msg += obuf;
+                }
+                Logger::instance().info("SQFTop", off_msg);
+            }
         }
     }
 }

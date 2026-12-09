@@ -104,7 +104,7 @@ void OverlayUI::render_imgui() {
 
     ImGui::SetNextWindowSize(ImVec2(620.0f, 560.0f), ImGuiCond_FirstUseEver);
     bool open = true;
-    if (!ImGui::Begin("A3Perf v0.7.0 - Virtual HC & RV4 Multi-Core Control [F9]", &open, ImGuiWindowFlags_NoCollapse)) {
+    if (!ImGui::Begin("A3Perf v0.7.1 - Virtual HC & SQF Offenders [F9]", &open, ImGuiWindowFlags_NoCollapse)) {
         ImGui::End();
         if (!open) set_visible(false);
         return;
@@ -152,6 +152,17 @@ void OverlayUI::render_imgui() {
         rv4_live.vhc_deferred_kept,
         rv4_live.vhc_deferred_throttled,
         rv4_live.rpt_async_writes);
+    if (rv4_live.sqf_offender_count > 0) {
+        ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.30f, 1.0f), "Top SQF Offenders (ms/s na Thread 0):");
+        for (uint32_t i = 0; i < rv4_live.sqf_offender_count && i < kMaxSqfOffenders; ++i) {
+            const auto& o = rv4_live.sqf_offenders[i];
+            ImGui::TextColored(
+                (!o.is_scheduled && o.total_ms_per_sec > 80.0f) ? ImVec4(1.0f, 0.40f, 0.30f, 1.0f) : ImVec4(0.85f, 0.90f, 0.95f, 1.0f),
+                "  #%u [%-5s] %6.1f ms/s (pk %4.1fms, %3u/s)  %s",
+                i + 1, o.is_scheduled ? "SCHED" : "UNSCH",
+                o.total_ms_per_sec, o.peak_ms, o.calls_per_sec, o.label);
+        }
+    }
     ImGui::Separator();
 
     // Presets + 1-Click A/B Benchmark Bar

@@ -158,7 +158,7 @@ void LauncherUI::render() {
     const bool session_running = callbacks_.is_session_running ? callbacks_.is_session_running() : false;
 
     // Header
-    ImGui::TextColored(ImVec4(0.95f, 0.67f, 0.20f, 1.0f), "A3PERF v0.7.0 VIRTUAL HC & MULTI-CORE CENTER");
+    ImGui::TextColored(ImVec4(0.95f, 0.67f, 0.20f, 1.0f), "A3PERF v0.7.1 VIRTUAL HC & SQF DETECTOR");
     ImGui::SameLine(ImGui::GetWindowWidth() - 420.0f);
     ImGui::TextColored(client_online ? ImVec4(0.30f, 0.90f, 0.45f, 1.0f) : ImVec4(0.75f, 0.75f, 0.75f, 1.0f),
                        "Arma 3 DLL: %s", client_online ? "CONECTADA" : "Aguardando jogo");
@@ -402,6 +402,15 @@ void LauncherUI::render() {
                             client_ft_.vhc_deferred_kept,
                             client_ft_.vhc_deferred_throttled,
                             client_ft_.rpt_async_writes);
+                if (client_ft_.sqf_offender_count > 0) {
+                    ImGui::SeparatorText("Top 5 SQF Offenders (Thread 0)");
+                    for (uint32_t i = 0; i < client_ft_.sqf_offender_count && i < kMaxSqfOffenders; ++i) {
+                        const auto& o = client_ft_.sqf_offenders[i];
+                        ImGui::Text("#%u [%-5s] %6.1f ms/s (pk %4.1fms, %3u/s)  %s",
+                                    i + 1, o.is_scheduled ? "SCHED" : "UNSCH",
+                                    o.total_ms_per_sec, o.peak_ms, o.calls_per_sec, o.label);
+                    }
+                }
             } else {
                 ImGui::TextDisabled("Jogo offline - exibindo telemetria local da CPU.");
             }

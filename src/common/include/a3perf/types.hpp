@@ -8,6 +8,16 @@ namespace a3perf {
 
 constexpr uint32_t kMaxLogicalCpus = 64;
 constexpr uint32_t kMaxHeadlessClients = 4;
+constexpr uint32_t kMaxSqfOffenders = 5;
+
+struct SqfOffenderEntry {
+    char label[72]{};
+    float total_ms_per_sec = 0.0f;
+    float peak_ms = 0.0f;
+    uint32_t calls_per_sec = 0;
+    uint8_t is_scheduled = 0; // 0 = UNSCHED (call/EachFrame), 1 = SCHED (spawn)
+    uint8_t pad[3]{};
+};
 
 enum class ProcessRole : uint8_t {
     Unknown = 0,
@@ -102,6 +112,10 @@ struct FrameTelemetry {
     uint32_t vhc_deferred_kept = 0;
     uint32_t vhc_deferred_throttled = 0;
     uint32_t rpt_async_writes = 0;
+
+    // v0.7.1: Top 5 heavy SQF scripts/expressions (>=0.4ms) identified live from VMContext
+    uint32_t sqf_offender_count = 0;
+    SqfOffenderEntry sqf_offenders[kMaxSqfOffenders]{};
 
     // v0.5.0: Automatic 30s A/B Benchmark (15s OFF -> 15s ON)
     float bench_phase_remaining_s = 0.0f;

@@ -72,7 +72,7 @@ struct SharedConfigPod {
     uint8_t eachframe_auto_throttle = 1;    // Auto-throttle heavy non-whitelisted EachFrame handlers when FPS < target
     uint8_t eachframe_max_divisor = 3;      // Max auto divisor (2, 3, or 4)
     uint8_t pad6 = 0;
-    float eachframe_heavy_threshold_ms = 0.8f; // Handlers averaging >= this ms/frame are eligible for auto-throttling
+    float eachframe_heavy_threshold_ms = 0.5f; // Handlers averaging >= this ms/frame are eligible for auto-throttling
     struct EachFrameOverridePod {
         int32_t handler_id = -1;
         uint8_t divisor = 0; // 0=auto, 1=1/1, 2=1/2, 3=1/3, 4=1/4

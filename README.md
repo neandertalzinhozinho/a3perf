@@ -2,7 +2,7 @@
 
 Otimizador nativo em **C++20 (x64 / MSVC / MinHook / DX11 Dear ImGui)** projetado para eliminar o gargalo single-thread da Main Thread (`T0`) do Arma 3 (`v2.22`, **sem BattlEye**), mirando **60 FPS estáveis** em batalhas massivas com **50+ mods** — **100% universal** (qualquer modo de jogo, qualquer modpack, zero edição manual de mods).
 
-> **Status Atual:** **`v0.8.0-pre-alpha`** — empacotado em [`builds/v0.8.0/`](file:///d:/PROJETOS/ARMA3PERFORMANCE/builds/v0.8.0/) (**10/10 suítes CTest aprovadas**, **7 hooks nativos RV4 `0x7F`** + Async `.rpt` Offload + **EachFrame Rate-Limiter Seletivo** via IDA Pro 9.3 Hex-Rays).
+> **Status Atual:** **`v0.8.1-pre-alpha`** — empacotado em [`builds/v0.8.1/`](file:///d:/PROJETOS/ARMA3PERFORMANCE/builds/v0.8.1/) (**10/10 suítes CTest aprovadas**, **7 hooks nativos RV4 `0x7F`** + `ThreadRedistributor v8` com hard-pin `T0` e 5 workers RV4 1-para-1 + `EachFrame Rate-Limiter`).
 
 ---
 

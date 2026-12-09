@@ -241,19 +241,39 @@ void ensure_core_init() {
 
 // High-resolution NT timer (0.5 ms) to slash NtDelayExecution / wait wake-up overshoot
 using NtSetTimerResolutionFn = long(__stdcall*)(unsigned long DesiredResolution, unsigned char SetResolution, unsigned long* CurrentResolution);
+using NtQueryInformationThreadFn = long(__stdcall*)(HANDLE ThreadHandle, unsigned long ThreadInformationClass, void* ThreadInformation, unsigned long ThreadInformationLength, unsigned long* ReturnLength);
 
 void set_high_res_timer(bool enable) {
+    static bool s_last_enabled = false;
+    if (enable == s_last_enabled) return;
     HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
     if (!ntdll) return;
     auto fn = reinterpret_cast<NtSetTimerResolutionFn>(GetProcAddress(ntdll, "NtSetTimerResolution"));
     if (!fn) return;
     unsigned long actual = 0;
     const long st = fn(5000, enable ? 1 : 0, &actual); // 5000 * 100ns = 0.5 ms
-    if (st >= 0 && enable) {
+    if (st >= 0) {
+        s_last_enabled = enable;
         char msg[128];
-        std::snprintf(msg, sizeof(msg), "NtSetTimerResolution enabled: actual=%.3f ms", static_cast<double>(actual) / 10000.0);
+        std::snprintf(msg, sizeof(msg), "NtSetTimerResolution %s: actual=%.3f ms",
+                      enable ? "ENABLED" : "RESTORED",
+                      static_cast<double>(actual) / 10000.0);
         Logger::instance().info("Timer", msg);
     }
+}
+
+void* query_thread_start_address(HANDLE hThread) noexcept {
+    static NtQueryInformationThreadFn s_fn = []() -> NtQueryInformationThreadFn {
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        return ntdll ? reinterpret_cast<NtQueryInformationThreadFn>(GetProcAddress(ntdll, "NtQueryInformationThread")) : nullptr;
+    }();
+    if (!s_fn || !hThread) return nullptr;
+    void* start_addr = nullptr;
+    constexpr unsigned long kThreadQuerySetWin32StartAddress = 9u;
+    if (s_fn(hThread, kThreadQuerySetWin32StartAddress, &start_addr, sizeof(start_addr), nullptr) >= 0) {
+        return start_addr;
+    }
+    return nullptr;
 }
 
 // OS-level CCX Thread Redistributor (v6 — Verified Process+Thread CCX1 L3 Cache Isolation + A/B Benchmark Bypass):
@@ -292,20 +312,23 @@ public:
         if (active_mode) {
             if (logical_cpus >= 12 && ccx1_isolate) {
                 desired_mask = static_cast<DWORD_PTR>(0x0FC0u) & sys_mask; // CCX1 only: T6..T11
-                main_mask    = static_cast<DWORD_PTR>(0x003Fu) & sys_mask; // CCX0 only: T0..T5 (ideal T0)
+                main_mask    = static_cast<DWORD_PTR>(0x0001u) & sys_mask; // Core 0 (T0 exclusive, T1 empty)
                 ideal_base = 6;
                 ideal_span = 6;
             } else if (logical_cpus >= 12) {
-                // v0.6.0 topology: Core 0 (T0+T1) exclusive to Main Thread; 5 full physical cores (T2..T11) for RV4 workers + NVIDIA
+                // v0.8.1 topology: Core 0 (T0 hard-pinned, T1 empty) exclusive to Main Thread;
+                // 5 Prio-15 RV4 JobManager workers (+0x416C20) 1-to-1 on physical cores {T2,T4,T6,T8,T10};
+                // all other secondary threads steered to SMT siblings {T3,T5,T7,T9,T11} inside 0xFFC.
                 desired_mask = static_cast<DWORD_PTR>(0x0FFCu) & sys_mask; // T2..T11 (5 physical cores)
-                main_mask    = static_cast<DWORD_PTR>(0x003Fu) & sys_mask; // CCX0 (ideal T0, T1 SMT sibling left empty)
+                main_mask    = static_cast<DWORD_PTR>(0x0001u) & sys_mask; // Hard-pin Main Thread to T0 (zero migration!)
                 ideal_base = 2;
                 ideal_span = 10;
             } else {
                 desired_mask = (sys_mask & ~static_cast<DWORD_PTR>(0x3u));
-                main_mask    = sys_mask;
+                main_mask    = static_cast<DWORD_PTR>(0x0001u) & sys_mask;
             }
         }
+        set_high_res_timer(active_mode);
 
         // CRITICAL FIX (v0.5.1): If the process affinity was previously restricted (e.g. 0x3F),
         // SetThreadAffinityMask(0xFC0) would fail with ERROR_INVALID_PARAMETER! Always widen process mask first.
@@ -332,6 +355,8 @@ public:
             last_applied_mask_ = desired_mask;
             last_active_mode_ = active_mode;
             last_main_tid_ = 0; // re-apply main thread priority & affinity for new mode
+            next_rv4_worker_idx_ = 0;
+            next_ideal_idx_ = 0;
         } else if (!periodic_scan_due && main_tid == last_main_tid_) {
             return;
         }
@@ -360,7 +385,10 @@ public:
             configured_tids_.insert(main_tid);
         }
 
+        const auto exe_base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+        const uintptr_t rv4_worker_va = exe_base ? (exe_base + 0x00416C20u) : 0u;
         uint32_t newly_steered = 0;
+        uint32_t rv4_workers_pinned = 0;
         uint32_t failed_steer = 0;
         HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
         if (snap != INVALID_HANDLE_VALUE) {
@@ -373,13 +401,22 @@ public:
                     if (configured_tids_.find(te.th32ThreadID) != configured_tids_.end()) continue;
 
                     if (HANDLE hSec = OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, FALSE, te.th32ThreadID)) {
+                        const auto start_va = reinterpret_cast<uintptr_t>(query_thread_start_address(hSec));
+                        const int prio = GetThreadPriority(hSec);
+                        const bool is_heavy_rv4_worker = (rv4_worker_va != 0u && start_va == rv4_worker_va && prio >= THREAD_PRIORITY_ABOVE_NORMAL);
+
                         if (SetThreadAffinityMask(hSec, desired_mask) != 0) {
                             DWORD ideal = MAXIMUM_PROCESSORS;
                             if (active_mode) {
                                 if (logical_cpus >= 12 && !ccx1_isolate) {
-                                    // Assign physical cores first (T2,T4,T6,T8,T10) then SMT siblings (T3,T5,T7,T9,T11)
-                                    static constexpr DWORD kPhysFirst[10] = {2, 4, 6, 8, 10, 3, 5, 7, 9, 11};
-                                    ideal = kPhysFirst[next_ideal_idx_++ % 10u];
+                                    static constexpr DWORD kPhysCores[5] = {2, 4, 6, 8, 10};
+                                    static constexpr DWORD kSmtCores[5]  = {3, 5, 7, 9, 11};
+                                    if (is_heavy_rv4_worker) {
+                                        ideal = kPhysCores[next_rv4_worker_idx_++ % 5u];
+                                        ++rv4_workers_pinned;
+                                    } else {
+                                        ideal = kSmtCores[next_ideal_idx_++ % 5u];
+                                    }
                                 } else {
                                     ideal = static_cast<DWORD>(ideal_base + (next_ideal_idx_++ % ideal_span));
                                 }
@@ -398,12 +435,13 @@ public:
         }
 
         if (newly_steered > 0 || failed_steer > 0) {
-            char msg[224];
+            char msg[256];
             std::snprintf(msg, sizeof(msg),
-                          "ThreadRedistributor v7: Steered %u secondary thread(s) -> mask 0x%llX (%s, failed=%u, managed=%zu)",
+                          "ThreadRedistributor v8: Steered %u sec thread(s) (RV4-Workers-1to1=%u) -> mask 0x%llX (%s, failed=%u, managed=%zu)",
                           newly_steered,
+                          rv4_workers_pinned,
                           static_cast<unsigned long long>(desired_mask),
-                          (desired_mask == 0x0FC0u) ? "CCX1-Exclusive" : (active_mode ? "Core0-Excl+5Cores(T2..T11)" : "Stock-All"),
+                          (desired_mask == 0x0FC0u) ? "CCX1-Exclusive" : (active_mode ? "T0-Pinned+5PhysWorkers(0xFFC)" : "Stock-All"),
                           failed_steer,
                           configured_tids_.size());
             Logger::instance().info("Redist", msg);
@@ -416,6 +454,7 @@ private:
     DWORD_PTR last_applied_mask_ = 0;
     bool last_active_mode_ = false;
     uint32_t next_ideal_idx_ = 0;
+    uint32_t next_rv4_worker_idx_ = 0;
 };
 
 void populate_rv4_telemetry(FrameTelemetry& ft, const SharedConfigPod& cfg) {

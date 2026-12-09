@@ -158,7 +158,7 @@ void LauncherUI::render() {
     const bool session_running = callbacks_.is_session_running ? callbacks_.is_session_running() : false;
 
     // Header
-    ImGui::TextColored(ImVec4(0.95f, 0.67f, 0.20f, 1.0f), "A3PERF v0.6.0 MULTI-CORE COMMAND CENTER");
+    ImGui::TextColored(ImVec4(0.95f, 0.67f, 0.20f, 1.0f), "A3PERF v0.6.1 MULTI-CORE COMMAND CENTER");
     ImGui::SameLine(ImGui::GetWindowWidth() - 420.0f);
     ImGui::TextColored(client_online ? ImVec4(0.30f, 0.90f, 0.45f, 1.0f) : ImVec4(0.75f, 0.75f, 0.75f, 1.0f),
                        "Arma 3 DLL: %s", client_online ? "CONECTADA" : "Aguardando jogo");
@@ -189,11 +189,11 @@ void LauncherUI::render() {
     ImGui::SameLine();
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.16f, 0.48f, 0.24f, 1.0f));
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.22f, 0.62f, 0.32f, 1.0f));
-    if (ImGui::Button("Multi-Core HC (1-Clique)", ImVec2(180.0f, 36.0f))) {
+    if (ImGui::Button("Conectar HCs no Host LAN", ImVec2(200.0f, 36.0f))) {
         save_and_publish();
         if (callbacks_.on_launch_multicore) {
             callbacks_.on_launch_multicore(config_);
-            status_banner_ = "Sessao Multi-Core iniciada! Servidor local + HCs rodando com afinidade CCX1.";
+            status_banner_ = "HCs conectados no seu Host LAN (127.0.0.1) no CCX1 (T8-T11) com seus mods clonados!";
         }
     }
     ImGui::PopStyleColor(2);

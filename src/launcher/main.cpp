@@ -196,7 +196,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     ui.init(cfg_path);
     ui.set_callbacks({
         [&](const a3perf::A3PerfConfig& cfg) {
-            proc_mgr.launch_multicore_session(cfg, mod_dir, runtime_dir);
+            proc_mgr.launch_hcs_for_host_lan(cfg, mod_dir, runtime_dir);
         },
         [&](const a3perf::A3PerfConfig& cfg) {
             proc_mgr.launch_single_client(cfg, mod_dir);

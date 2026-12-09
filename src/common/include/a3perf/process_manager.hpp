@@ -58,6 +58,13 @@ public:
         const std::filesystem::path& mod_dir,
         const std::filesystem::path& runtime_dir);
 
+    // v0.6.1: Spawns ONLY 1..2 Headless Clients on CCX1 (T8-T9, T10-T11) cloning the user's mods
+    // to connect directly into the user's own Host LAN game on 127.0.0.1:<port>.
+    bool launch_hcs_for_host_lan(
+        const A3PerfConfig& cfg,
+        const std::filesystem::path& mod_dir,
+        const std::filesystem::path& runtime_dir);
+
     // 1-Click Normal SP / Editor Launch with @a3perf (no BattlEye).
     bool launch_single_client(
         const A3PerfConfig& cfg,

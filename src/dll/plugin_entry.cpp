@@ -687,9 +687,12 @@ void intercept::on_frame() {
     if (a3perf::g_ipc.read_config(incoming, a3perf::g_last_cfg_seq)) {
         a3perf::g_config.pod = incoming;
         a3perf::OverlayUI::instance().set_config(a3perf::g_config);
+        a3perf::Rv4EngineHooks::instance().set_config(a3perf::g_config.pod);
     }
 
     const auto drain_res = a3perf::g_apply_queue.drain(a3perf::g_config.pod.apply_budget_ms);
+    const bool bench_bypass = a3perf::Rv4EngineHooks::instance().is_benchmark_bypassing();
+    const bool native_rv4_active = (a3perf::Rv4EngineHooks::instance().active_mask() != 0);
 
     a3perf::g_hc_runtime.tick(
         a3perf::g_role,
@@ -700,19 +703,25 @@ void intercept::on_frame() {
         a3perf::g_workers,
         a3perf::g_apply_queue);
 
-    a3perf::g_culling_runtime.tick(
-        a3perf::g_role,
-        a3perf::g_config.pod,
-        a3perf::g_workers,
-        a3perf::g_apply_queue);
+    // v0.6.1: Never run legacy SQF hideObject CullingRuntime when native RV4 hooks (0xF) are active
+    // or during A/B Benchmark bypass (prevents double-culling conflict & list corruption).
+    if (!native_rv4_active && !bench_bypass) {
+        a3perf::g_culling_runtime.tick(
+            a3perf::g_role,
+            a3perf::g_config.pod,
+            a3perf::g_workers,
+            a3perf::g_apply_queue);
+    }
 
-    a3perf::g_dynsim_runtime.tick(
-        a3perf::g_role,
-        a3perf::g_config.pod,
-        a3perf::g_frame_tracker.avg_ms(),
-        a3perf::g_frame_tracker.p95_ms(),
-        a3perf::g_workers,
-        a3perf::g_apply_queue);
+    if (!bench_bypass) {
+        a3perf::g_dynsim_runtime.tick(
+            a3perf::g_role,
+            a3perf::g_config.pod,
+            a3perf::g_frame_tracker.avg_ms(),
+            a3perf::g_frame_tracker.p95_ms(),
+            a3perf::g_workers,
+            a3perf::g_apply_queue);
+    }
 
     const auto now = std::chrono::steady_clock::now();
     if (std::chrono::duration_cast<std::chrono::milliseconds>(now - a3perf::g_last_telemetry_tp).count() >= 500) {

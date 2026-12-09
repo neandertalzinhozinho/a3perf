@@ -312,6 +312,46 @@ bool ProcessManager::launch_multicore_session(
                                  a3_dir.wstring(), plan.client_mask, plan.client_priority, false);
 }
 
+bool ProcessManager::launch_hcs_for_host_lan(
+    const A3PerfConfig& cfg,
+    const std::filesystem::path& mod_dir,
+    const std::filesystem::path& runtime_dir) {
+
+    stop_all();
+
+    const std::filesystem::path a3_dir(cfg.arma3_path);
+    const std::filesystem::path server_exe = a3_dir / "arma3server_x64.exe";
+    if (!std::filesystem::exists(server_exe)) {
+        Logger::instance().error("ProcessMgr", "arma3server_x64.exe not found in configured Arma 3 path");
+        return false;
+    }
+
+    SYSTEM_INFO si{};
+    GetSystemInfo(&si);
+    const auto plan = compute_affinity_plan(si.dwNumberOfProcessors, false);
+    const std::wstring mod_arg = build_mod_param(cfg, mod_dir);
+    const std::wstring port_str = std::to_wstring(cfg.pod.server_port);
+
+    const uint32_t hc_cnt = std::clamp(cfg.pod.hc_count, 1u, kMaxHeadlessClients);
+    std::error_code ec;
+    bool any_ok = false;
+    for (uint32_t i = 0; i < hc_cnt; ++i) {
+        const auto hc_prof = runtime_dir / ("profiles_hc" + std::to_string(i + 1));
+        std::filesystem::create_directories(hc_prof, ec);
+        const std::wstring hc_args =
+            L"-client -connect=127.0.0.1 -port=" + port_str +
+            L" \"-profiles=" + hc_prof.wstring() + L"\"" +
+            L" " + mod_arg +
+            L" -nosound -noPause -noSplash";
+
+        if (spawn_managed_process("HC" + std::to_string(i + 1), server_exe.wstring(), hc_args,
+                                  a3_dir.wstring(), plan.hc_masks[i], plan.hc_priority, true)) {
+            any_ok = true;
+        }
+    }
+    return any_ok;
+}
+
 bool ProcessManager::launch_single_client(
     const A3PerfConfig& cfg,
     const std::filesystem::path& mod_dir) {

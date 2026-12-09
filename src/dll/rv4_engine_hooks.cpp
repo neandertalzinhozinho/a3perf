@@ -22,7 +22,7 @@ namespace {
 
 using FnPrepareRenderCell = void(__fastcall*)(void* scene, void* pass_ctx, void* grid_cell);
 using FnUpdateEntities    = void(__fastcall*)(void* world, void* focus_entity, float delta_t);
-using FnSqfVmExecute      = uintptr_t(__fastcall*)(void* a1, void* a2, uint32_t a3, void* a4);
+using FnSqfVmExecute      = bool(__fastcall*)(void* a1, void* a2, uint32_t a3, void* a4, void* a5);
 using FnCheckPause        = bool(__fastcall*)();
 using FnSubsys1970        = void(__fastcall*)(void* subsys, float delta_t, const Vec3* cam_pos);
 using FnSubsys1978        = void(__fastcall*)(void* subsys);
@@ -83,7 +83,7 @@ std::atomic<uint32_t> g_last_sqf_calls{0};
 
 thread_local uint32_t tl_sqf_depth = 0;
 
-uintptr_t __fastcall hooked_sqf_vm_execute(void* a1, void* a2, uint32_t a3, void* a4) {
+bool __fastcall hooked_sqf_vm_execute(void* a1, void* a2, uint32_t a3, void* a4, void* a5) {
     g_acc_sqf_calls.fetch_add(1, std::memory_order_relaxed);
     const uint32_t depth = tl_sqf_depth++;
     LARGE_INTEGER t0{};
@@ -91,22 +91,27 @@ uintptr_t __fastcall hooked_sqf_vm_execute(void* a1, void* a2, uint32_t a3, void
         QueryPerformanceCounter(&t0);
     }
 
-    const uintptr_t ret = g_orig_sqf_vm_execute(a1, a2, a3, a4);
-
-    --tl_sqf_depth;
-    if (depth == 0) {
-        LARGE_INTEGER t1{};
-        QueryPerformanceCounter(&t1);
-        const uint64_t dt = (t1.QuadPart > t0.QuadPart)
-            ? static_cast<uint64_t>(t1.QuadPart - t0.QuadPart)
-            : 0ull;
-        g_acc_sqf_qpc_ticks.fetch_add(dt, std::memory_order_relaxed);
-        uint64_t cur_peak = g_acc_sqf_peak_ticks.load(std::memory_order_relaxed);
-        while (dt > cur_peak &&
-               !g_acc_sqf_peak_ticks.compare_exchange_weak(cur_peak, dt, std::memory_order_relaxed)) {
+    struct SqfTimingGuard {
+        uint32_t depth;
+        LARGE_INTEGER t0;
+        ~SqfTimingGuard() {
+            --tl_sqf_depth;
+            if (depth == 0) {
+                LARGE_INTEGER t1{};
+                QueryPerformanceCounter(&t1);
+                const uint64_t dt = (t1.QuadPart > t0.QuadPart)
+                    ? static_cast<uint64_t>(t1.QuadPart - t0.QuadPart)
+                    : 0ull;
+                g_acc_sqf_qpc_ticks.fetch_add(dt, std::memory_order_relaxed);
+                uint64_t cur_peak = g_acc_sqf_peak_ticks.load(std::memory_order_relaxed);
+                while (dt > cur_peak &&
+                       !g_acc_sqf_peak_ticks.compare_exchange_weak(cur_peak, dt, std::memory_order_relaxed)) {
+                }
+            }
         }
-    }
-    return ret;
+    } guard{depth, t0};
+
+    return g_orig_sqf_vm_execute(a1, a2, a3, a4, a5);
 }
 
 std::atomic<uint8_t> g_pub_bench_phase{0};

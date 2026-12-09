@@ -104,7 +104,7 @@ void OverlayUI::render_imgui() {
 
     ImGui::SetNextWindowSize(ImVec2(620.0f, 560.0f), ImGuiCond_FirstUseEver);
     bool open = true;
-    if (!ImGui::Begin("A3Perf v0.5.2 - Multi-Core & RV4 Engine Control [F9]", &open, ImGuiWindowFlags_NoCollapse)) {
+    if (!ImGui::Begin("A3Perf v0.6.0 - Multi-Core & RV4 Engine Control [F9]", &open, ImGuiWindowFlags_NoCollapse)) {
         ImGui::End();
         if (!open) set_visible(false);
         return;
@@ -139,10 +139,13 @@ void OverlayUI::render_imgui() {
         rv4_live.no_gain_rollback ? " [Rollback SQF]" : "");
     ImGui::TextColored(
         (rv4_live.sqf_ms_per_frame > 6.0f) ? ImVec4(1.0f, 0.45f, 0.30f, 1.0f) : ImVec4(0.65f, 0.85f, 1.0f, 1.0f),
-        "SQF VM MainThread: %.2f ms/frame  |  Pico Bloco: %.2f ms  |  Chamadas/frame: %u",
+        "SQF VM: %.2f ms (Sched: %.2f | Unsched: %.2f)  |  Pico: %.2f ms  |  Calls: %u  |  Clamps: %u",
         rv4_live.sqf_ms_per_frame,
+        rv4_live.sqf_sched_ms_per_frame,
+        rv4_live.sqf_unsched_ms_per_frame,
         rv4_live.sqf_peak_block_ms,
-        rv4_live.sqf_calls_per_frame);
+        rv4_live.sqf_calls_per_frame,
+        rv4_live.sqf_sched_clamps_per_frame);
     ImGui::Separator();
 
     // Presets + 1-Click A/B Benchmark Bar
@@ -195,7 +198,7 @@ void OverlayUI::render_imgui() {
     ImGui::Separator();
 
     if (ImGui::BeginTabBar("A3PerfTabs")) {
-        if (ImGui::BeginTabItem("Otimizadores (v0.5)")) {
+        if (ImGui::BeginTabItem("Otimizadores (v0.6)")) {
             bool master = cfg_local.pod.enabled != 0;
             if (ImGui::Checkbox("Ativar Motor A3Perf (Master)", &master)) {
                 cfg_local.pod.enabled = master ? 1 : 0;
@@ -207,10 +210,22 @@ void OverlayUI::render_imgui() {
                 changed = true;
             }
 
-            ImGui::SeparatorText("CPU & Cache L3 (Ryzen 2-CCX Topology)");
+            ImGui::SeparatorText("CPU Topology (Core0 Exclusivo Main Thread + 5 Cores Workers)");
             bool ccx1_iso = cfg_local.pod.ccx1_isolate_secondary != 0;
-            if (ImGui::Checkbox("Isolar Threads Secundarias no CCX1 (T6-T11) [Cache L3 100% para T0]", &ccx1_iso)) {
+            if (ImGui::Checkbox("Modo Estrito CCX1 (0xFC0 - apenas para Multi-Core HC)", &ccx1_iso)) {
                 cfg_local.pod.ccx1_isolate_secondary = ccx1_iso ? 1 : 0;
+                cfg_local.pod.preset = static_cast<uint8_t>(PresetId::Custom);
+                changed = true;
+            }
+
+            ImGui::SeparatorText("Scheduler SQF Nativo RV4 (+0x373E20)");
+            bool sqf_lim = cfg_local.pod.sqf_sched_limiter_enabled != 0;
+            if (ImGui::Checkbox("Limitar Budget de Scripts spawn (reduz stutters/p95)", &sqf_lim)) {
+                cfg_local.pod.sqf_sched_limiter_enabled = sqf_lim ? 1 : 0;
+                cfg_local.pod.preset = static_cast<uint8_t>(PresetId::Custom);
+                changed = true;
+            }
+            if (ImGui::SliderFloat("Budget Maximo SQF Scheduled (ms)", &cfg_local.pod.sqf_sched_budget_ms, 0.5f, 6.0f, "%.1f ms")) {
                 cfg_local.pod.preset = static_cast<uint8_t>(PresetId::Custom);
                 changed = true;
             }

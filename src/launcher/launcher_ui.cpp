@@ -22,6 +22,18 @@ void copy_to_buf(const std::string& src, char* dst, size_t cap) {
     std::strncpy(dst, src.c_str(), cap - 1);
     dst[cap - 1] = '\0';
 }
+
+uint32_t count_semicolon_mods(const std::string& s) {
+    uint32_t count = 0;
+    size_t pos = 0;
+    while (pos < s.size()) {
+        size_t next = s.find(';', pos);
+        if (next == std::string::npos) next = s.size();
+        if (next > pos) ++count;
+        pos = next + 1;
+    }
+    return count;
+}
 } // namespace
 
 void LauncherUI::init(const std::filesystem::path& config_path, const std::wstring& ipc_name) {
@@ -39,6 +51,7 @@ void LauncherUI::init(const std::filesystem::path& config_path, const std::wstri
     copy_to_buf(config_.arma3_path, arma3_path_buf_, sizeof(arma3_path_buf_));
     copy_to_buf(config_.extra_mods, extra_mods_buf_, sizeof(extra_mods_buf_));
     copy_to_buf(config_.mission_pbo, mission_pbo_buf_, sizeof(mission_pbo_buf_));
+    cloned_mod_count_ = count_semicolon_mods(config_.extra_mods);
 
     ipc_.open_or_create(ipc_name);
     ipc_.touch_launcher_heartbeat(GetCurrentProcessId());
@@ -79,6 +92,34 @@ void LauncherUI::tick() {
         }
 
         ipc_.read_telemetry(client_ft_, client_cpu_, last_tel_seq_);
+
+        // v0.6.0 Auto-Clone: sync live Arma 3 -mod=... list captured by injected DLL
+        std::string cap_dir, cap_mods;
+        uint32_t cap_cnt = 0;
+        if (ipc_.read_client_env(cap_dir, cap_mods, cap_cnt, last_env_seq_)) {
+            bool updated = false;
+            if (!cap_dir.empty() && cap_dir != config_.arma3_path) {
+                config_.arma3_path = cap_dir;
+                copy_to_buf(config_.arma3_path, arma3_path_buf_, sizeof(arma3_path_buf_));
+                updated = true;
+            }
+            if (cap_cnt > 0 && !cap_mods.empty() && cap_mods != config_.extra_mods) {
+                config_.extra_mods = cap_mods;
+                copy_to_buf(config_.extra_mods, extra_mods_buf_, sizeof(extra_mods_buf_));
+                cloned_mod_count_ = cap_cnt;
+                updated = true;
+            } else if (cap_cnt > 0) {
+                cloned_mod_count_ = cap_cnt;
+            }
+            if (updated) {
+                config_.save_to_file(config_path_);
+                char bmsg[192];
+                std::snprintf(bmsg, sizeof(bmsg),
+                              "Auto-Clone: %u mod(s) capturados do Arma 3! Prontos para Multi-Core HC (1-Clique).",
+                              cloned_mod_count_);
+                status_banner_ = bmsg;
+            }
+        }
     }
 
     if (now - last_cpu_sample_ms_ >= 500) {
@@ -117,12 +158,12 @@ void LauncherUI::render() {
     const bool session_running = callbacks_.is_session_running ? callbacks_.is_session_running() : false;
 
     // Header
-    ImGui::TextColored(ImVec4(0.95f, 0.67f, 0.20f, 1.0f), "A3PERF v0.5.2 MULTI-CORE COMMAND CENTER");
-    ImGui::SameLine(ImGui::GetWindowWidth() - 340.0f);
+    ImGui::TextColored(ImVec4(0.95f, 0.67f, 0.20f, 1.0f), "A3PERF v0.6.0 MULTI-CORE COMMAND CENTER");
+    ImGui::SameLine(ImGui::GetWindowWidth() - 420.0f);
     ImGui::TextColored(client_online ? ImVec4(0.30f, 0.90f, 0.45f, 1.0f) : ImVec4(0.75f, 0.75f, 0.75f, 1.0f),
                        "Arma 3 DLL: %s", client_online ? "CONECTADA" : "Aguardando jogo");
     ImGui::SameLine();
-    ImGui::Text(" | Preset: %s", preset_to_string(static_cast<PresetId>(config_.pod.preset)));
+    ImGui::Text(" | Mods: %u | %s", cloned_mod_count_, preset_to_string(static_cast<PresetId>(config_.pod.preset)));
     ImGui::Separator();
 
     // Primary Action Strip: External DLL Injector (works with ANY Arma 3 Launcher mod preset!)
@@ -258,7 +299,17 @@ void LauncherUI::render() {
                 changed = true;
             }
 
-            ImGui::SeparatorText("Hooks Nativos RV4 v0.5 (Culling Visual & Anti-Bombardeio)");
+            ImGui::SeparatorText("Hooks Nativos RV4 v0.6 (Culling Visual, LOD & SQF Scheduler)");
+            bool sqf_lim = config_.pod.sqf_sched_limiter_enabled != 0;
+            if (ImGui::Checkbox("Limitador de Budget do Scheduler SQF (+0x373E20, reduz stutters spawn)", &sqf_lim)) {
+                config_.pod.sqf_sched_limiter_enabled = sqf_lim ? 1 : 0;
+                config_.pod.preset = static_cast<uint8_t>(PresetId::Custom);
+                changed = true;
+            }
+            if (ImGui::SliderFloat("Budget Maximo SQF Scheduled (ms/frame)", &config_.pod.sqf_sched_budget_ms, 0.5f, 6.0f, "%.1f ms")) {
+                config_.pod.preset = static_cast<uint8_t>(PresetId::Custom);
+                changed = true;
+            }
             bool eng_cull = config_.pod.engine_culling_enabled != 0;
             if (ImGui::Checkbox("Culling Visual de Celulas (mantem 100% simulado)", &eng_cull)) {
                 config_.pod.engine_culling_enabled = eng_cull ? 1 : 0;
@@ -322,10 +373,13 @@ void LauncherUI::render() {
                             static_cast<unsigned>(client_ft_.active_sim_stride),
                             client_ft_.adaptive_obj_dist_m,
                             client_ft_.no_gain_rollback ? " [Rollback SQF]" : "");
-                ImGui::Text("SQF VM MainThread: %.2f ms/frame | Pico Bloco: %.2f ms | Chamadas/frame: %u",
+                ImGui::Text("SQF VM MainThread: %.2f ms (Sched: %.2f | Unsched: %.2f) | Pico: %.2f ms | Calls: %u | Clamps: %u",
                             client_ft_.sqf_ms_per_frame,
+                            client_ft_.sqf_sched_ms_per_frame,
+                            client_ft_.sqf_unsched_ms_per_frame,
                             client_ft_.sqf_peak_block_ms,
-                            client_ft_.sqf_calls_per_frame);
+                            client_ft_.sqf_calls_per_frame,
+                            client_ft_.sqf_sched_clamps_per_frame);
             } else {
                 ImGui::TextDisabled("Jogo offline - exibindo telemetria local da CPU.");
             }

@@ -23,6 +23,7 @@ namespace {
 using FnPrepareRenderCell = void(__fastcall*)(void* scene, void* pass_ctx, void* grid_cell);
 using FnUpdateEntities    = void(__fastcall*)(void* world, void* focus_entity, float delta_t);
 using FnSqfVmExecute      = bool(__fastcall*)(void* a1, void* a2, uint32_t a3, void* a4, void* a5);
+using FnScriptVmSimulate  = bool(__fastcall*)(void* script_vm, float delta_t, float time_budget_sec);
 using FnCheckPause        = bool(__fastcall*)();
 using FnSubsys1970        = void(__fastcall*)(void* subsys, float delta_t, const Vec3* cam_pos);
 using FnSubsys1978        = void(__fastcall*)(void* subsys);
@@ -33,9 +34,11 @@ using VfnUpdateEntityC50  = void(__fastcall*)(void* entity, uint8_t is_focus, fl
 FnPrepareRenderCell g_orig_prepare_render = nullptr;
 FnUpdateEntities    g_orig_update_entities = nullptr;
 FnSqfVmExecute      g_orig_sqf_vm_execute = nullptr;
+FnScriptVmSimulate  g_orig_script_vm_sim = nullptr;
 void*               g_target_prepare_render = nullptr;
 void*               g_target_update_entities = nullptr;
 void*               g_target_sqf_vm_execute = nullptr;
+void*               g_target_script_vm_sim = nullptr;
 
 const uint8_t*      g_exe_base = nullptr;
 size_t              g_exe_size = 0;
@@ -68,9 +71,13 @@ std::atomic<uint32_t> g_acc_entities_updated{0};
 std::atomic<uint32_t> g_acc_entities_throttled{0};
 
 std::atomic<uint64_t> g_acc_sqf_qpc_ticks{0};
+std::atomic<uint64_t> g_acc_sqf_sched_ticks{0};
+std::atomic<uint64_t> g_acc_sqf_unsched_ticks{0};
 std::atomic<uint64_t> g_acc_sqf_peak_ticks{0};
 std::atomic<uint32_t> g_acc_sqf_calls{0};
+std::atomic<uint32_t> g_acc_sqf_sched_clamps{0};
 double                g_qpc_to_ms = 0.0;
+std::atomic<float>    g_last_avg_frame_ms{16.6f};
 
 std::atomic<uint32_t> g_last_cells_rendered{0};
 std::atomic<uint32_t> g_last_cells_culled{0};
@@ -78,14 +85,21 @@ std::atomic<uint32_t> g_last_entities_updated{0};
 std::atomic<uint32_t> g_last_entities_throttled{0};
 
 std::atomic<float>    g_last_sqf_ms{0.0f};
+std::atomic<float>    g_last_sqf_sched_ms{0.0f};
+std::atomic<float>    g_last_sqf_unsched_ms{0.0f};
 std::atomic<float>    g_last_sqf_peak_ms{0.0f};
 std::atomic<uint32_t> g_last_sqf_calls{0};
+std::atomic<uint32_t> g_last_sqf_sched_clamps{0};
 
 thread_local uint32_t tl_sqf_depth = 0;
+
+SharedConfigPod read_cfg_lockfree() noexcept;
 
 bool __fastcall hooked_sqf_vm_execute(void* a1, void* a2, uint32_t a3, void* a4, void* a5) {
     g_acc_sqf_calls.fetch_add(1, std::memory_order_relaxed);
     const uint32_t depth = tl_sqf_depth++;
+    const bool is_scheduled = (a5 != nullptr) &&
+        (*reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(a5) + 0x08u) != 0u);
     LARGE_INTEGER t0{};
     if (depth == 0) {
         QueryPerformanceCounter(&t0);
@@ -93,6 +107,7 @@ bool __fastcall hooked_sqf_vm_execute(void* a1, void* a2, uint32_t a3, void* a4,
 
     struct SqfTimingGuard {
         uint32_t depth;
+        bool is_scheduled;
         LARGE_INTEGER t0;
         ~SqfTimingGuard() {
             --tl_sqf_depth;
@@ -103,15 +118,46 @@ bool __fastcall hooked_sqf_vm_execute(void* a1, void* a2, uint32_t a3, void* a4,
                     ? static_cast<uint64_t>(t1.QuadPart - t0.QuadPart)
                     : 0ull;
                 g_acc_sqf_qpc_ticks.fetch_add(dt, std::memory_order_relaxed);
+                if (is_scheduled) {
+                    g_acc_sqf_sched_ticks.fetch_add(dt, std::memory_order_relaxed);
+                } else {
+                    g_acc_sqf_unsched_ticks.fetch_add(dt, std::memory_order_relaxed);
+                }
                 uint64_t cur_peak = g_acc_sqf_peak_ticks.load(std::memory_order_relaxed);
                 while (dt > cur_peak &&
                        !g_acc_sqf_peak_ticks.compare_exchange_weak(cur_peak, dt, std::memory_order_relaxed)) {
                 }
             }
         }
-    } guard{depth, t0};
+    } guard{depth, is_scheduled, t0};
 
     return g_orig_sqf_vm_execute(a1, a2, a3, a4, a5);
+}
+
+bool __fastcall hooked_script_vm_simulate(void* script_vm, float delta_t, float time_budget_sec) {
+    float eff_budget = time_budget_sec;
+    if (!g_bench_bypass.load(std::memory_order_relaxed) &&
+        std::isfinite(time_budget_sec) && time_budget_sec > 0.0005f) {
+        const SharedConfigPod cfg = read_cfg_lockfree();
+        if (cfg.enabled != 0 && cfg.sqf_sched_limiter_enabled != 0) {
+            const float target_ms = (cfg.target_fps >= 20.0f) ? (1000.0f / cfg.target_fps) : 16.67f;
+            const float avg_ms = g_last_avg_frame_ms.load(std::memory_order_relaxed);
+            const float max_frame_budget_ms = std::clamp(cfg.sqf_sched_budget_ms, 0.5f, 6.0f);
+            const double spent_sched_ms =
+                static_cast<double>(g_acc_sqf_sched_ticks.load(std::memory_order_relaxed)) * g_qpc_to_ms;
+
+            // Clamp per-script spawn budget when frame time exceeds target or scheduled budget is nearly spent
+            if (avg_ms > target_ms * 1.05f || spent_sched_ms > max_frame_budget_ms * 0.75) {
+                const float rem_ms = std::max(0.5f, max_frame_budget_ms - static_cast<float>(spent_sched_ms));
+                const float cap_sec = rem_ms * 0.001f;
+                if (eff_budget > cap_sec) {
+                    eff_budget = cap_sec;
+                    g_acc_sqf_sched_clamps.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        }
+    }
+    return g_orig_script_vm_sim(script_vm, delta_t, eff_budget);
 }
 
 std::atomic<uint8_t> g_pub_bench_phase{0};
@@ -433,9 +479,9 @@ void __fastcall hooked_update_entities(void* world, void* focus_entity, float de
         return;
     }
 
-    // Fast path: when cruising at target FPS (stride == 1) and no bombardment burst is active,
-    // execute 100% native function with zero wrapper overhead.
-    if (g_adaptive.active_sim_stride() <= 1 && !has_bombardment_burst) {
+    // Fast path: when cruising at target FPS (stride == 1) without bombardment burst,
+    // OR when No-Gain Rollback is active (bottleneck is SQF/AI), execute 100% native with zero wrapper overhead.
+    if (g_adaptive.is_no_gain_rollback() || (g_adaptive.active_sim_stride() <= 1 && !has_bombardment_burst)) {
         g_acc_entities_updated.fetch_add(total_entities, std::memory_order_relaxed);
         g_orig_update_entities(world, focus_entity, delta_t);
         return;
@@ -482,7 +528,7 @@ uint8_t Rv4EngineHooks::install() {
     g_exe_size = static_cast<size_t>(mi.SizeOfImage);
 
     const Rv4SignatureReport sig = verify_rv4_v222_image(g_exe_base, g_exe_size);
-    if (!sig.prepare_render_ok && !sig.update_entities_ok && !sig.sqf_vm_ok) {
+    if (!sig.prepare_render_ok && !sig.update_entities_ok && !sig.sqf_vm_ok && !sig.script_vm_sim_ok) {
         Logger::instance().warn("RV4Hooks",
             "Assinaturas RV4 v2.22 nao encontradas neste executavel - hooks nativos desativados com seguranca.");
         return 0;
@@ -541,9 +587,23 @@ uint8_t Rv4EngineHooks::install() {
             g_target_sqf_vm_execute = addr;
             mask |= 0x04u;
             Logger::instance().info("RV4Hooks",
-                "Instrumentacao SQF VM instalada em GameState::Execute (+0x3603A0)");
+                "Instrumentacao SQF VM instalada em GameState::Execute (+0x3603A0) [Sched/Unsched split]");
         } else {
             Logger::instance().warn("RV4Hooks", "Falha ao instalar instrumentacao SQF VM (+0x3603A0)");
+        }
+    }
+
+    if (sig.script_vm_sim_ok) {
+        void* addr = const_cast<uint8_t*>(g_exe_base + rv4_v222::kRvaScriptVmSimulate);
+        if (MH_CreateHook(addr, reinterpret_cast<void*>(&hooked_script_vm_simulate),
+                          reinterpret_cast<void**>(&g_orig_script_vm_sim)) == MH_OK &&
+            MH_EnableHook(addr) == MH_OK) {
+            g_target_script_vm_sim = addr;
+            mask |= 0x08u;
+            Logger::instance().info("RV4Hooks",
+                "Limitador adaptativo do Scheduler SQF instalado em ScriptVM::Simulate (+0x373E20)");
+        } else {
+            Logger::instance().warn("RV4Hooks", "Falha ao instalar limitador ScriptVM::Simulate (+0x373E20)");
         }
     }
 
@@ -571,6 +631,11 @@ void Rv4EngineHooks::uninstall() {
         MH_RemoveHook(g_target_sqf_vm_execute);
         g_target_sqf_vm_execute = nullptr;
     }
+    if (g_target_script_vm_sim) {
+        MH_DisableHook(g_target_script_vm_sim);
+        MH_RemoveHook(g_target_script_vm_sim);
+        g_target_script_vm_sim = nullptr;
+    }
 }
 
 uint8_t Rv4EngineHooks::active_mask() const noexcept {
@@ -588,6 +653,9 @@ void Rv4EngineHooks::set_config(const SharedConfigPod& cfg) noexcept {
 void Rv4EngineHooks::on_present_frame(float last_frame_ms, float avg_frame_ms, uint32_t main_tid) noexcept {
     g_main_tid.store(main_tid, std::memory_order_relaxed);
     g_frame_index.fetch_add(1, std::memory_order_relaxed);
+    if (std::isfinite(avg_frame_ms) && avg_frame_ms > 0.1f) {
+        g_last_avg_frame_ms.store(avg_frame_ms, std::memory_order_relaxed);
+    }
 
     // Publish and reset per-frame counters
     g_last_cells_rendered.store(g_acc_cells_rendered.exchange(0, std::memory_order_relaxed), std::memory_order_relaxed);
@@ -596,9 +664,14 @@ void Rv4EngineHooks::on_present_frame(float last_frame_ms, float avg_frame_ms, u
     g_last_entities_throttled.store(g_acc_entities_throttled.exchange(0, std::memory_order_relaxed), std::memory_order_relaxed);
 
     const uint64_t sqf_ticks = g_acc_sqf_qpc_ticks.exchange(0, std::memory_order_relaxed);
+    const uint64_t sqf_sched_ticks = g_acc_sqf_sched_ticks.exchange(0, std::memory_order_relaxed);
+    const uint64_t sqf_unsched_ticks = g_acc_sqf_unsched_ticks.exchange(0, std::memory_order_relaxed);
     const uint64_t sqf_peak  = g_acc_sqf_peak_ticks.exchange(0, std::memory_order_relaxed);
     g_last_sqf_calls.store(g_acc_sqf_calls.exchange(0, std::memory_order_relaxed), std::memory_order_relaxed);
+    g_last_sqf_sched_clamps.store(g_acc_sqf_sched_clamps.exchange(0, std::memory_order_relaxed), std::memory_order_relaxed);
     g_last_sqf_ms.store(static_cast<float>(static_cast<double>(sqf_ticks) * g_qpc_to_ms), std::memory_order_relaxed);
+    g_last_sqf_sched_ms.store(static_cast<float>(static_cast<double>(sqf_sched_ticks) * g_qpc_to_ms), std::memory_order_relaxed);
+    g_last_sqf_unsched_ms.store(static_cast<float>(static_cast<double>(sqf_unsched_ticks) * g_qpc_to_ms), std::memory_order_relaxed);
     g_last_sqf_peak_ms.store(static_cast<float>(static_cast<double>(sqf_peak) * g_qpc_to_ms), std::memory_order_relaxed);
 
     const SharedConfigPod cfg = read_cfg_lockfree();
@@ -660,8 +733,11 @@ Rv4HooksTelemetry Rv4EngineHooks::snapshot_telemetry() const noexcept {
     t.adaptive_shadow_dist_m = g_pub_shd_dist_m.load(std::memory_order_relaxed);
 
     t.sqf_ms_per_frame = g_last_sqf_ms.load(std::memory_order_relaxed);
+    t.sqf_sched_ms_per_frame = g_last_sqf_sched_ms.load(std::memory_order_relaxed);
+    t.sqf_unsched_ms_per_frame = g_last_sqf_unsched_ms.load(std::memory_order_relaxed);
     t.sqf_peak_block_ms = g_last_sqf_peak_ms.load(std::memory_order_relaxed);
     t.sqf_calls_per_frame = g_last_sqf_calls.load(std::memory_order_relaxed);
+    t.sqf_sched_clamps_per_frame = g_last_sqf_sched_clamps.load(std::memory_order_relaxed);
 
     t.bench_phase_remaining_s = g_pub_bench_rem_s.load(std::memory_order_relaxed);
     t.bench_off_avg_fps = g_pub_bench_off_fps.load(std::memory_order_relaxed);

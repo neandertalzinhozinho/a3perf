@@ -38,13 +38,15 @@ void A3PerfConfig::apply_preset(PresetId preset) {
             pod.object_distance_ratio = 0.65f;
             pod.hc_enabled = 1;
             pod.hc_count = 2;
-            pod.pin_client_to_ccx0 = 1;
-            pod.ccx1_isolate_secondary = 1;
+            pod.pin_client_to_ccx0 = 0;
+            pod.ccx1_isolate_secondary = 0;
             pod.engine_culling_enabled = 1;
             pod.engine_sim_lod_enabled = 1;
             pod.engine_shadow_cull_enabled = 1;
             pod.engine_near_full_sim_dist_m = 160.0f;
             pod.engine_shadow_max_dist_m = 130.0f;
+            pod.sqf_sched_limiter_enabled = 1;
+            pod.sqf_sched_budget_ms = 1.5f;
             break;
 
         case PresetId::Balanced:
@@ -66,12 +68,14 @@ void A3PerfConfig::apply_preset(PresetId preset) {
             pod.hc_enabled = 1;
             pod.hc_count = 2;
             pod.pin_client_to_ccx0 = 0;
-            pod.ccx1_isolate_secondary = 1;
+            pod.ccx1_isolate_secondary = 0;
             pod.engine_culling_enabled = 1;
             pod.engine_sim_lod_enabled = 1;
             pod.engine_shadow_cull_enabled = 1;
             pod.engine_near_full_sim_dist_m = 200.0f;
             pod.engine_shadow_max_dist_m = 180.0f;
+            pod.sqf_sched_limiter_enabled = 1;
+            pod.sqf_sched_budget_ms = 2.0f;
             break;
 
         case PresetId::Fidelity:
@@ -93,12 +97,14 @@ void A3PerfConfig::apply_preset(PresetId preset) {
             pod.hc_enabled = 1;
             pod.hc_count = 2;
             pod.pin_client_to_ccx0 = 0;
-            pod.ccx1_isolate_secondary = 1;
+            pod.ccx1_isolate_secondary = 0;
             pod.engine_culling_enabled = 1;
             pod.engine_sim_lod_enabled = 1;
             pod.engine_shadow_cull_enabled = 0;
             pod.engine_near_full_sim_dist_m = 300.0f;
             pod.engine_shadow_max_dist_m = 280.0f;
+            pod.sqf_sched_limiter_enabled = 1;
+            pod.sqf_sched_budget_ms = 3.0f;
             break;
 
         case PresetId::MultiCoreHC:
@@ -123,12 +129,14 @@ void A3PerfConfig::apply_preset(PresetId preset) {
             pod.hc_max_load_imbalance = 0.15f;
             pod.hc_min_fps_threshold = 28.0f;
             pod.pin_client_to_ccx0 = 1;
-            pod.ccx1_isolate_secondary = 1;
+            pod.ccx1_isolate_secondary = 0;
             pod.engine_culling_enabled = 1;
             pod.engine_sim_lod_enabled = 1;
             pod.engine_shadow_cull_enabled = 1;
             pod.engine_near_full_sim_dist_m = 200.0f;
             pod.engine_shadow_max_dist_m = 180.0f;
+            pod.sqf_sched_limiter_enabled = 1;
+            pod.sqf_sched_budget_ms = 2.0f;
             break;
 
         case PresetId::Custom:
@@ -191,7 +199,9 @@ bool A3PerfConfig::save_to_file(const std::filesystem::path& path) const {
             {"engine_sim_lod_enabled", pod.engine_sim_lod_enabled != 0},
             {"engine_shadow_cull_enabled", pod.engine_shadow_cull_enabled != 0},
             {"near_full_sim_dist_m", pod.engine_near_full_sim_dist_m},
-            {"shadow_max_dist_m", pod.engine_shadow_max_dist_m}
+            {"shadow_max_dist_m", pod.engine_shadow_max_dist_m},
+            {"sqf_sched_limiter_enabled", pod.sqf_sched_limiter_enabled != 0},
+            {"sqf_sched_budget_ms", pod.sqf_sched_budget_ms}
         };
 
         j["paths"] = {
@@ -269,6 +279,8 @@ bool A3PerfConfig::load_from_file(const std::filesystem::path& path) {
             pod.engine_shadow_cull_enabled = r.value("engine_shadow_cull_enabled", pod.engine_shadow_cull_enabled != 0) ? 1 : 0;
             pod.engine_near_full_sim_dist_m = std::clamp(r.value("near_full_sim_dist_m", pod.engine_near_full_sim_dist_m), 50.0f, 1000.0f);
             pod.engine_shadow_max_dist_m = std::clamp(r.value("shadow_max_dist_m", pod.engine_shadow_max_dist_m), 60.0f, 800.0f);
+            pod.sqf_sched_limiter_enabled = r.value("sqf_sched_limiter_enabled", pod.sqf_sched_limiter_enabled != 0) ? 1 : 0;
+            pod.sqf_sched_budget_ms = std::clamp(r.value("sqf_sched_budget_ms", pod.sqf_sched_budget_ms), 0.5f, 6.0f);
         }
 
         if (j.contains("paths")) {

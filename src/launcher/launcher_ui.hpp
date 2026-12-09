@@ -44,9 +44,11 @@ private:
     CpuSnapshot client_cpu_{};
     uint32_t last_cfg_seq_ = 0;
     uint32_t last_tel_seq_ = 0;
+    uint32_t last_env_seq_ = 0;
+    uint32_t cloned_mod_count_ = 0;
 
     char arma3_path_buf_[512]{};
-    char extra_mods_buf_[512]{};
+    char extra_mods_buf_[kMaxCapturedModsLen]{};
     char mission_pbo_buf_[256]{};
     std::string status_banner_ = "Pronto. Selecione um preset e clique em Iniciar.";
 

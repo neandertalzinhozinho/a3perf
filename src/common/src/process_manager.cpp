@@ -219,6 +219,9 @@ std::wstring ProcessManager::build_mod_param(const A3PerfConfig& cfg, const std:
     std::wstring mods;
     if (!cfg.extra_mods.empty()) {
         mods = utf8_to_wide(cfg.extra_mods);
+        // Strip accidental surrounding quotes from captured command lines
+        while (!mods.empty() && (mods.front() == L'"' || mods.front() == L' ')) mods.erase(mods.begin());
+        while (!mods.empty() && (mods.back() == L'"' || mods.back() == L' ')) mods.pop_back();
         if (!mods.empty() && mods.back() != L';') {
             mods.push_back(L';');
         }
@@ -229,7 +232,12 @@ std::wstring ProcessManager::build_mod_param(const A3PerfConfig& cfg, const std:
             mods = cba.wstring() + L";";
         }
     }
-    mods += mod_dir.wstring();
+    const std::wstring mod_dir_w = mod_dir.wstring();
+    if (mods.find(mod_dir_w) == std::wstring::npos) {
+        mods += mod_dir_w;
+    } else if (!mods.empty() && mods.back() == L';') {
+        mods.pop_back();
+    }
     return L"\"-mod=" + mods + L"\"";
 }
 
@@ -278,7 +286,7 @@ bool ProcessManager::launch_multicore_session(
     }
 
     // Brief pause so server opens local UDP port before HCs connect
-    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+    std::this_thread::sleep_for(std::chrono::milliseconds(2500));
 
     // 2. Spawn Headless Clients on CCX1 threads 8-9 and 10-11
     const uint32_t hc_cnt = std::min(cfg.pod.hc_count, kMaxHeadlessClients);

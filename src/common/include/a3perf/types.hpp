@@ -73,11 +73,11 @@ struct FrameTelemetry {
     float current_object_distance = 1200.0f;
     ProcessRole role = ProcessRole::Unknown;
 
-    // v0.5.0: Native RV4 Engine Hooks & CCX1 L3 Isolation telemetry
-    uint8_t rv4_hooks_active = 0;   // bit0 = PrepareRender, bit1 = UpdateEntities, bit2 = SqfVmTimer
+    // v0.5.0+: Native RV4 Engine Hooks & Core0/0xFFC Thread Topology telemetry
+    uint8_t rv4_hooks_active = 0;   // bit0=PrepareRender, bit1=UpdateEntities, bit2=SqfVmTimer, bit3=ScriptVmBudget
     uint8_t active_sim_stride = 1;  // 1, 2, or 4
     uint8_t benchmark_phase = 0;    // BenchmarkPhase
-    uint8_t ccx1_isolated = 0;      // 1 = 0xFC0 (T6..T11), 0 = 0xFFC (T2..T11)
+    uint8_t ccx1_isolated = 0;      // 1 = 0xFC0 (T6..T11), 0 = 0xFFC (T2..T11, Core0 T0+T1 exclusive)
     uint8_t no_gain_rollback = 0;   // v0.5.1: 1 = visual cut rolled back (bottleneck is SQF/AI)
     uint8_t pad_v051[3]{};
 
@@ -89,10 +89,13 @@ struct FrameTelemetry {
     float adaptive_obj_dist_m = 1400.0f;
     float adaptive_shadow_dist_m = 180.0f;
 
-    // v0.5.1: Live SQF VM Main Thread instrumentation (+0x3603A0)
+    // v0.5.1 / v0.6.0: Live SQF VM Main Thread instrumentation (+0x3603A0 & +0x373E20)
     float sqf_ms_per_frame = 0.0f;
     float sqf_peak_block_ms = 0.0f;
+    float sqf_sched_ms_per_frame = 0.0f;    // Scheduled (spawn/execVM, canSuspend=1)
+    float sqf_unsched_ms_per_frame = 0.0f;  // Unscheduled (call/EachFrame/EH, canSuspend=0)
     uint32_t sqf_calls_per_frame = 0;
+    uint32_t sqf_sched_clamps_per_frame = 0; // Times ScriptVM::Simulate budget was clamped
 
     // v0.5.0: Automatic 30s A/B Benchmark (15s OFF -> 15s ON)
     float bench_phase_remaining_s = 0.0f;

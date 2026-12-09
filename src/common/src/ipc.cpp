@@ -54,6 +54,7 @@ bool IpcChannel::open_or_create(const std::wstring& mapping_name) {
         block_->config_seq.store(2, std::memory_order_release);
         block_->telemetry_seq.store(0, std::memory_order_release);
         block_->cluster_seq.store(0, std::memory_order_release);
+        block_->env_seq.store(0, std::memory_order_release);
     }
 
     return true;
@@ -243,6 +244,54 @@ void IpcChannel::read_cluster(SharedServerSlot& srv, SharedHcSlot (&hcs)[kMaxHea
             return;
         }
     }
+}
+
+void IpcChannel::publish_client_env(const std::string& arma_dir, const std::string& mods, uint32_t mod_count) {
+    if (!block_) return;
+    uint32_t seq = block_->env_seq.load(std::memory_order_relaxed);
+    if (seq & 1u) ++seq;
+    block_->env_seq.store(seq + 1u, std::memory_order_release);
+    block_->captured_mod_count = mod_count;
+    std::memset(block_->captured_arma_dir, 0, sizeof(block_->captured_arma_dir));
+    std::memset(block_->captured_mods, 0, sizeof(block_->captured_mods));
+    if (!arma_dir.empty()) {
+        std::strncpy(block_->captured_arma_dir, arma_dir.c_str(), sizeof(block_->captured_arma_dir) - 1);
+    }
+    if (!mods.empty()) {
+        std::strncpy(block_->captured_mods, mods.c_str(), sizeof(block_->captured_mods) - 1);
+    }
+    block_->env_seq.store(seq + 2u, std::memory_order_release);
+}
+
+bool IpcChannel::read_client_env(std::string& arma_dir, std::string& mods, uint32_t& mod_count, uint32_t& last_seen_seq) const {
+    if (!block_) return false;
+    for (int tries = 0; tries < 16; ++tries) {
+        const uint32_t s1 = block_->env_seq.load(std::memory_order_acquire);
+        if (s1 == 0 || (s1 & 1u)) {
+            std::this_thread::yield();
+            continue;
+        }
+        if (s1 == last_seen_seq) {
+            return false;
+        }
+        const uint32_t cnt = block_->captured_mod_count;
+        char dir_buf[kMaxCapturedDirLen]{};
+        char mods_buf[kMaxCapturedModsLen]{};
+        std::memcpy(dir_buf, block_->captured_arma_dir, sizeof(dir_buf));
+        std::memcpy(mods_buf, block_->captured_mods, sizeof(mods_buf));
+        dir_buf[sizeof(dir_buf) - 1] = '\0';
+        mods_buf[sizeof(mods_buf) - 1] = '\0';
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const uint32_t s2 = block_->env_seq.load(std::memory_order_relaxed);
+        if (s1 == s2) {
+            arma_dir = dir_buf;
+            mods = mods_buf;
+            mod_count = cnt;
+            last_seen_seq = s1;
+            return true;
+        }
+    }
+    return false;
 }
 
 } // namespace a3perf

@@ -52,14 +52,17 @@ struct SharedConfigPod {
     uint16_t server_port = 2302;
     uint16_t pad4 = 0;
 
-    // v0.5.0: Native RV4 Engine Hooks, CCX1 L3 Cache Isolation, & A/B Benchmark trigger
-    uint8_t ccx1_isolate_secondary = 1;  // 1 = steer secondary threads exclusively to CCX1 (0xFC0, T6..T11)
-    uint8_t engine_culling_enabled = 1;  // Hook Scene_ObjectListPrepareRender (+0x13B9280) - keeps 100% simulation
-    uint8_t engine_sim_lod_enabled = 1;  // Hook World_UpdateEntities (+0x13B3580) - bombardment & distant update LOD
+    // v0.5.0 / v0.6.0: Native RV4 Engine Hooks, Core0+0xFFC Topology, SQF Scheduler Limiter & A/B Benchmark
+    uint8_t ccx1_isolate_secondary = 0;     // 0 = Core0(T0+T1) exclusive + 0xFFC(5 cores) for RV4 workers; 1 = 0xFC0(CCX1 only)
+    uint8_t engine_culling_enabled = 1;     // Hook Scene_ObjectListPrepareRender (+0x13B9280) - keeps 100% simulation
+    uint8_t engine_sim_lod_enabled = 1;     // Hook World_UpdateEntities (+0x13B3580) - bombardment & distant update LOD
     uint8_t engine_shadow_cull_enabled = 1; // Cull distant grid cells in shadow cascade passes (passType >= 2)
     float engine_near_full_sim_dist_m = 200.0f;
     float engine_shadow_max_dist_m = 180.0f;
-    uint32_t benchmark_request_id = 0;   // Increment to trigger 30s A/B benchmark (15s OFF -> 15s ON)
+    uint32_t benchmark_request_id = 0;      // Increment to trigger 30s A/B benchmark (15s OFF -> 15s ON)
+    uint8_t sqf_sched_limiter_enabled = 1;  // v0.6.0: Clamp ScriptVM::Simulate (+0x373E20) spawn budget to curb p95 spikes
+    uint8_t pad5[3]{};
+    float sqf_sched_budget_ms = 2.0f;       // Adaptive per-frame spawn budget cap in ms (0.5..6.0ms)
 };
 
 struct A3PerfConfig {

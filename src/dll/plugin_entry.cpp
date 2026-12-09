@@ -21,6 +21,7 @@
 #endif
 #include <Windows.h>
 #include <TlHelp32.h>
+#include <shellapi.h>
 
 #include <algorithm>
 #include <atomic>
@@ -90,6 +91,61 @@ bool is_gui_client_exe() {
     std::wstring name = std::filesystem::path(exe_buf).filename().wstring();
     for (auto& ch : name) ch = static_cast<wchar_t>(std::towlower(ch));
     return name == L"arma3_x64.exe";
+}
+
+std::string wide_to_utf8(const std::wstring& ws) {
+    if (ws.empty()) return {};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, ws.data(), static_cast<int>(ws.size()), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return {};
+    std::string out(static_cast<size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, ws.data(), static_cast<int>(ws.size()), out.data(), n, nullptr, nullptr);
+    return out;
+}
+
+void publish_captured_client_env() {
+    wchar_t exe_buf[MAX_PATH]{};
+    std::string arma_dir;
+    if (GetModuleFileNameW(nullptr, exe_buf, MAX_PATH) > 0) {
+        arma_dir = wide_to_utf8(std::filesystem::path(exe_buf).parent_path().wstring());
+    }
+
+    std::wstring mods_w;
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (argv) {
+        for (int i = 1; i < argc; ++i) {
+            std::wstring arg = argv[i];
+            std::wstring low = arg;
+            for (auto& ch : low) ch = static_cast<wchar_t>(std::towlower(ch));
+            if (low.rfind(L"-mod=", 0) == 0) {
+                std::wstring val = arg.substr(5);
+                if (!val.empty()) {
+                    if (!mods_w.empty() && mods_w.back() != L';') mods_w.push_back(L';');
+                    mods_w += val;
+                }
+            }
+        }
+        LocalFree(argv);
+    }
+
+    const std::string mods_utf8 = wide_to_utf8(mods_w);
+    uint32_t mod_count = 0;
+    if (!mods_utf8.empty()) {
+        size_t pos = 0;
+        while (pos < mods_utf8.size()) {
+            size_t next = mods_utf8.find(';', pos);
+            if (next == std::string::npos) next = mods_utf8.size();
+            if (next > pos) ++mod_count;
+            pos = next + 1;
+        }
+    }
+
+    g_ipc.publish_client_env(arma_dir, mods_utf8, mod_count);
+    char msg[256];
+    std::snprintf(msg, sizeof(msg),
+                  "Auto-Clone Env capturado: dir='%s' | mods=%u (%zu bytes)",
+                  arma_dir.c_str(), mod_count, mods_utf8.size());
+    Logger::instance().info("AutoClone", msg);
 }
 
 ProcessRole detect_role_from_engine() {
@@ -240,8 +296,9 @@ public:
                 ideal_base = 6;
                 ideal_span = 6;
             } else if (logical_cpus >= 12) {
-                desired_mask = static_cast<DWORD_PTR>(0x0FFCu) & sys_mask; // T2..T11
-                main_mask    = sys_mask;
+                // v0.6.0 topology: Core 0 (T0+T1) exclusive to Main Thread; 5 full physical cores (T2..T11) for RV4 workers + NVIDIA
+                desired_mask = static_cast<DWORD_PTR>(0x0FFCu) & sys_mask; // T2..T11 (5 physical cores)
+                main_mask    = static_cast<DWORD_PTR>(0x003Fu) & sys_mask; // CCX0 (ideal T0, T1 SMT sibling left empty)
                 ideal_base = 2;
                 ideal_span = 10;
             } else {
@@ -317,9 +374,16 @@ public:
 
                     if (HANDLE hSec = OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, FALSE, te.th32ThreadID)) {
                         if (SetThreadAffinityMask(hSec, desired_mask) != 0) {
-                            const DWORD ideal = active_mode
-                                ? static_cast<DWORD>(ideal_base + (next_ideal_idx_++ % ideal_span))
-                                : MAXIMUM_PROCESSORS;
+                            DWORD ideal = MAXIMUM_PROCESSORS;
+                            if (active_mode) {
+                                if (logical_cpus >= 12 && !ccx1_isolate) {
+                                    // Assign physical cores first (T2,T4,T6,T8,T10) then SMT siblings (T3,T5,T7,T9,T11)
+                                    static constexpr DWORD kPhysFirst[10] = {2, 4, 6, 8, 10, 3, 5, 7, 9, 11};
+                                    ideal = kPhysFirst[next_ideal_idx_++ % 10u];
+                                } else {
+                                    ideal = static_cast<DWORD>(ideal_base + (next_ideal_idx_++ % ideal_span));
+                                }
+                            }
                             SetThreadIdealProcessor(hSec, ideal);
                             configured_tids_.insert(te.th32ThreadID);
                             ++newly_steered;
@@ -336,10 +400,10 @@ public:
         if (newly_steered > 0 || failed_steer > 0) {
             char msg[224];
             std::snprintf(msg, sizeof(msg),
-                          "ThreadRedistributor v6: Steered %u secondary thread(s) -> mask 0x%llX (%s, failed=%u, managed=%zu)",
+                          "ThreadRedistributor v7: Steered %u secondary thread(s) -> mask 0x%llX (%s, failed=%u, managed=%zu)",
                           newly_steered,
                           static_cast<unsigned long long>(desired_mask),
-                          (desired_mask == 0x0FC0u) ? "CCX1-Exclusive" : (active_mode ? "T2..T11" : "Stock-All"),
+                          (desired_mask == 0x0FC0u) ? "CCX1-Exclusive" : (active_mode ? "Core0-Excl+5Cores(T2..T11)" : "Stock-All"),
                           failed_steer,
                           configured_tids_.size());
             Logger::instance().info("Redist", msg);
@@ -372,7 +436,10 @@ void populate_rv4_telemetry(FrameTelemetry& ft, const SharedConfigPod& cfg) {
 
     ft.sqf_ms_per_frame = rv4.sqf_ms_per_frame;
     ft.sqf_peak_block_ms = rv4.sqf_peak_block_ms;
+    ft.sqf_sched_ms_per_frame = rv4.sqf_sched_ms_per_frame;
+    ft.sqf_unsched_ms_per_frame = rv4.sqf_unsched_ms_per_frame;
     ft.sqf_calls_per_frame = rv4.sqf_calls_per_frame;
+    ft.sqf_sched_clamps_per_frame = rv4.sqf_sched_clamps_per_frame;
 
     ft.bench_phase_remaining_s = rv4.bench_phase_remaining_s;
     ft.bench_off_avg_fps = rv4.bench_off_avg_fps;
@@ -439,6 +506,7 @@ void standalone_monitor_loop() {
     ensure_core_init();
 
     if (is_gui_client_exe()) {
+        publish_captured_client_env();
         if (!Dx11Hook::instance().is_installed()) {
             // Retry DX11 hook briefly if injected very early during Arma 3 boot
             for (int attempt = 0; attempt < 20 && g_standalone_running.load(std::memory_order_acquire); ++attempt) {
@@ -520,11 +588,12 @@ void standalone_monitor_loop() {
 
         // Periodic 10-second telemetry snapshot to log file for verification
         if ((tick_count % 20) == 0) {
-            char msg[384];
+            char msg[448];
             std::snprintf(msg, sizeof(msg),
-                          "[Standalone] FPS=%.1f Avg=%.2fms p95=%.2fms | SQF=%.2fms(peak=%.2fms calls=%u) | Cells=%u(Cull=%u) Ent=%u(Throt=%u %ux Obj=%.0fm%s) | CPU=%.1f%% (T0=%.0f%% T2=%.0f%% T6=%.0f%% T8=%.0f%%)",
+                          "[Standalone] FPS=%.1f Avg=%.2fms p95=%.2fms | SQF=%.2fms(sch=%.2f unsch=%.2f pk=%.2f c=%u clmp=%u) | Cells=%u(Cull=%u) Ent=%u(Throt=%u %ux Obj=%.0fm%s) | CPU=%.1f%% (T0=%.0f%% T2=%.0f%% T6=%.0f%% T8=%.0f%%)",
                           ft.fps, ft.avg_frame_time_ms, ft.p95_frame_time_ms,
-                          ft.sqf_ms_per_frame, ft.sqf_peak_block_ms, ft.sqf_calls_per_frame,
+                          ft.sqf_ms_per_frame, ft.sqf_sched_ms_per_frame, ft.sqf_unsched_ms_per_frame,
+                          ft.sqf_peak_block_ms, ft.sqf_calls_per_frame, ft.sqf_sched_clamps_per_frame,
                           ft.cells_rendered, ft.cells_culled,
                           ft.entities_updated, ft.entities_throttled,
                           static_cast<unsigned>(ft.active_sim_stride), ft.adaptive_obj_dist_m,

@@ -10,8 +10,10 @@
 namespace a3perf {
 
 constexpr uint32_t kIpcMagic = 0x41335046u; // 'A3PF'
-constexpr uint32_t kIpcVersion = 3u;
-constexpr const wchar_t* kDefaultIpcName = L"Local\\A3Perf_SharedState_v3";
+constexpr uint32_t kIpcVersion = 4u;
+constexpr const wchar_t* kDefaultIpcName = L"Local\\A3Perf_SharedState_v4";
+constexpr size_t kMaxCapturedModsLen = 8192;
+constexpr size_t kMaxCapturedDirLen = 512;
 
 struct SharedHcSlot {
     uint32_t pid = 0;
@@ -60,6 +62,12 @@ struct SharedIpcBlock {
     std::atomic<uint32_t> cluster_seq{0};
     SharedServerSlot server{};
     SharedHcSlot hcs[kMaxHeadlessClients]{};
+
+    // v0.6.0: Captured live Arma 3 client environment (-mod=... & install dir) for 1-Click Auto-Clone HC
+    std::atomic<uint32_t> env_seq{0};
+    uint32_t captured_mod_count = 0;
+    char captured_arma_dir[kMaxCapturedDirLen]{};
+    char captured_mods[kMaxCapturedModsLen]{};
 };
 
 class IpcChannel {
@@ -95,6 +103,10 @@ public:
     void publish_server_slot(const SharedServerSlot& srv);
     void publish_hc_slot(uint32_t slot_index, const SharedHcSlot& hc);
     void read_cluster(SharedServerSlot& srv, SharedHcSlot (&hcs)[kMaxHeadlessClients]) const;
+
+    // v0.6.0: Client command-line mod list capture for Auto-Clone Server/HC
+    void publish_client_env(const std::string& arma_dir, const std::string& mods, uint32_t mod_count);
+    bool read_client_env(std::string& arma_dir, std::string& mods, uint32_t& mod_count, uint32_t& last_seen_seq) const;
 
     static uint64_t now_epoch_ms();
 

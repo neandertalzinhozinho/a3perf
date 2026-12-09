@@ -1,7 +1,7 @@
-# A3Perf — Planejamento Mestre Consolidado (`v0.1.0` → `v0.7.1` → `v1.0.0`)
+# A3Perf — Planejamento Mestre Consolidado (`v0.1.0` → `v0.8.0` → `v1.0.0`)
 
 **Última atualização:** 09/12/2026  
-**Versão estável atual:** **`v0.7.1-pre-alpha`** (`builds/v0.7.1/`, commit `9f538f7`, **10/10 CTests PASS**)  
+**Versão estável atual:** **`v0.8.0-pre-alpha`** (`builds/v0.8.0/`, **10/10 CTests PASS**, **7 hooks nativos RV4 `0x7F`**)  
 **Hardware alvo:** AMD Ryzen 5 4600G (`6C/12T`, 2 CCXs: `T0..T5` e `T6..T11`) + NVIDIA GeForce RTX 5060 Ti + 24 GB RAM  
 **Jogo alvo:** Arma 3 x64 (`v2.22.154220`, `ImageBase = 0x140000000`, **sem BattlEye / `-useBE=0`**)
 
@@ -40,6 +40,8 @@ Todos os 5 hooks abaixo estão ativos simultaneamente (`RV4 Hooks [0x1F]`) e ver
 | 3 | `0x04` | `GameState::Execute` | `0x003603A0` | ABI 5 args (`bool __fastcall(vm, gs, maxSteps, dbg, limiter)`): timer QPC, split `Sched/Unsched` e **Top 5 SQF Offenders** |
 | 4 | `0x08` | `ScriptVM::Simulate` | `0x00373E20` | Limitador adaptativo de budget `xmm2` para scripts `spawn`/`execVM` (corta picos de p95) |
 | 5 | `0x10` | `cSim::DoWork` | `0x01388740` | Virtual HC embutido nos 5 workers paralelos do `GJobManager` (`0x0247B410`) |
+| 6 | `0x20` | `World::TriggerMissionEventHandler` | `0x013771C0` | Isola exatamente o disparo de `EachFrame` (`eventId == 20`) sem tocar outros eventos |
+| 7 | `0x40` | `EventHandlerItem::Evaluate` | `0x004CB760` | Profiler por ID + **Rate-Limiter Seletivo de `EachFrame`** com skip limpo (`GameValue nil` `+0x1D86868`) |
 | — | — | `kernel32!WriteFile` / `FlushFileBuffers` | IAT/MinHook | Offload assíncrono do arquivo `.rpt` para worker thread dedicada no CCX1 (`0 ms` de stall de disco na `T0`) |
 
 **Estruturas globais mapeadas:** `GWorld` (`0x0251EE58`), `GLandscape` (`0x02549100`), `GSoundScene` (`0x024B1490`), `GJobManager` (`0x0247B410`), `World::camFrame` (`GWorld + 0xDF0`), `RStringData` (`+0x00 refcnt`, `+0x08 len`, `+0x10 ASCII`), `VMContext::callStack` (`+0x08 ptr`, `+0x10 count`).
@@ -91,6 +93,7 @@ Para cravar **60 FPS**, o frame inteiro na Thread 0 precisa caber em **`16,67 ms
 
 ## 6. Índice da Documentação do Repositório
 - **Este documento (Fonte Oficial de Verdade):** [PLANEJAMENTO_MESTRE.md](PLANEJAMENTO_MESTRE.md)
+- **Engenharia Reversa Profunda `v0.8.0` (IDA Pro 9.3 Hex-Rays — `EachFrame` / `EventHandlerItem`):** [ANALISE_RE_RV4_V080.md](ANALISE_RE_RV4_V080.md)
 - **Guia Prático de Uso e Testes (`v0.7.1`):** [COMO_TESTAR.md](COMO_TESTAR.md)
 - **Análise Técnica de Engenharia Reversa (`v0.5.3` / `v0.6.0`):** [ANALISE_RE_RV4_V053.md](ANALISE_RE_RV4_V053.md)
 - **Pesquisa Virtual HC & `cSim::DoWork`:** [ULTRAPERFARMA3/PLANO_VIRTUAL_HC_IA.md](ULTRAPERFARMA3/PLANO_VIRTUAL_HC_IA.md)

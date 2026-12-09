@@ -31,6 +31,8 @@ using FnUpdateEntities    = void(__fastcall*)(void* world, void* focus_entity, f
 using FnSqfVmExecute      = bool(__fastcall*)(void* a1, void* a2, uint32_t a3, void* a4, void* a5);
 using FnScriptVmSimulate  = bool(__fastcall*)(void* script_vm, float delta_t, float time_budget_sec);
 using FnCSimDoWork        = void(__fastcall*)(void* job);
+using FnTriggerMissionEH  = int64_t(__fastcall*)(void* world, uint32_t event_id);
+using FnEhItemEvaluate    = void*(__fastcall*)(void* eh_code, void* out_ret, void* game_state);
 using FnWriteFile         = BOOL(WINAPI*)(HANDLE, LPCVOID, DWORD, LPDWORD, LPOVERLAPPED);
 using FnFlushFileBuffers  = BOOL(WINAPI*)(HANDLE);
 using FnCheckPause        = bool(__fastcall*)();
@@ -45,6 +47,8 @@ FnUpdateEntities    g_orig_update_entities = nullptr;
 FnSqfVmExecute      g_orig_sqf_vm_execute = nullptr;
 FnScriptVmSimulate  g_orig_script_vm_sim = nullptr;
 FnCSimDoWork        g_orig_csim_dowork = nullptr;
+FnTriggerMissionEH  g_orig_trigger_mission_eh = nullptr;
+FnEhItemEvaluate    g_orig_eh_item_eval = nullptr;
 FnWriteFile         g_orig_write_file = nullptr;
 FnFlushFileBuffers  g_orig_flush_file_buffers = nullptr;
 void*               g_target_prepare_render = nullptr;
@@ -52,6 +56,8 @@ void*               g_target_update_entities = nullptr;
 void*               g_target_sqf_vm_execute = nullptr;
 void*               g_target_script_vm_sim = nullptr;
 void*               g_target_csim_dowork = nullptr;
+void*               g_target_trigger_mission_eh = nullptr;
+void*               g_target_eh_item_eval = nullptr;
 void*               g_target_write_file = nullptr;
 void*               g_target_flush_file = nullptr;
 
@@ -95,6 +101,9 @@ std::atomic<uint32_t> g_acc_vhc_parallel{0};
 std::atomic<uint32_t> g_acc_vhc_def_kept{0};
 std::atomic<uint32_t> g_acc_vhc_def_throt{0};
 std::atomic<uint32_t> g_acc_rpt_async_writes{0};
+std::atomic<uint64_t> g_acc_eachframe_qpc_ticks{0};
+std::atomic<uint32_t> g_acc_eachframe_handlers{0};
+std::atomic<uint32_t> g_acc_eachframe_skipped{0};
 double                g_qpc_to_ms = 0.0;
 std::atomic<float>    g_last_avg_frame_ms{16.6f};
 
@@ -113,6 +122,9 @@ std::atomic<uint32_t> g_last_vhc_parallel{0};
 std::atomic<uint32_t> g_last_vhc_def_kept{0};
 std::atomic<uint32_t> g_last_vhc_def_throt{0};
 std::atomic<uint32_t> g_last_rpt_async_writes{0};
+std::atomic<float>    g_last_eachframe_ms{0.0f};
+std::atomic<uint32_t> g_last_eachframe_handlers{0};
+std::atomic<uint32_t> g_last_eachframe_skipped{0};
 
 SharedConfigPod read_cfg_lockfree() noexcept;
 
@@ -597,6 +609,198 @@ bool __fastcall hooked_script_vm_simulate(void* script_vm, float delta_t, float 
     return g_orig_script_vm_sim(script_vm, delta_t, eff_budget);
 }
 
+// v0.8.0: Native EachFrame MissionEventHandler Profiler & Selective Rate-Limiter
+// (+0x13771C0 World::TriggerMissionEventHandler & +0x04CB760 EventHandlerItem::Evaluate)
+constexpr uint32_t kMissionEventEachFrame = 20u;
+constexpr size_t   kEachFramePoolSize = 64;
+
+thread_local uint32_t tl_eachframe_depth = 0;
+
+struct EachFrameAccum {
+    int32_t handler_id = -1;
+    bool used = false;
+    bool whitelisted = false;
+    float ema_ms = 0.0f;
+    float win_total_ms = 0.0f;
+    float win_peak_ms = 0.0f;
+    uint32_t win_calls = 0;
+    uint32_t win_skipped = 0;
+    uint8_t last_divisor = 1;
+    uint8_t last_override = 0;
+    char source[64]{};
+};
+
+std::mutex        g_eachframe_mutex;
+EachFrameAccum    g_eachframe_pool[kEachFramePoolSize]{};
+float             g_eachframe_window_sec = 0.0f;
+uint32_t          g_pub_eachframe_count = 0;
+EachFrameEntry    g_pub_eachframe_top[kMaxEachFrameHandlers]{};
+
+bool is_eachframe_source_whitelisted(const char* src) noexcept {
+    if (!src || src[0] == '\0') return false;
+    char low[64]{};
+    size_t n = 0;
+    for (; n < sizeof(low) - 1 && src[n] != '\0'; ++n) {
+        char c = src[n];
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        low[n] = c;
+    }
+    low[n] = '\0';
+    static constexpr const char* kProtected[] = {
+        "camera", "cam_", "input", "keydown", "mouse", "recoil", "sway",
+        "drawicon", "drawline", "draw3d", "hud", "dui", "radar", "compass",
+        "thermal", "nvg", "freelook", "aim", "weapon"
+    };
+    for (const char* kw : kProtected) {
+        if (std::strstr(low, kw) != nullptr) return true;
+    }
+    return false;
+}
+
+bool seh_extract_eh_item_info(const void* eh_code,
+                              int32_t* out_id,
+                              uint8_t* out_compiled,
+                              char* out_src,
+                              size_t out_cap) noexcept {
+    if (!eh_code || !out_id || !out_compiled || !out_src || out_cap < 8) return false;
+    out_src[0] = '\0';
+    __try {
+        const uintptr_t p = reinterpret_cast<uintptr_t>(eh_code);
+        *out_id = *reinterpret_cast<const int32_t*>(p + 0x00u);
+        *out_compiled = *reinterpret_cast<const uint8_t*>(p + 0x10u);
+        const uintptr_t rstr = *reinterpret_cast<const uintptr_t*>(p + 0x08u);
+        bool is_path = false;
+        seh_try_read_rstring(rstr, out_src, out_cap, &is_path);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+uint8_t lookup_user_eachframe_override(const SharedConfigPod& cfg, int32_t handler_id) noexcept {
+    for (uint32_t i = 0; i < kMaxEachFrameHandlers; ++i) {
+        if (cfg.eachframe_overrides[i].handler_id == handler_id) {
+            return cfg.eachframe_overrides[i].divisor;
+        }
+    }
+    return 0; // auto
+}
+
+int64_t __fastcall hooked_trigger_mission_eh(void* world, uint32_t event_id) {
+    const bool is_ef = (event_id == kMissionEventEachFrame);
+    if (is_ef) ++tl_eachframe_depth;
+    struct EfGuard {
+        bool active;
+        ~EfGuard() {
+            if (active) --tl_eachframe_depth;
+        }
+    } guard{is_ef};
+    return g_orig_trigger_mission_eh(world, event_id);
+}
+
+void* __fastcall hooked_eh_item_evaluate(void* eh_code, void* out_ret, void* game_state) {
+    if (tl_eachframe_depth == 0 || !eh_code || !out_ret) {
+        return g_orig_eh_item_eval(eh_code, out_ret, game_state);
+    }
+
+    int32_t handler_id = -1;
+    uint8_t is_compiled = 0;
+    char src_buf[64]{};
+    if (!seh_extract_eh_item_info(eh_code, &handler_id, &is_compiled, src_buf, sizeof(src_buf))) {
+        return g_orig_eh_item_eval(eh_code, out_ret, game_state);
+    }
+
+    g_acc_eachframe_handlers.fetch_add(1, std::memory_order_relaxed);
+
+    const SharedConfigPod cfg = read_cfg_lockfree();
+    const bool bypass = g_bench_bypass.load(std::memory_order_relaxed) ||
+                        cfg.enabled == 0 || cfg.eachframe_limiter_enabled == 0;
+    const uint8_t user_ov = lookup_user_eachframe_override(cfg, handler_id);
+    const float avg_ms = g_last_avg_frame_ms.load(std::memory_order_relaxed);
+    const float target_ms = (cfg.target_fps >= 20.0f) ? (1000.0f / cfg.target_fps) : 16.67f;
+
+    int slot = -1;
+    uint8_t eff_div = 1;
+    {
+        std::lock_guard<std::mutex> lk(g_eachframe_mutex);
+        int empty_slot = -1;
+        for (size_t i = 0; i < kEachFramePoolSize; ++i) {
+            if (g_eachframe_pool[i].used && g_eachframe_pool[i].handler_id == handler_id) {
+                slot = static_cast<int>(i);
+                break;
+            }
+            if (!g_eachframe_pool[i].used && empty_slot < 0) {
+                empty_slot = static_cast<int>(i);
+            }
+        }
+        if (slot < 0 && empty_slot >= 0) {
+            slot = empty_slot;
+            auto& e = g_eachframe_pool[slot];
+            e = {};
+            e.used = true;
+            e.handler_id = handler_id;
+            std::strncpy(e.source, src_buf[0] ? src_buf : "<eachframe>", sizeof(e.source) - 1);
+            e.source[sizeof(e.source) - 1] = '\0';
+            e.whitelisted = is_eachframe_source_whitelisted(e.source);
+        }
+
+        if (slot >= 0) {
+            auto& e = g_eachframe_pool[slot];
+            if (!bypass && is_compiled != 0) {
+                if (user_ov >= 1 && user_ov <= 4) {
+                    eff_div = user_ov;
+                } else if (cfg.eachframe_auto_throttle != 0 && !e.whitelisted &&
+                           avg_ms > target_ms * 1.05f &&
+                           e.ema_ms >= cfg.eachframe_heavy_threshold_ms) {
+                    const uint8_t max_d = std::clamp<uint8_t>(cfg.eachframe_max_divisor, 2u, 4u);
+                    if (e.ema_ms >= cfg.eachframe_heavy_threshold_ms * 2.5f) {
+                        eff_div = max_d;
+                    } else if (e.ema_ms >= cfg.eachframe_heavy_threshold_ms * 1.5f) {
+                        eff_div = std::min<uint8_t>(max_d, 3u);
+                    } else {
+                        eff_div = 2u;
+                    }
+                }
+            }
+            e.last_divisor = eff_div;
+            e.last_override = user_ov;
+
+            const uint32_t frame_idx = g_frame_index.load(std::memory_order_relaxed);
+            if (eff_div > 1u &&
+                ((frame_idx + static_cast<uint32_t>(handler_id)) % eff_div) != 0u &&
+                g_exe_base != nullptr) {
+                ++e.win_skipped;
+                g_acc_eachframe_skipped.fetch_add(1, std::memory_order_relaxed);
+                auto* out_q = reinterpret_cast<uintptr_t*>(out_ret);
+                out_q[0] = reinterpret_cast<uintptr_t>(g_exe_base + rv4_v222::kRvaGameValueNilVtbl);
+                out_q[1] = 0;
+                return out_ret;
+            }
+        }
+    }
+
+    LARGE_INTEGER t0{}, t1{};
+    QueryPerformanceCounter(&t0);
+    void* ret = g_orig_eh_item_eval(eh_code, out_ret, game_state);
+    QueryPerformanceCounter(&t1);
+
+    const uint64_t dt = (t1.QuadPart > t0.QuadPart) ? static_cast<uint64_t>(t1.QuadPart - t0.QuadPart) : 0ull;
+    g_acc_eachframe_qpc_ticks.fetch_add(dt, std::memory_order_relaxed);
+    const float dt_ms = static_cast<float>(static_cast<double>(dt) * g_qpc_to_ms);
+
+    if (slot >= 0) {
+        std::lock_guard<std::mutex> lk(g_eachframe_mutex);
+        auto& e = g_eachframe_pool[slot];
+        if (e.used && e.handler_id == handler_id) {
+            e.ema_ms = (e.ema_ms <= 0.001f) ? dt_ms : (e.ema_ms * 0.85f + dt_ms * 0.15f);
+            e.win_total_ms += dt_ms;
+            if (dt_ms > e.win_peak_ms) e.win_peak_ms = dt_ms;
+            ++e.win_calls;
+        }
+    }
+    return ret;
+}
+
 std::atomic<uint8_t> g_pub_bench_phase{0};
 std::atomic<float>   g_pub_bench_rem_s{0.0f};
 std::atomic<float>   g_pub_bench_off_fps{0.0f};
@@ -1058,6 +1262,25 @@ uint8_t Rv4EngineHooks::install() {
         }
     }
 
+    if (sig.trigger_mission_eh_ok && sig.eh_item_eval_ok) {
+        void* addr_meh = const_cast<uint8_t*>(g_exe_base + rv4_v222::kRvaTriggerMissionEH);
+        void* addr_eval = const_cast<uint8_t*>(g_exe_base + rv4_v222::kRvaEhItemEvaluate);
+        if (MH_CreateHook(addr_meh, reinterpret_cast<void*>(&hooked_trigger_mission_eh),
+                          reinterpret_cast<void**>(&g_orig_trigger_mission_eh)) == MH_OK &&
+            MH_CreateHook(addr_eval, reinterpret_cast<void*>(&hooked_eh_item_evaluate),
+                          reinterpret_cast<void**>(&g_orig_eh_item_eval)) == MH_OK &&
+            MH_EnableHook(addr_meh) == MH_OK &&
+            MH_EnableHook(addr_eval) == MH_OK) {
+            g_target_trigger_mission_eh = addr_meh;
+            g_target_eh_item_eval = addr_eval;
+            mask |= 0x60u;
+            Logger::instance().info("RV4Hooks",
+                "EachFrame Rate-Limiter nativo instalado em TriggerMissionEH (+0x13771C0) & EHItem::Evaluate (+0x04CB760)");
+        } else {
+            Logger::instance().warn("RV4Hooks", "Falha ao instalar hooks EachFrame (+0x13771C0 / +0x04CB760)");
+        }
+    }
+
     // v0.7.0: Install Async RPT I/O offload (WriteFile / FlushFileBuffers -> CCX1 worker thread)
     if (HMODULE hK32 = GetModuleHandleW(L"kernel32.dll")) {
         void* pWrite = reinterpret_cast<void*>(GetProcAddress(hK32, "WriteFile"));
@@ -1111,6 +1334,16 @@ void Rv4EngineHooks::uninstall() {
         MH_DisableHook(g_target_csim_dowork);
         MH_RemoveHook(g_target_csim_dowork);
         g_target_csim_dowork = nullptr;
+    }
+    if (g_target_eh_item_eval) {
+        MH_DisableHook(g_target_eh_item_eval);
+        MH_RemoveHook(g_target_eh_item_eval);
+        g_target_eh_item_eval = nullptr;
+    }
+    if (g_target_trigger_mission_eh) {
+        MH_DisableHook(g_target_trigger_mission_eh);
+        MH_RemoveHook(g_target_trigger_mission_eh);
+        g_target_trigger_mission_eh = nullptr;
     }
     if (g_target_write_file) {
         MH_DisableHook(g_target_write_file);
@@ -1170,6 +1403,11 @@ void Rv4EngineHooks::on_present_frame(float last_frame_ms, float avg_frame_ms, u
     g_last_vhc_def_kept.store(g_acc_vhc_def_kept.exchange(0, std::memory_order_relaxed), std::memory_order_relaxed);
     g_last_vhc_def_throt.store(g_acc_vhc_def_throt.exchange(0, std::memory_order_relaxed), std::memory_order_relaxed);
     g_last_rpt_async_writes.store(g_acc_rpt_async_writes.exchange(0, std::memory_order_relaxed), std::memory_order_relaxed);
+
+    const uint64_t ef_ticks = g_acc_eachframe_qpc_ticks.exchange(0, std::memory_order_relaxed);
+    g_last_eachframe_ms.store(static_cast<float>(static_cast<double>(ef_ticks) * g_qpc_to_ms), std::memory_order_relaxed);
+    g_last_eachframe_handlers.store(g_acc_eachframe_handlers.exchange(0, std::memory_order_relaxed), std::memory_order_relaxed);
+    g_last_eachframe_skipped.store(g_acc_eachframe_skipped.exchange(0, std::memory_order_relaxed), std::memory_order_relaxed);
 
     const SharedConfigPod cfg = read_cfg_lockfree();
 
@@ -1237,6 +1475,49 @@ void Rv4EngineHooks::on_present_frame(float last_frame_ms, float avg_frame_ms, u
         }
     }
 
+    // v0.8.0: Publish Top 8 EachFrame MissionEventHandlers every 1.0 second
+    {
+        std::lock_guard<std::mutex> lk(g_eachframe_mutex);
+        g_eachframe_window_sec += dt_sec;
+        if (g_eachframe_window_sec >= 1.0f) {
+            const float inv_sec = 1.0f / std::max(0.5f, g_eachframe_window_sec);
+            EachFrameEntry ranked[kEachFramePoolSize]{};
+            size_t count = 0;
+            for (size_t i = 0; i < kEachFramePoolSize; ++i) {
+                auto& e = g_eachframe_pool[i];
+                if (!e.used) continue;
+                if (e.win_calls == 0 && e.win_skipped == 0) {
+                    e.used = false;
+                    continue;
+                }
+                auto& r = ranked[count++];
+                r.handler_id = e.handler_id;
+                r.avg_ms_per_frame = (e.win_calls > 0) ? (e.win_total_ms / static_cast<float>(e.win_calls)) : e.ema_ms;
+                r.peak_ms = e.win_peak_ms;
+                r.calls_per_sec = static_cast<uint32_t>(static_cast<float>(e.win_calls) * inv_sec + 0.5f);
+                r.skipped_per_sec = static_cast<uint32_t>(static_cast<float>(e.win_skipped) * inv_sec + 0.5f);
+                r.effective_divisor = e.last_divisor;
+                r.user_override = e.last_override;
+                r.whitelisted = e.whitelisted ? 1u : 0u;
+                std::memcpy(r.source, e.source, sizeof(r.source));
+
+                e.win_total_ms = 0.0f;
+                e.win_peak_ms = 0.0f;
+                e.win_calls = 0;
+                e.win_skipped = 0;
+            }
+            std::sort(ranked, ranked + count, [](const EachFrameEntry& a, const EachFrameEntry& b) {
+                return a.avg_ms_per_frame > b.avg_ms_per_frame;
+            });
+            const size_t pub_n = std::min(count, static_cast<size_t>(kMaxEachFrameHandlers));
+            g_pub_eachframe_count = static_cast<uint32_t>(pub_n);
+            for (size_t i = 0; i < pub_n; ++i) {
+                g_pub_eachframe_top[i] = ranked[i];
+            }
+            g_eachframe_window_sec = 0.0f;
+        }
+    }
+
     g_pub_obj_dist_m.store(g_adaptive.adaptive_obj_dist_m(), std::memory_order_relaxed);
     g_pub_shd_dist_m.store(g_adaptive.adaptive_shadow_dist_m(), std::memory_order_relaxed);
     g_pub_sim_stride.store(g_adaptive.active_sim_stride(), std::memory_order_relaxed);
@@ -1276,6 +1557,17 @@ Rv4HooksTelemetry Rv4EngineHooks::snapshot_telemetry() const noexcept {
         t.sqf_offender_count = g_pub_sqf_offender_count;
         for (uint32_t i = 0; i < t.sqf_offender_count && i < kMaxSqfOffenders; ++i) {
             t.sqf_offenders[i] = g_pub_sqf_offenders[i];
+        }
+    }
+
+    t.eachframe_total_ms_per_frame = g_last_eachframe_ms.load(std::memory_order_relaxed);
+    t.eachframe_total_handlers = g_last_eachframe_handlers.load(std::memory_order_relaxed);
+    t.eachframe_skipped_per_frame = g_last_eachframe_skipped.load(std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lk(g_eachframe_mutex);
+        t.eachframe_top_count = g_pub_eachframe_count;
+        for (uint32_t i = 0; i < t.eachframe_top_count && i < kMaxEachFrameHandlers; ++i) {
+            t.eachframe_top[i] = g_pub_eachframe_top[i];
         }
     }
 

@@ -9,6 +9,7 @@ namespace a3perf {
 constexpr uint32_t kMaxLogicalCpus = 64;
 constexpr uint32_t kMaxHeadlessClients = 4;
 constexpr uint32_t kMaxSqfOffenders = 5;
+constexpr uint32_t kMaxEachFrameHandlers = 8;
 
 struct SqfOffenderEntry {
     char label[72]{};
@@ -17,6 +18,20 @@ struct SqfOffenderEntry {
     uint32_t calls_per_sec = 0;
     uint8_t is_scheduled = 0; // 0 = UNSCHED (call/EachFrame), 1 = SCHED (spawn)
     uint8_t pad[3]{};
+};
+
+// v0.8.0: Individual MissionEventHandler("EachFrame") telemetry & rate-limiter entry
+struct EachFrameEntry {
+    int32_t handler_id = -1;
+    float avg_ms_per_frame = 0.0f;
+    float peak_ms = 0.0f;
+    uint32_t calls_per_sec = 0;
+    uint32_t skipped_per_sec = 0;
+    uint8_t effective_divisor = 1; // 1=full, 2=1/2, 3=1/3, 4=1/4
+    uint8_t user_override = 0;     // 0=auto, 1..4=forced divisor
+    uint8_t whitelisted = 0;       // 1=protected (camera/input/ui)
+    uint8_t pad = 0;
+    char source[64]{};             // Exact RStringData+0x10 snippet from EventHandlerItem
 };
 
 enum class ProcessRole : uint8_t {
@@ -84,7 +99,7 @@ struct FrameTelemetry {
     ProcessRole role = ProcessRole::Unknown;
 
     // v0.5.0+: Native RV4 Engine Hooks & Core0/0xFFC Thread Topology telemetry
-    uint8_t rv4_hooks_active = 0;   // bit0=PrepRender, bit1=UpdEnt, bit2=SqfVm, bit3=ScriptVm, bit4=VirtualHC(cSim)
+    uint8_t rv4_hooks_active = 0;   // bit0=PrepRender, bit1=UpdEnt, bit2=SqfVm, bit3=ScriptVm, bit4=VirtualHC, bit5=TriggerMEH, bit6=EHItemEval
     uint8_t active_sim_stride = 1;  // 1, 2, or 4
     uint8_t benchmark_phase = 0;    // BenchmarkPhase
     uint8_t ccx1_isolated = 0;      // 1 = 0xFC0 (T6..T11), 0 = 0xFFC (T2..T11, Core0 T0+T1 exclusive)
@@ -116,6 +131,13 @@ struct FrameTelemetry {
     // v0.7.1: Top 5 heavy SQF scripts/expressions (>=0.4ms) identified live from VMContext
     uint32_t sqf_offender_count = 0;
     SqfOffenderEntry sqf_offenders[kMaxSqfOffenders]{};
+
+    // v0.8.0: Native EachFrame MissionEventHandler profiler & selective rate-limiter
+    float eachframe_total_ms_per_frame = 0.0f;
+    uint32_t eachframe_total_handlers = 0;
+    uint32_t eachframe_skipped_per_frame = 0;
+    uint32_t eachframe_top_count = 0;
+    EachFrameEntry eachframe_top[kMaxEachFrameHandlers]{};
 
     // v0.5.0: Automatic 30s A/B Benchmark (15s OFF -> 15s ON)
     float bench_phase_remaining_s = 0.0f;

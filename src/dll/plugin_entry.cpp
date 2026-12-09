@@ -451,6 +451,14 @@ void populate_rv4_telemetry(FrameTelemetry& ft, const SharedConfigPod& cfg) {
         ft.sqf_offenders[i] = rv4.sqf_offenders[i];
     }
 
+    ft.eachframe_total_ms_per_frame = rv4.eachframe_total_ms_per_frame;
+    ft.eachframe_total_handlers = rv4.eachframe_total_handlers;
+    ft.eachframe_skipped_per_frame = rv4.eachframe_skipped_per_frame;
+    ft.eachframe_top_count = rv4.eachframe_top_count;
+    for (uint32_t i = 0; i < ft.eachframe_top_count && i < kMaxEachFrameHandlers; ++i) {
+        ft.eachframe_top[i] = rv4.eachframe_top[i];
+    }
+
     ft.bench_phase_remaining_s = rv4.bench_phase_remaining_s;
     ft.bench_off_avg_fps = rv4.bench_off_avg_fps;
     ft.bench_off_p95_ms = rv4.bench_off_p95_ms;
@@ -628,6 +636,27 @@ void standalone_monitor_loop() {
                     off_msg += obuf;
                 }
                 Logger::instance().info("SQFTop", off_msg);
+            }
+            if (ft.eachframe_top_count > 0) {
+                char hdr[128];
+                std::snprintf(hdr, sizeof(hdr), "EachFrame(tot=%.2fms h=%u skip=%u/f):",
+                              ft.eachframe_total_ms_per_frame,
+                              ft.eachframe_total_handlers,
+                              ft.eachframe_skipped_per_frame);
+                std::string ef_msg = hdr;
+                const uint32_t show_n = std::min(ft.eachframe_top_count, 5u);
+                for (uint32_t i = 0; i < show_n; ++i) {
+                    const auto& e = ft.eachframe_top[i];
+                    char ebuf[160];
+                    std::snprintf(ebuf, sizeof(ebuf), " #%d[%.2fms 1/%u sk=%u/s%s '%s']",
+                                  e.handler_id, e.avg_ms_per_frame,
+                                  static_cast<unsigned>(e.effective_divisor),
+                                  e.skipped_per_sec,
+                                  e.whitelisted ? " WL" : "",
+                                  e.source);
+                    ef_msg += ebuf;
+                }
+                Logger::instance().info("EachFrame", ef_msg);
             }
         }
     }

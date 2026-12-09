@@ -1,7 +1,7 @@
-# Como Testar o A3Perf (`v0.7.1`)
+# Como Testar o A3Perf (`v0.8.0`)
 
 Cada versão é empacotada em sua própria pasta isolada em `d:\PROJETOS\ARMA3PERFORMANCE\builds\`:
-- **Build atual (`v0.7.1`):** `d:\PROJETOS\ARMA3PERFORMANCE\builds\v0.7.1\`
+- **Build atual (`v0.8.0`):** `d:\PROJETOS\ARMA3PERFORMANCE\builds\v0.8.0\`
 
 > **Pré-requisito único:** Desmarcar o **BattlEye** no Launcher Oficial do Arma 3 / Steam. **Nenhum arquivo original da instalação do Arma 3 é modificado.**
 
@@ -9,16 +9,13 @@ Cada versão é empacotada em sua própria pasta isolada em `d:\PROJETOS\ARMA3PE
 
 ## 1. Uso Padrão — 100% Universal (Qualquer Modo de Jogo, Qualquer Modpack)
 
-1. **Importante:** feche **todas** as instâncias antigas do `a3perf_launcher.exe` (ex.: `v0.7.0`) e o `arma3_x64.exe` antes de começar — se o jogo já estiver aberto com uma DLL antiga injetada, a `v0.7.1` não substituirá a DLL em memória.
-2. Abra **`d:\PROJETOS\ARMA3PERFORMANCE\builds\v0.7.1\a3perf_launcher.exe`** (`Auto-Injetar ao abrir Arma 3` já vem ativado).
+1. **Importante:** feche **todas** as instâncias antigas do `a3perf_launcher.exe` (ex.: `v0.7.0`/`v0.7.1`) e o `arma3_x64.exe` antes de começar — se o jogo já estiver aberto com uma DLL antiga injetada, a `v0.8.0` não substituirá a DLL em memória.
+2. Abra **`d:\PROJETOS\ARMA3PERFORMANCE\builds\v0.8.0\a3perf_launcher.exe`** (`Auto-Injetar ao abrir Arma 3` já vem ativado).
 3. Abra o Arma 3 normalmente pelo **Launcher Oficial da Steam** com seu preset habitual de mods (sem BattlEye) e entre na missão (Singleplayer, Editor ou Host LAN).
 4. Assim que o jogo abrir, o Launcher exibirá **`Arma 3 DLL: CONECTADA`** e os seus mods detectados automaticamente.
 5. Dentro da missão, pressione **`F9`** para abrir o painel tático in-game:
-   - Confira no topo: **`RV4 Hooks [0x1F]`** (todos os 5 hooks nativos ativos) e **`Core0 Exclusivo + 0xFFC`**.
-   - Veja em tempo real:
-     - **`SQF VM:`** tempo por frame dividido em **`Sched`** (`spawn`) vs **`Unsched`** (`call`/`EachFrame`), pico único e `Clamps`.
-     - **`Virtual HC (cSim):`** entidades simuladas em paralelo nos workers vs `Deferred` na Main Thread + `Async RPT`.
-     - **`Top SQF Offenders (ms/s na Thread 0):`** mostra **ao vivo** os Top 5 arquivos `.sqf` / expressões que mais consomem CPU na Thread 0 (destacados em **vermelho** quando `UNSCH > 80 ms/s`).
+   - Confira no topo: **`RV4 Hooks [0x7F]`** (todos os **7 hooks nativos** ativos em verde!) e **`Core0 Exclusivo + 0xFFC`**.
+   - Abra a aba **`EachFrame Limiter (v0.8)`** para ver ao vivo todos os handlers `EachFrame` ativos (`ID`, `ms/frame`, `skip/s`, `[WL]` protegido e trecho exato do código SQF), ajustar o **Auto-Throttle** ou forçar **`1/1 | 1/2 | 1/3 | 1/4`** com 1 clique por handler!
 
 ---
 
@@ -36,13 +33,13 @@ Cada versão é empacotada em sua própria pasta isolada em `d:\PROJETOS\ARMA3PE
 
 ---
 
-## 4. Onde Ficam os Logs da `v0.7.1`
+## 4. Onde Ficam os Logs da `v0.8.0`
 
-- **Log principal da DLL (telemetria a cada 10s, `[SQFTop]` Top Offenders e Benchmark A/B):**
-  `d:\PROJETOS\ARMA3PERFORMANCE\builds\v0.7.1\@a3perf\intercept\logs\a3perf_<PID>.log`
+- **Log principal da DLL (telemetria a cada 10s, `[EachFrame]`, `[SQFTop]` e Benchmark A/B):**
+  `d:\PROJETOS\ARMA3PERFORMANCE\builds\v0.8.0\@a3perf\intercept\logs\a3perf_<PID>.log`
 - **CSV segundo a segundo (FPS, p95, T0..T11, células, entidades, stride):**
-  `d:\PROJETOS\ARMA3PERFORMANCE\builds\v0.7.1\@a3perf\intercept\logs\a3perf_metrics_<PID>.csv`
+  `d:\PROJETOS\ARMA3PERFORMANCE\builds\v0.8.0\@a3perf\intercept\logs\a3perf_metrics_<PID>.csv`
 - **Log do Launcher:**
-  `d:\PROJETOS\ARMA3PERFORMANCE\builds\v0.7.1\logs\a3perf_launcher.log`
+  `d:\PROJETOS\ARMA3PERFORMANCE\builds\v0.8.0\logs\a3perf_launcher.log`
 - **Configuração salva:**
-  `d:\PROJETOS\ARMA3PERFORMANCE\builds\v0.7.1\@a3perf\a3perf_config.json`
+  `d:\PROJETOS\ARMA3PERFORMANCE\builds\v0.8.0\@a3perf\a3perf_config.json`

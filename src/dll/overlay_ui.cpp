@@ -102,9 +102,9 @@ void OverlayUI::render_imgui() {
         ipc_ptr = ipc_;
     }
 
-    ImGui::SetNextWindowSize(ImVec2(620.0f, 560.0f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(660.0f, 590.0f), ImGuiCond_FirstUseEver);
     bool open = true;
-    if (!ImGui::Begin("A3Perf v0.7.1 - Virtual HC & SQF Offenders [F9]", &open, ImGuiWindowFlags_NoCollapse)) {
+    if (!ImGui::Begin("A3Perf v0.8.0 - EachFrame Rate-Limiter & Virtual HC [F9]", &open, ImGuiWindowFlags_NoCollapse)) {
         ImGui::End();
         if (!open) set_visible(false);
         return;
@@ -127,7 +127,7 @@ void OverlayUI::render_imgui() {
                 (cfg_local.pod.ccx1_isolate_secondary != 0) ? "SIM (0xFC0)" : "Misto (0xFFC)");
 
     ImGui::TextColored(
-        (rv4_live.hooks_active_mask == 7) ? ImVec4(0.32f, 0.95f, 0.48f, 1.0f) : ImVec4(0.95f, 0.72f, 0.25f, 1.0f),
+        (rv4_live.hooks_active_mask == 0x7Fu) ? ImVec4(0.32f, 0.95f, 0.48f, 1.0f) : ImVec4(0.95f, 0.72f, 0.25f, 1.0f),
         "RV4 Hooks [0x%X]  |  Celulas: %u (Culled: %u)  |  Entidades: %u (Throt: %u, %ux)  |  ObjCut: %.0fm%s",
         static_cast<unsigned>(rv4_live.hooks_active_mask),
         rv4_live.cells_rendered,
@@ -152,6 +152,12 @@ void OverlayUI::render_imgui() {
         rv4_live.vhc_deferred_kept,
         rv4_live.vhc_deferred_throttled,
         rv4_live.rpt_async_writes);
+    ImGui::TextColored(
+        (rv4_live.eachframe_skipped_per_frame > 0) ? ImVec4(0.35f, 0.95f, 0.55f, 1.0f) : ImVec4(0.75f, 0.85f, 1.0f, 1.0f),
+        "EachFrame Nativo: %.2f ms/f  |  Handlers=%u  |  Skipped=%u/f",
+        rv4_live.eachframe_total_ms_per_frame,
+        rv4_live.eachframe_total_handlers,
+        rv4_live.eachframe_skipped_per_frame);
     if (rv4_live.sqf_offender_count > 0) {
         ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.30f, 1.0f), "Top SQF Offenders (ms/s na Thread 0):");
         for (uint32_t i = 0; i < rv4_live.sqf_offender_count && i < kMaxSqfOffenders; ++i) {
@@ -215,7 +221,74 @@ void OverlayUI::render_imgui() {
     ImGui::Separator();
 
     if (ImGui::BeginTabBar("A3PerfTabs")) {
-        if (ImGui::BeginTabItem("Otimizadores (v0.7)")) {
+        if (ImGui::BeginTabItem("EachFrame Limiter (v0.8)")) {
+            bool ef_on = cfg_local.pod.eachframe_limiter_enabled != 0;
+            if (ImGui::Checkbox("Ativar EachFrame Rate-Limiter (+0x13771C0 / +0x04CB760)", &ef_on)) {
+                cfg_local.pod.eachframe_limiter_enabled = ef_on ? 1 : 0;
+                changed = true;
+            }
+            bool ef_auto = cfg_local.pod.eachframe_auto_throttle != 0;
+            if (ImGui::Checkbox("Auto-Throttle Handlers Pesados quando FPS < Alvo (protege camera/UI/tiro)", &ef_auto)) {
+                cfg_local.pod.eachframe_auto_throttle = ef_auto ? 1 : 0;
+                changed = true;
+            }
+            if (ImGui::SliderFloat("Limite Pesado (ms/frame)", &cfg_local.pod.eachframe_heavy_threshold_ms, 0.2f, 4.0f, "%.2f ms")) {
+                changed = true;
+            }
+            int max_div = static_cast<int>(cfg_local.pod.eachframe_max_divisor);
+            if (ImGui::SliderInt("Divisor Max Auto", &max_div, 2, 4, "1/%d")) {
+                cfg_local.pod.eachframe_max_divisor = static_cast<uint8_t>(max_div);
+                changed = true;
+            }
+            ImGui::SeparatorText("Handlers EachFrame Ativos (Controle 1-Clique por ID)");
+            if (rv4_live.eachframe_top_count == 0) {
+                ImGui::TextDisabled("Aguardando execucao de MissionEventHandlers EachFrame na missao...");
+            } else {
+                auto set_override = [&](int32_t hid, uint8_t div) {
+                    int existing = -1;
+                    int empty = -1;
+                    for (uint32_t k = 0; k < kMaxEachFrameHandlers; ++k) {
+                        if (cfg_local.pod.eachframe_overrides[k].handler_id == hid) { existing = static_cast<int>(k); break; }
+                        if (cfg_local.pod.eachframe_overrides[k].handler_id < 0 && empty < 0) empty = static_cast<int>(k);
+                    }
+                    if (div == 0) {
+                        if (existing >= 0) {
+                            cfg_local.pod.eachframe_overrides[existing].handler_id = -1;
+                            cfg_local.pod.eachframe_overrides[existing].divisor = 0;
+                        }
+                    } else {
+                        int dst = (existing >= 0) ? existing : (empty >= 0 ? empty : 0);
+                        cfg_local.pod.eachframe_overrides[dst].handler_id = hid;
+                        cfg_local.pod.eachframe_overrides[dst].divisor = div;
+                    }
+                    changed = true;
+                };
+                for (uint32_t i = 0; i < rv4_live.eachframe_top_count && i < kMaxEachFrameHandlers; ++i) {
+                    const auto& e = rv4_live.eachframe_top[i];
+                    ImGui::PushID(static_cast<int>(i));
+                    const ImVec4 col = (e.avg_ms_per_frame >= cfg_local.pod.eachframe_heavy_threshold_ms)
+                        ? ImVec4(1.0f, 0.45f, 0.30f, 1.0f)
+                        : ImVec4(0.85f, 0.90f, 0.95f, 1.0f);
+                    ImGui::TextColored(col, "#%d | %.2fms (pk %.1f) | 1/%u | sk=%u/s%s | %s",
+                                       e.handler_id, e.avg_ms_per_frame, e.peak_ms,
+                                       static_cast<unsigned>(e.effective_divisor),
+                                       e.skipped_per_sec,
+                                       e.whitelisted ? " [WL]" : "",
+                                       e.source);
+                    const char* lbls[5] = {"Auto", "1/1", "1/2", "1/3", "1/4"};
+                    for (uint8_t d = 0; d <= 4; ++d) {
+                        if (d > 0) ImGui::SameLine();
+                        const bool sel = (e.user_override == d);
+                        if (sel) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.85f, 0.56f, 0.14f, 1.0f));
+                        if (ImGui::SmallButton(lbls[d])) set_override(e.handler_id, d);
+                        if (sel) ImGui::PopStyleColor();
+                    }
+                    ImGui::PopID();
+                }
+            }
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Otimizadores (v0.8)")) {
             bool master = cfg_local.pod.enabled != 0;
             if (ImGui::Checkbox("Ativar Motor A3Perf (Master)", &master)) {
                 cfg_local.pod.enabled = master ? 1 : 0;

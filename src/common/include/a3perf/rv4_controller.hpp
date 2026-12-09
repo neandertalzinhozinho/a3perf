@@ -17,6 +17,9 @@ constexpr uint32_t kRvaUpdateEntities    = 0x013B3580u;
 constexpr uint32_t kRvaSqfVmExecute      = 0x003603A0u;
 constexpr uint32_t kRvaScriptVmSimulate  = 0x00373E20u;
 constexpr uint32_t kRvaCSimDoWork        = 0x01388740u;
+constexpr uint32_t kRvaTriggerMissionEH  = 0x013771C0u;
+constexpr uint32_t kRvaEhItemEvaluate    = 0x004CB760u;
+constexpr uint32_t kRvaGameValueNilVtbl  = 0x01D86868u;
 constexpr uint32_t kRvaCheckPauseA       = 0x01A914C0u;
 constexpr uint32_t kRvaCheckPauseB       = 0x01A913F0u;
 constexpr uint32_t kRvaSubsys1970        = 0x00B4ED40u;
@@ -59,6 +62,8 @@ struct Rv4SignatureReport {
     bool sqf_vm_ok = false;
     bool script_vm_sim_ok = false;
     bool csim_dowork_ok = false;
+    bool trigger_mission_eh_ok = false;
+    bool eh_item_eval_ok = false;
     uint32_t resolved_gworld_rva = 0;
 };
 

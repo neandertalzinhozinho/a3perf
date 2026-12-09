@@ -158,7 +158,7 @@ void LauncherUI::render() {
     const bool session_running = callbacks_.is_session_running ? callbacks_.is_session_running() : false;
 
     // Header
-    ImGui::TextColored(ImVec4(0.95f, 0.67f, 0.20f, 1.0f), "A3PERF v0.7.1 VIRTUAL HC & SQF DETECTOR");
+    ImGui::TextColored(ImVec4(0.95f, 0.67f, 0.20f, 1.0f), "A3PERF v0.8.0 EACHFRAME LIMITER & VIRTUAL HC");
     ImGui::SameLine(ImGui::GetWindowWidth() - 420.0f);
     ImGui::TextColored(client_online ? ImVec4(0.30f, 0.90f, 0.45f, 1.0f) : ImVec4(0.75f, 0.75f, 0.75f, 1.0f),
                        "Arma 3 DLL: %s", client_online ? "CONECTADA" : "Aguardando jogo");
@@ -402,6 +402,22 @@ void LauncherUI::render() {
                             client_ft_.vhc_deferred_kept,
                             client_ft_.vhc_deferred_throttled,
                             client_ft_.rpt_async_writes);
+                ImGui::Text("EachFrame Nativo: %.2f ms/f | Handlers=%u | Skipped=%u/f",
+                            client_ft_.eachframe_total_ms_per_frame,
+                            client_ft_.eachframe_total_handlers,
+                            client_ft_.eachframe_skipped_per_frame);
+                if (client_ft_.eachframe_top_count > 0) {
+                    ImGui::SeparatorText("Top EachFrame Handlers (Thread 0)");
+                    for (uint32_t i = 0; i < client_ft_.eachframe_top_count && i < kMaxEachFrameHandlers; ++i) {
+                        const auto& e = client_ft_.eachframe_top[i];
+                        ImGui::Text("#%d | %.2fms (pk %.1f) | 1/%u | sk=%u/s%s | %s",
+                                    e.handler_id, e.avg_ms_per_frame, e.peak_ms,
+                                    static_cast<unsigned>(e.effective_divisor),
+                                    e.skipped_per_sec,
+                                    e.whitelisted ? " [WL]" : "",
+                                    e.source);
+                    }
+                }
                 if (client_ft_.sqf_offender_count > 0) {
                     ImGui::SeparatorText("Top 5 SQF Offenders (Thread 0)");
                     for (uint32_t i = 0; i < client_ft_.sqf_offender_count && i < kMaxSqfOffenders; ++i) {

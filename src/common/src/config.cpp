@@ -204,7 +204,11 @@ bool A3PerfConfig::save_to_file(const std::filesystem::path& path) const {
             {"sqf_sched_budget_ms", pod.sqf_sched_budget_ms},
             {"virtual_hc_enabled", pod.virtual_hc_enabled != 0},
             {"virtual_hc_near_dist_m", pod.virtual_hc_near_dist_m},
-            {"async_rpt_enabled", pod.async_rpt_enabled != 0}
+            {"async_rpt_enabled", pod.async_rpt_enabled != 0},
+            {"eachframe_limiter_enabled", pod.eachframe_limiter_enabled != 0},
+            {"eachframe_auto_throttle", pod.eachframe_auto_throttle != 0},
+            {"eachframe_max_divisor", pod.eachframe_max_divisor},
+            {"eachframe_heavy_threshold_ms", pod.eachframe_heavy_threshold_ms}
         };
 
         j["paths"] = {
@@ -287,6 +291,12 @@ bool A3PerfConfig::load_from_file(const std::filesystem::path& path) {
             pod.virtual_hc_enabled = r.value("virtual_hc_enabled", pod.virtual_hc_enabled != 0) ? 1 : 0;
             pod.virtual_hc_near_dist_m = std::clamp(r.value("virtual_hc_near_dist_m", pod.virtual_hc_near_dist_m), 80.0f, 1000.0f);
             pod.async_rpt_enabled = r.value("async_rpt_enabled", pod.async_rpt_enabled != 0) ? 1 : 0;
+            pod.eachframe_limiter_enabled = r.value("eachframe_limiter_enabled", pod.eachframe_limiter_enabled != 0) ? 1 : 0;
+            pod.eachframe_auto_throttle = r.value("eachframe_auto_throttle", pod.eachframe_auto_throttle != 0) ? 1 : 0;
+            pod.eachframe_max_divisor = static_cast<uint8_t>(std::clamp(
+                r.value("eachframe_max_divisor", static_cast<int>(pod.eachframe_max_divisor)), 2, 4));
+            pod.eachframe_heavy_threshold_ms = std::clamp(
+                r.value("eachframe_heavy_threshold_ms", pod.eachframe_heavy_threshold_ms), 0.2f, 5.0f);
         }
 
         if (j.contains("paths")) {

@@ -33,6 +33,16 @@ constexpr uint8_t kSigCSimDoWork[16] = {
     0x24, 0x18, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48
 };
 
+constexpr uint8_t kSigTriggerMissionEH[16] = {
+    0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x81,
+    0xEC, 0x80, 0x00, 0x00, 0x00, 0x8B, 0xF2, 0x48
+};
+
+constexpr uint8_t kSigEhItemEvaluate[16] = {
+    0x48, 0x89, 0x5C, 0x24, 0x18, 0x48, 0x89, 0x6C,
+    0x24, 0x20, 0x56, 0x57, 0x41, 0x56, 0x48, 0x83
+};
+
 constexpr uint8_t kSigCheckPausePrefix[7] = {
     0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x15
 };
@@ -71,6 +81,12 @@ Rv4SignatureReport verify_rv4_v222_image(const uint8_t* image_base, size_t image
 
     rep.csim_dowork_ok = match_bytes(
         image_base, image_size, rv4_v222::kRvaCSimDoWork, kSigCSimDoWork, sizeof(kSigCSimDoWork));
+
+    rep.trigger_mission_eh_ok = match_bytes(
+        image_base, image_size, rv4_v222::kRvaTriggerMissionEH, kSigTriggerMissionEH, sizeof(kSigTriggerMissionEH));
+
+    rep.eh_item_eval_ok = match_bytes(
+        image_base, image_size, rv4_v222::kRvaEhItemEvaluate, kSigEhItemEvaluate, sizeof(kSigEhItemEvaluate));
 
     const bool upd_prolog = match_bytes(
         image_base, image_size, rv4_v222::kRvaUpdateEntities, kSigUpdateEntities, sizeof(kSigUpdateEntities));

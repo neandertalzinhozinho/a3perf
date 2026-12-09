@@ -112,16 +112,19 @@ int main() {
             std::fclose(fp);
 
             const auto rep = verify_rv4_v222_image(mapped.data(), mapped.size());
-            std::printf("[INFO] Real Arma3_x64.exe signature check: PrepareRender=%d UpdateEntities=%d SqfVm=%d ScriptVmSim=%d CSimDoWork=%d GWorldRVA=0x%X\n",
+            std::printf("[INFO] Real Arma3_x64.exe signature check: PrepareRender=%d UpdateEntities=%d SqfVm=%d ScriptVmSim=%d CSimDoWork=%d TriggerMEH=%d EHEval=%d GWorldRVA=0x%X\n",
                         rep.prepare_render_ok ? 1 : 0,
                         rep.update_entities_ok ? 1 : 0,
                         rep.sqf_vm_ok ? 1 : 0,
                         rep.script_vm_sim_ok ? 1 : 0,
                         rep.csim_dowork_ok ? 1 : 0,
+                        rep.trigger_mission_eh_ok ? 1 : 0,
+                        rep.eh_item_eval_ok ? 1 : 0,
                         rep.resolved_gworld_rva);
             if (!rep.prepare_render_ok || !rep.update_entities_ok || !rep.sqf_vm_ok ||
-                !rep.script_vm_sim_ok || !rep.csim_dowork_ok) {
-                return fail("Real Arma3_x64.exe v2.22 did not match expected 5 RV4+VHC signatures");
+                !rep.script_vm_sim_ok || !rep.csim_dowork_ok ||
+                !rep.trigger_mission_eh_ok || !rep.eh_item_eval_ok) {
+                return fail("Real Arma3_x64.exe v2.22 did not match expected 7 RV4+EachFrame signatures");
             }
         }
     }

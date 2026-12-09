@@ -66,6 +66,19 @@ struct SharedConfigPod {
     uint8_t pad5 = 0;
     float sqf_sched_budget_ms = 2.0f;       // Adaptive per-frame spawn budget cap in ms (0.5..6.0ms)
     float virtual_hc_near_dist_m = 250.0f;  // Full-rate 1/1 radius around camera for deferred AI/entities
+
+    // v0.8.0: Native EachFrame MissionEventHandler Selective Rate-Limiter (+0x13771C0 / +0x04CB760)
+    uint8_t eachframe_limiter_enabled = 1;  // Master switch for EachFrame selective throttling
+    uint8_t eachframe_auto_throttle = 1;    // Auto-throttle heavy non-whitelisted EachFrame handlers when FPS < target
+    uint8_t eachframe_max_divisor = 3;      // Max auto divisor (2, 3, or 4)
+    uint8_t pad6 = 0;
+    float eachframe_heavy_threshold_ms = 0.8f; // Handlers averaging >= this ms/frame are eligible for auto-throttling
+    struct EachFrameOverridePod {
+        int32_t handler_id = -1;
+        uint8_t divisor = 0; // 0=auto, 1=1/1, 2=1/2, 3=1/3, 4=1/4
+        uint8_t pad[3]{};
+    };
+    EachFrameOverridePod eachframe_overrides[kMaxEachFrameHandlers]{};
 };
 
 struct A3PerfConfig {

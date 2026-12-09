@@ -10,8 +10,8 @@
 namespace a3perf {
 
 constexpr uint32_t kIpcMagic = 0x41335046u; // 'A3PF'
-constexpr uint32_t kIpcVersion = 6u;
-constexpr const wchar_t* kDefaultIpcName = L"Local\\A3Perf_SharedState_v6";
+constexpr uint32_t kIpcVersion = 7u;
+constexpr const wchar_t* kDefaultIpcName = L"Local\\A3Perf_SharedState_v7";
 constexpr size_t kMaxCapturedModsLen = 8192;
 constexpr size_t kMaxCapturedDirLen = 512;
 

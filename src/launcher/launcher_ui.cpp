@@ -170,7 +170,7 @@ void LauncherUI::render() {
     {
         ImGui::TextColored(kGreenBright, "A3PERF");
         ImGui::SameLine();
-        ImGui::TextColored(kMuted, "v0.9.1  //  MULTI-CORE CPU & RV4 BRIDGE");
+        ImGui::TextColored(kMuted, "v0.9.2  //  CPU UNLOCKER & RV4 ENGINE BRIDGE");
         ImGui::SameLine(ImGui::GetContentRegionAvail().x - 280.0f);
         ImGui::TextColored(client_online ? kGreenBright : kMuted,
                            "[%s]", client_online ? "DLL CONECTADA" : "AGUARDANDO ARMA 3");
@@ -278,9 +278,10 @@ void LauncherUI::render() {
                     draw_bar("Scene Draw", fb.scene_draw_ms, 4.0f);
                     draw_bar("Motor / IA", other, 10.0f);
 
-                    ImGui::TextColored(kMuted, "uSens: %.2f ms (run=%u skip=%u) | Async RPT: %u/f",
-                                       client_ft_.usens_wall_ms, client_ft_.usens_units_run,
-                                       client_ft_.usens_units_skipped, client_ft_.rpt_async_writes);
+                    ImGui::TextColored(client_ft_.jobmgr_workers_added > 0 ? kGreenBright : kMuted,
+                                       "GJobManager: %u/16 enfWorkShort (+%u desbloqueados) | uSens: %.2fms | RPT: %u/f",
+                                       client_ft_.jobmgr_workers_active, client_ft_.jobmgr_workers_added,
+                                       client_ft_.usens_wall_ms, client_ft_.rpt_async_writes);
                 } else {
                     ImGui::TextDisabled("Abra o Arma 3 pela Steam (sem BattlEye) para ver a telemetria ao vivo.");
                 }
@@ -433,8 +434,18 @@ void LauncherUI::render() {
 
             ImGui::BeginChild("CfgRight", ImVec2(0.0f, 340.0f), true);
             {
-                ImGui::TextColored(kGreenBright, "CPU, VISUAL & HEADLESS CLIENTS");
+                ImGui::TextColored(kGreenBright, "CPU UNLOCKER, VISUAL & HCs");
                 ImGui::Separator();
+                bool jm_on = config_.pod.jobmgr_unlock_enabled != 0;
+                if (ImGui::Checkbox("Desbloquear Workers GJobManager (5 -> 11 enfWorkShort)", &jm_on)) {
+                    config_.pod.jobmgr_unlock_enabled = jm_on ? 1 : 0;
+                    changed = true;
+                }
+                bool ws_on = config_.pod.work_stealing_chunks_enabled != 0;
+                if (ImGui::Checkbox("Work-Stealing 24 Micro-Chunks (cSim)", &ws_on)) {
+                    config_.pod.work_stealing_chunks_enabled = ws_on ? 1 : 0;
+                    changed = true;
+                }
                 bool aff_on = config_.pod.thread_affinity_tuning != 0;
                 if (ImGui::Checkbox("Forcar Afinidade CCX0/0xFFC", &aff_on)) {
                     config_.pod.thread_affinity_tuning = aff_on ? 1 : 0;

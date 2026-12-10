@@ -146,7 +146,7 @@ void OverlayUI::render_imgui() {
 
     ImGui::SetNextWindowSize(ImVec2(640.0f, 520.0f), ImGuiCond_FirstUseEver);
     bool open = true;
-    if (!ImGui::Begin("A3PERF v0.9.1  //  MULTI-CORE & RV4 ENGINE BRIDGE  [F9]", &open, ImGuiWindowFlags_NoCollapse)) {
+    if (!ImGui::Begin("A3PERF v0.9.2  //  CPU UNLOCKER & RV4 ENGINE BRIDGE  [F9]", &open, ImGuiWindowFlags_NoCollapse)) {
         ImGui::End();
         if (!open) set_visible(false);
         return;
@@ -259,16 +259,18 @@ void OverlayUI::render_imgui() {
             }
             ImGui::EndChild();
 
-            ImGui::BeginChild("BridgeStatsCard", ImVec2(0.0f, 92.0f), true);
+            ImGui::BeginChild("BridgeStatsCard", ImVec2(0.0f, 106.0f), true);
             {
-                ImGui::TextColored(kGreenBright, "TELEMETRIA DA BRIDGE RV4");
+                ImGui::TextColored(kGreenBright, "RV4 CPU UNLOCKER & ENGINE BRIDGE");
                 ImGui::Separator();
-                ImGui::Text("uSens: %.2f ms  |  Rodados: %u  |  Diferidos: %u  |  Plan Clamps: %u",
-                            rv4_live.usens_wall_ms, rv4_live.usens_units_run,
-                            rv4_live.usens_units_skipped, rv4_live.ai_plan_clamps);
-                ImGui::Text("SQF: %.2f ms (Sched %.2f / Unsched %.2f)  |  Clamps: %u  |  Async RPT: %u/f",
-                            rv4_live.sqf_ms_per_frame, rv4_live.sqf_sched_ms_per_frame,
-                            rv4_live.sqf_unsched_ms_per_frame, rv4_live.sqf_sched_clamps_per_frame,
+                ImGui::TextColored(rv4_live.jobmgr_workers_added > 0 ? kGreenBright : kAmber,
+                    "GJobManager enfWorkShort: %u/16 Workers (%u -> %u, +%u desbloqueados | Ctx %u/20)",
+                    rv4_live.jobmgr_workers_active, rv4_live.jobmgr_workers_initial,
+                    rv4_live.jobmgr_workers_active, rv4_live.jobmgr_workers_added,
+                    rv4_live.jobmgr_contexts_active);
+                ImGui::Text("uSens: %.2f ms  |  SQF: %.2f ms (Sched %.2f / Unsched %.2f)  |  Async RPT: %u/f",
+                            rv4_live.usens_wall_ms, rv4_live.sqf_ms_per_frame,
+                            rv4_live.sqf_sched_ms_per_frame, rv4_live.sqf_unsched_ms_per_frame,
                             rv4_live.rpt_async_writes);
             }
             ImGui::EndChild();
@@ -303,8 +305,17 @@ void OverlayUI::render_imgui() {
             ImGui::Spacing();
             ImGui::BeginChild("CpuControlCard", ImVec2(0.0f, 145.0f), true);
             {
-                ImGui::TextColored(kGreenBright, "ESCALONAMENTO & CLUSTER HC");
+                ImGui::TextColored(kGreenBright, "CPU UNLOCKER & ESCALONAMENTO");
                 ImGui::Separator();
+                ImGui::TextColored(rv4_live.jobmgr_workers_added > 0 ? kGreenBright : kMuted,
+                    "RV4 GJobManager: %u/16 enfWorkShort Workers (+%u desbloqueados)  |  Work-Stealing 24 chunks: %s",
+                    rv4_live.jobmgr_workers_active, rv4_live.jobmgr_workers_added,
+                    cfg_local.pod.work_stealing_chunks_enabled ? "ON" : "OFF");
+                bool ws_on = cfg_local.pod.work_stealing_chunks_enabled != 0;
+                if (ImGui::Checkbox("Work-Stealing Fino 24 Micro-Chunks em cSim (+0x400150)", &ws_on)) {
+                    cfg_local.pod.work_stealing_chunks_enabled = ws_on ? 1 : 0;
+                    changed = true;
+                }
                 bool aff_on = cfg_local.pod.thread_affinity_tuning != 0;
                 if (ImGui::Checkbox("Forcar Afinidade CCX0/0xFFC (OFF = Windows 12T + High Priority)", &aff_on)) {
                     cfg_local.pod.thread_affinity_tuning = aff_on ? 1 : 0;

@@ -2,7 +2,7 @@
 
 **Objetivo Indiscutível:** **Remover a limitação de uso de CPU do Arma 3 (`v2.22`, sem BattlEye) e distribuir o processamento da Thread Principal entre todos os núcleos/threads da CPU** (`C++20 / x64 / MSVC / MinHook / DX11 Dear ImGui`), extraindo **todo o poder real do processador** para alcançar **60 FPS estáveis** em batalhas massivas com **50+ mods** — **100% universal** (qualquer modo de jogo, qualquer modpack, zero edição manual de mods).
 
-> **Status Atual:** **`v0.9.0-pre-alpha`** — empacotado em [`builds/v0.9.0/`](file:///d:/PROJETOS/ARMA3PERFORMANCE/builds/v0.9.0/) (**10/10 suítes CTest aprovadas**, **17 assinaturas PE verificadas**, **Bridge Nativa `uSens +0x139CCC0` & `World::UpdateSensors +0x13B2240`** + Sonda `RV4 Frame Budget [0x3F]` + Async `.rpt`).
+> **Status Atual:** **`v0.9.2-pre-alpha`** — empacotado em [`builds/v0.9.2/`](file:///d:/PROJETOS/ARMA3PERFORMANCE/builds/v0.9.2/) (**10/10 suítes CTest aprovadas**, **21 assinaturas PE verificadas**, **RV4 Native CPU Unlocker: `5 → 11` workers `enfWorkShort` + Work-Stealing 24 chunks** + Interface Preto/Verde Tático).
 
 ---
 

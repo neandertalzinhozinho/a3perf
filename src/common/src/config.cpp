@@ -51,10 +51,12 @@ void A3PerfConfig::apply_preset(PresetId preset) {
             pod.eachframe_auto_throttle = 0;
             pod.eachframe_max_divisor = 4;
             pod.eachframe_heavy_threshold_ms = 0.5f;
-            pod.usens_bridge_enabled = 1;
+            pod.usens_bridge_enabled = 0;
             pod.usens_budget_ms = 1.5f;
             pod.ai_plan_budget_ms = 1.0f;
             pod.thread_affinity_tuning = 0;
+            pod.jobmgr_unlock_enabled = 1;
+            pod.work_stealing_chunks_enabled = 1;
             break;
 
         case PresetId::Balanced:
@@ -88,10 +90,12 @@ void A3PerfConfig::apply_preset(PresetId preset) {
             pod.eachframe_auto_throttle = 0;
             pod.eachframe_max_divisor = 3;
             pod.eachframe_heavy_threshold_ms = 0.5f;
-            pod.usens_bridge_enabled = 1;
+            pod.usens_bridge_enabled = 0;
             pod.usens_budget_ms = 2.0f;
             pod.ai_plan_budget_ms = 1.5f;
             pod.thread_affinity_tuning = 0;
+            pod.jobmgr_unlock_enabled = 1;
+            pod.work_stealing_chunks_enabled = 1;
             break;
 
         case PresetId::Fidelity:
@@ -157,10 +161,12 @@ void A3PerfConfig::apply_preset(PresetId preset) {
             pod.eachframe_auto_throttle = 0;
             pod.eachframe_max_divisor = 3;
             pod.eachframe_heavy_threshold_ms = 0.5f;
-            pod.usens_bridge_enabled = 1;
+            pod.usens_bridge_enabled = 0;
             pod.usens_budget_ms = 2.0f;
             pod.ai_plan_budget_ms = 1.5f;
             pod.thread_affinity_tuning = 0;
+            pod.jobmgr_unlock_enabled = 1;
+            pod.work_stealing_chunks_enabled = 1;
             break;
 
         case PresetId::Custom:
@@ -236,7 +242,9 @@ bool A3PerfConfig::save_to_file(const std::filesystem::path& path) const {
             {"usens_bridge_enabled", pod.usens_bridge_enabled != 0},
             {"usens_budget_ms", pod.usens_budget_ms},
             {"ai_plan_budget_ms", pod.ai_plan_budget_ms},
-            {"thread_affinity_tuning", pod.thread_affinity_tuning != 0}
+            {"thread_affinity_tuning", pod.thread_affinity_tuning != 0},
+            {"jobmgr_unlock_enabled", pod.jobmgr_unlock_enabled != 0},
+            {"work_stealing_chunks_enabled", pod.work_stealing_chunks_enabled != 0}
         };
 
         j["paths"] = {
@@ -329,6 +337,8 @@ bool A3PerfConfig::load_from_file(const std::filesystem::path& path) {
             pod.usens_budget_ms = std::clamp(r.value("usens_budget_ms", pod.usens_budget_ms), 0.5f, 7.0f);
             pod.ai_plan_budget_ms = std::clamp(r.value("ai_plan_budget_ms", pod.ai_plan_budget_ms), 0.5f, 6.0f);
             pod.thread_affinity_tuning = r.value("thread_affinity_tuning", pod.thread_affinity_tuning != 0) ? 1 : 0;
+            pod.jobmgr_unlock_enabled = r.value("jobmgr_unlock_enabled", pod.jobmgr_unlock_enabled != 0) ? 1 : 0;
+            pod.work_stealing_chunks_enabled = r.value("work_stealing_chunks_enabled", pod.work_stealing_chunks_enabled != 0) ? 1 : 0;
         }
 
         if (j.contains("paths")) {

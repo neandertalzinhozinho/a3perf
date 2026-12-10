@@ -160,6 +160,12 @@ struct FrameTelemetry {
     uint32_t usens_units_skipped = 0;   // Low-priority AI sensor updates deferred cleanly
     uint32_t ai_plan_clamps = 0;        // Times GWorld+0x2C88 AI subgroup planning budget was clamped
 
+    // v0.9.2: Native RV4 GJobManager CPU Unlocker (5 -> 11 enfWorkShort workers = ALL 12 threads!)
+    uint32_t jobmgr_workers_initial = 0; // Stock enfWorkShort worker count (5 on 6C/12T)
+    uint32_t jobmgr_workers_active = 0;  // Unlocked enfWorkShort worker count (11 on 6C/12T)
+    uint32_t jobmgr_workers_added = 0;   // Extra native enfWorkShort workers spawned (+6)
+    uint32_t jobmgr_contexts_active = 0; // Active GJobManager WorkerContexts (10 -> 16)
+
     // v0.5.0: Automatic 30s A/B Benchmark (15s OFF -> 15s ON)
     float bench_phase_remaining_s = 0.0f;
     float bench_off_avg_fps = 0.0f;

@@ -32,6 +32,12 @@ constexpr uint32_t kRvaUsensUnitCallback = 0x0139CCC0u;
 constexpr uint32_t kRvaWorldUpdateSens   = 0x013B2240u;
 constexpr uint32_t kRvaQpcElapsedSec     = 0x003D8CB0u;
 constexpr uint32_t kRvaAiBrainUpdSens    = 0x0159E470u;
+// v0.9.2: Native RV4 GJobManager CPU Unlocker (5 -> 11 enfWorkShort workers)
+constexpr uint32_t kRvaGJobManagerPtr    = 0x0247B400u;
+constexpr uint32_t kRvaWorkerCtxInit     = 0x003FC900u;
+constexpr uint32_t kRvaWorkerThreadSpawn = 0x003FEB20u;
+constexpr uint32_t kRvaEnfWorkShortLoop  = 0x003FE7B0u;
+constexpr uint32_t kRvaGetWorkerCount    = 0x00400150u;
 constexpr uint32_t kRvaCheckPauseA       = 0x01A914C0u;
 constexpr uint32_t kRvaCheckPauseB       = 0x01A913F0u;
 constexpr uint32_t kRvaSubsys1970        = 0x00B4ED40u;
@@ -83,6 +89,7 @@ struct Rv4SignatureReport {
     bool probe_sensor_main_ok = false;
     bool probe_scene_draw_ok = false;
     bool usens_bridge_ok = false;
+    bool jobmgr_unlock_ok = false;
     uint32_t resolved_gworld_rva = 0;
 };
 

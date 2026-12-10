@@ -51,6 +51,11 @@ struct Rv4HooksTelemetry {
     uint32_t usens_units_skipped = 0;
     uint32_t ai_plan_clamps = 0;
 
+    uint32_t jobmgr_workers_initial = 0;
+    uint32_t jobmgr_workers_active = 0;
+    uint32_t jobmgr_workers_added = 0;
+    uint32_t jobmgr_contexts_active = 0;
+
     float bench_phase_remaining_s = 0.0f;
     float bench_off_avg_fps = 0.0f;
     float bench_off_p95_ms = 0.0f;

@@ -112,7 +112,7 @@ int main() {
             std::fclose(fp);
 
             const auto rep = verify_rv4_v222_image(mapped.data(), mapped.size());
-            std::printf("[INFO] Real Arma3_x64.exe signature check: PrepareRender=%d UpdateEntities=%d SqfVm=%d ScriptVmSim=%d CSimDoWork=%d TriggerMEH=%d EHEval=%d Probes=[%d%d%d%d%d%d] uSensBridge=%d GWorldRVA=0x%X\n",
+            std::printf("[INFO] Real Arma3_x64.exe signature check: PrepareRender=%d UpdateEntities=%d SqfVm=%d ScriptVmSim=%d CSimDoWork=%d TriggerMEH=%d EHEval=%d Probes=[%d%d%d%d%d%d] uSensBridge=%d JobMgrUnlock=%d GWorldRVA=0x%X\n",
                         rep.prepare_render_ok ? 1 : 0,
                         rep.update_entities_ok ? 1 : 0,
                         rep.sqf_vm_ok ? 1 : 0,
@@ -127,6 +127,7 @@ int main() {
                         rep.probe_sensor_main_ok ? 1 : 0,
                         rep.probe_scene_draw_ok ? 1 : 0,
                         rep.usens_bridge_ok ? 1 : 0,
+                        rep.jobmgr_unlock_ok ? 1 : 0,
                         rep.resolved_gworld_rva);
             if (!rep.prepare_render_ok || !rep.update_entities_ok || !rep.sqf_vm_ok ||
                 !rep.script_vm_sim_ok || !rep.csim_dowork_ok ||
@@ -134,8 +135,8 @@ int main() {
                 !rep.probe_sim_scripts_ok || !rep.probe_sim_ai_ok ||
                 !rep.probe_par_sim_ok || !rep.probe_job_wait_ok ||
                 !rep.probe_sensor_main_ok || !rep.probe_scene_draw_ok ||
-                !rep.usens_bridge_ok) {
-                return fail("Real Arma3_x64.exe v2.22 did not match expected 17 RV4+Probe+uSensBridge signatures");
+                !rep.usens_bridge_ok || !rep.jobmgr_unlock_ok) {
+                return fail("Real Arma3_x64.exe v2.22 did not match expected 21 RV4+Probe+CPUUnlock signatures");
             }
         }
     }

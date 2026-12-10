@@ -93,6 +93,26 @@ constexpr uint8_t kSigAiBrainUpdSens[16] = {
     0x56, 0x48, 0x81, 0xEC, 0xE0, 0x00, 0x00, 0x00
 };
 
+constexpr uint8_t kSigWorkerCtxInit[16] = {
+    0x44, 0x89, 0x44, 0x24, 0x18, 0x89, 0x54, 0x24,
+    0x10, 0x48, 0x89, 0x4C, 0x24, 0x08, 0x48, 0x83
+};
+
+constexpr uint8_t kSigWorkerThreadSpawn[16] = {
+    0x48, 0x89, 0x5C, 0x24, 0x10, 0x57, 0x48, 0x83,
+    0xEC, 0x50, 0x48, 0x8B, 0xD9, 0x4C, 0x89, 0x49
+};
+
+constexpr uint8_t kSigEnfWorkShortLoop[16] = {
+    0x48, 0x89, 0x4C, 0x24, 0x08, 0x48, 0x83, 0xEC,
+    0x68, 0xB8, 0x50, 0x00, 0x00, 0x00, 0x8B, 0xC0
+};
+
+constexpr uint8_t kSigGetWorkerCount[12] = {
+    0x48, 0x8B, 0x0D, 0xA9, 0xB2, 0x07, 0x02, 0xE9,
+    0xE4, 0xC2, 0xFF, 0xFF
+};
+
 constexpr uint8_t kSigCheckPausePrefix[7] = {
     0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x15
 };
@@ -160,6 +180,16 @@ Rv4SignatureReport verify_rv4_v222_image(const uint8_t* image_base, size_t image
     const bool usens_brain = match_bytes(
         image_base, image_size, rv4_v222::kRvaAiBrainUpdSens, kSigAiBrainUpdSens, sizeof(kSigAiBrainUpdSens));
     rep.usens_bridge_ok = (usens_cb && usens_world && usens_qpc && usens_brain);
+
+    const bool jm_ctx = match_bytes(
+        image_base, image_size, rv4_v222::kRvaWorkerCtxInit, kSigWorkerCtxInit, sizeof(kSigWorkerCtxInit));
+    const bool jm_spw = match_bytes(
+        image_base, image_size, rv4_v222::kRvaWorkerThreadSpawn, kSigWorkerThreadSpawn, sizeof(kSigWorkerThreadSpawn));
+    const bool jm_loop = match_bytes(
+        image_base, image_size, rv4_v222::kRvaEnfWorkShortLoop, kSigEnfWorkShortLoop, sizeof(kSigEnfWorkShortLoop));
+    const bool jm_cnt = match_bytes(
+        image_base, image_size, rv4_v222::kRvaGetWorkerCount, kSigGetWorkerCount, sizeof(kSigGetWorkerCount));
+    rep.jobmgr_unlock_ok = (jm_ctx && jm_spw && jm_loop && jm_cnt);
 
     const bool upd_prolog = match_bytes(
         image_base, image_size, rv4_v222::kRvaUpdateEntities, kSigUpdateEntities, sizeof(kSigUpdateEntities));

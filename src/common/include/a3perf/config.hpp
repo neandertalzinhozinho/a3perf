@@ -80,12 +80,13 @@ struct SharedConfigPod {
     };
     EachFrameOverridePod eachframe_overrides[kMaxEachFrameHandlers]{};
 
-    // v0.9.0: Native RV4 Engine Bridge (uSens +0x139CCC0 & World::UpdateSensors +0x13B2240)
-    uint8_t usens_bridge_enabled = 1;       // Adaptive AI Sensor (uSens) & Subgroup Plan budget targeting 60 FPS
-    uint8_t thread_affinity_tuning = 0;     // 0 = Keep Windows native 12T scheduling (faster JobWait) + HIGH priority + 0.5ms timer; 1 = Custom CCX affinity
-    uint8_t pad7[2]{};
-    float usens_budget_ms = 2.0f;           // Adaptive uSens sensor cap under load (replaces hardcoded 7.0ms; 0.5..7.0ms)
-    float ai_plan_budget_ms = 1.5f;         // Adaptive GWorld+0x2C88 AI subgroup planning cap under load (0.5..6.0ms)
+    // v0.9.0 / v0.9.2: Native RV4 CPU Unlocker (GJobManager 5->11 workers) & Optional uSens Budget
+    uint8_t usens_bridge_enabled = 0;       // OFF by default in v0.9.2 (pure CPU unlock first, no AI throttling)
+    uint8_t thread_affinity_tuning = 0;     // 0 = Windows native 12T scheduling + HIGH priority + 0.5ms timer
+    uint8_t jobmgr_unlock_enabled = 1;      // v0.9.2: Unlock GJobManager enfWorkShort pool (5 -> 11 workers on 12T!)
+    uint8_t work_stealing_chunks_enabled = 1; // v0.9.2: Split cSim into 24 fine-grained work-stealing micro-chunks
+    float usens_budget_ms = 2.0f;           // Optional uSens sensor cap when usens_bridge_enabled=1
+    float ai_plan_budget_ms = 1.5f;         // Optional GWorld+0x2C88 AI subgroup planning cap when usens_bridge_enabled=1
 };
 
 struct A3PerfConfig {

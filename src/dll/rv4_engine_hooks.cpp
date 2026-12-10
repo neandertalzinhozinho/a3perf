@@ -43,6 +43,9 @@ using FnUsensUnitCallback = void(__fastcall*)(void* job_item);
 using FnWorldUpdateSens   = void(__fastcall*)(void* world, float dt);
 using FnQpcElapsedSec     = float(__fastcall*)(int64_t start_tick);
 using FnAiBrainUpdSens    = void(__fastcall*)(void* ai_brain);
+using FnWorkerCtxInit     = int64_t(__fastcall*)(void* ctx_ptr, int32_t ctx_id, uint32_t queue_cap);
+using FnWorkerThreadSpawn = uint8_t(__fastcall*)(void* thr_ptr, const char* name, void* ctx_ptr, void* loop_fn, uint32_t core_hint);
+using FnGetWorkerCount    = uint32_t(__fastcall*)(void* unused);
 using FnWriteFile         = BOOL(WINAPI*)(HANDLE, LPCVOID, DWORD, LPDWORD, LPOVERLAPPED);
 using FnFlushFileBuffers  = BOOL(WINAPI*)(HANDLE);
 using FnCheckPause        = bool(__fastcall*)();
@@ -69,6 +72,10 @@ FnUsensUnitCallback g_orig_usens_unit = nullptr;
 FnWorldUpdateSens   g_orig_world_update_sens = nullptr;
 FnQpcElapsedSec     g_fn_qpc_elapsed_sec = nullptr;
 FnAiBrainUpdSens    g_fn_aibrain_update_sensors = nullptr;
+FnWorkerCtxInit     g_fn_worker_ctx_init = nullptr;
+FnWorkerThreadSpawn g_fn_worker_thread_spawn = nullptr;
+void*               g_addr_enfworkshort_loop = nullptr;
+FnGetWorkerCount    g_orig_get_worker_count = nullptr;
 FnWriteFile         g_orig_write_file = nullptr;
 FnFlushFileBuffers  g_orig_flush_file_buffers = nullptr;
 void*               g_target_prepare_render = nullptr;
@@ -86,6 +93,7 @@ void*               g_target_sensor_main = nullptr;
 void*               g_target_scene_draw = nullptr;
 void*               g_target_usens_unit = nullptr;
 void*               g_target_world_update_sens = nullptr;
+void*               g_target_get_worker_count = nullptr;
 void*               g_target_write_file = nullptr;
 void*               g_target_flush_file = nullptr;
 
@@ -174,6 +182,13 @@ std::atomic<float>    g_last_usens_wall_ms{0.0f};
 std::atomic<uint32_t> g_last_usens_run{0};
 std::atomic<uint32_t> g_last_usens_skipped{0};
 std::atomic<uint32_t> g_last_ai_plan_clamps{0};
+std::atomic<bool>     g_jobmgr_unlock_capable{false};
+std::atomic<bool>     g_jobmgr_unlock_done{false};
+std::atomic<uint32_t> g_jobmgr_workers_initial{0};
+std::atomic<uint32_t> g_jobmgr_workers_active{0};
+std::atomic<uint32_t> g_jobmgr_workers_added{0};
+std::atomic<uint32_t> g_jobmgr_contexts_active{0};
+thread_local bool     tl_in_par_sim = false;
 
 SharedConfigPod read_cfg_lockfree() noexcept;
 
@@ -647,6 +662,8 @@ void __fastcall hooked_probe_sim_ai(void* world, float dt) {
 }
 
 void* __fastcall hooked_probe_par_sim(void* world, void* out_ret, double a3, void* a4) {
+    tl_in_par_sim = true;
+    struct ParGuard { ~ParGuard() { tl_in_par_sim = false; } } guard;
     LARGE_INTEGER t0{}, t1{};
     QueryPerformanceCounter(&t0);
     void* ret = g_orig_par_sim(world, out_ret, a3, a4);
@@ -655,6 +672,117 @@ void* __fastcall hooked_probe_par_sim(void* world, void* out_ret, double a3, voi
         g_acc_probe_par_sim.fetch_add(static_cast<uint64_t>(t1.QuadPart - t0.QuadPart), std::memory_order_relaxed);
     }
     return ret;
+}
+
+uint32_t __fastcall hooked_get_worker_count(void* unused) {
+    const uint32_t real_cnt = g_orig_get_worker_count(unused);
+    const bool bypass = g_bench_bypass.load(std::memory_order_relaxed);
+    if (bypass) {
+        const uint32_t init_cnt = g_jobmgr_workers_initial.load(std::memory_order_relaxed);
+        return (init_cnt > 0u) ? init_cnt : real_cnt;
+    }
+    const SharedConfigPod cfg = read_cfg_lockfree();
+    if (tl_in_par_sim && cfg.enabled != 0 && cfg.work_stealing_chunks_enabled != 0) {
+        // Split cSim into 24 fine-grained work-stealing micro-chunks (23 + 1) to keep all 11 enfWorkShort workers saturated
+        return std::max<uint32_t>(real_cnt, 23u);
+    }
+    return real_cnt;
+}
+
+struct JobMgrUnlockResult {
+    bool ok;
+    uint32_t initial_workers;
+    uint32_t active_workers;
+    uint32_t added_workers;
+    uint32_t active_contexts;
+};
+
+// Pure POD + SEH helper: spawns extra native "enfWorkShort" threads into GJobManager's pre-allocated
+// 16-slot thread array (mgr+32) and 20-slot WorkerContext array (mgr+1184), unlocking all 12 CPU threads!
+JobMgrUnlockResult seh_unlock_gjobmanager(const uint8_t* exe_base, uint32_t logical_cpus) noexcept {
+    JobMgrUnlockResult res{false, 0, 0, 0, 0};
+    if (!exe_base || !g_fn_worker_ctx_init || !g_fn_worker_thread_spawn || !g_addr_enfworkshort_loop) {
+        return res;
+    }
+    __try {
+        const uintptr_t mgr = *reinterpret_cast<const uintptr_t*>(exe_base + rv4_v222::kRvaGJobManagerPtr);
+        if (mgr < 0x10000u) return res;
+
+        const uint32_t cur_short = *reinterpret_cast<const uint32_t*>(mgr + 6184u);
+        const uint32_t cur_total_ctx = *reinterpret_cast<const uint32_t*>(mgr + 6188u);
+        const uint32_t queue_cap = *reinterpret_cast<const uint32_t*>(mgr + 6192u);
+        if (cur_short < 1u || cur_short >= 16u || cur_total_ctx <= cur_short || cur_total_ctx >= 20u ||
+            queue_cap < 64u || queue_cap > 65536u) {
+            return res;
+        }
+
+        res.initial_workers = cur_short;
+        res.active_workers = cur_short;
+        res.active_contexts = cur_total_ctx;
+
+        const uint32_t desired_short = (logical_cpus > 2u) ? std::min<uint32_t>(logical_cpus - 1u, 15u) : cur_short;
+        const uint32_t need = (desired_short > cur_short) ? (desired_short - cur_short) : 0u;
+        const uint32_t max_thr = 16u - cur_short;
+        const uint32_t max_ctx = 20u - cur_total_ctx;
+        const uint32_t to_spawn = std::min(need, std::min(max_thr, max_ctx));
+
+        uint32_t spawned = 0;
+        for (uint32_t k = 0; k < to_spawn; ++k) {
+            const uint32_t thr_slot = cur_short + k;
+            const uint32_t ctx_id = cur_total_ctx + k;
+            void* ctx_ptr = reinterpret_cast<void*>(mgr + 1184u + 232u * ctx_id);
+            void* thr_ptr = reinterpret_cast<void*>(mgr + 32u + 72u * thr_slot);
+            char name[64]{};
+            std::snprintf(name, sizeof(name), "enfWorkShort %u", ctx_id);
+            g_fn_worker_ctx_init(ctx_ptr, static_cast<int32_t>(ctx_id), queue_cap);
+            const uint32_t core_hint = (logical_cpus > 1u) ? ((thr_slot + 1u) % logical_cpus) : 0u;
+            if (g_fn_worker_thread_spawn(thr_ptr, name, ctx_ptr, g_addr_enfworkshort_loop, core_hint) != 0) {
+                ++spawned;
+            } else {
+                break;
+            }
+        }
+
+        if (spawned > 0) {
+            // Publish new context count first so GJobManager::StealJob steals across all new contexts,
+            // then publish new short worker count so GJobManager::GetWorkerCount() scales all 46 parallel systems!
+            InterlockedExchange(reinterpret_cast<volatile LONG*>(mgr + 6188u), static_cast<LONG>(cur_total_ctx + spawned));
+            InterlockedExchange(reinterpret_cast<volatile LONG*>(mgr + 6184u), static_cast<LONG>(cur_short + spawned));
+            res.active_workers = cur_short + spawned;
+            res.added_workers = spawned;
+            res.active_contexts = cur_total_ctx + spawned;
+        }
+        res.ok = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        res.ok = false;
+    }
+    return res;
+}
+
+void try_unlock_gjobmanager_once() noexcept {
+    if (!g_jobmgr_unlock_capable.load(std::memory_order_acquire) ||
+        g_jobmgr_unlock_done.load(std::memory_order_acquire)) {
+        return;
+    }
+    const SharedConfigPod cfg = read_cfg_lockfree();
+    if (cfg.enabled == 0 || cfg.jobmgr_unlock_enabled == 0) return;
+
+    SYSTEM_INFO si{};
+    GetSystemInfo(&si);
+    const uint32_t logical_cpus = (si.dwNumberOfProcessors > 0) ? si.dwNumberOfProcessors : 6u;
+    const auto r = seh_unlock_gjobmanager(g_exe_base, logical_cpus);
+    if (r.ok) {
+        g_jobmgr_workers_initial.store(r.initial_workers, std::memory_order_relaxed);
+        g_jobmgr_workers_active.store(r.active_workers, std::memory_order_relaxed);
+        g_jobmgr_workers_added.store(r.added_workers, std::memory_order_relaxed);
+        g_jobmgr_contexts_active.store(r.active_contexts, std::memory_order_relaxed);
+        g_jobmgr_unlock_done.store(true, std::memory_order_release);
+        char msg[224];
+        std::snprintf(msg, sizeof(msg),
+                      "CPU UNLOCKER ATIVO! GJobManager enfWorkShort expandido: %u -> %u workers (+%u nativos) | Contextos: %u/20 (CPU %uT)",
+                      r.initial_workers, r.active_workers, r.added_workers, r.active_contexts, logical_cpus);
+        Logger::instance().info("CPUUnlock", msg);
+    }
 }
 
 int64_t __fastcall hooked_probe_job_wait(void* job_mgr, void* barrier) {
@@ -1442,6 +1570,23 @@ uint8_t Rv4EngineHooks::install() {
         }
     }
 
+    if (sig.jobmgr_unlock_ok) {
+        g_fn_worker_ctx_init = reinterpret_cast<FnWorkerCtxInit>(
+            const_cast<uint8_t*>(g_exe_base + rv4_v222::kRvaWorkerCtxInit));
+        g_fn_worker_thread_spawn = reinterpret_cast<FnWorkerThreadSpawn>(
+            const_cast<uint8_t*>(g_exe_base + rv4_v222::kRvaWorkerThreadSpawn));
+        g_addr_enfworkshort_loop = const_cast<uint8_t*>(g_exe_base + rv4_v222::kRvaEnfWorkShortLoop);
+        void* addr_gwc = const_cast<uint8_t*>(g_exe_base + rv4_v222::kRvaGetWorkerCount);
+        if (MH_CreateHook(addr_gwc, reinterpret_cast<void*>(&hooked_get_worker_count),
+                          reinterpret_cast<void**>(&g_orig_get_worker_count)) == MH_OK &&
+            MH_EnableHook(addr_gwc) == MH_OK) {
+            g_target_get_worker_count = addr_gwc;
+        }
+        g_jobmgr_unlock_capable.store(true, std::memory_order_release);
+        Logger::instance().info("CPUUnlock",
+            "GJobManager CPU Unlocker pronto (+0x3FC900 / +0x3FEB20 / +0x3FE7B0 / +0x400150) — aguardando primeiro frame para expandir enfWorkShort");
+    }
+
     // v0.9.0-probe: Do NOT install overhead-only cSim/EachFrame hooks by default;
     // keep the fast 4-hook v0.6.0 core (0x0F) + Async .rpt + 6 lock-free Frame Budget Probes (0x3F).
     uint8_t pmask = 0;
@@ -1559,6 +1704,7 @@ void Rv4EngineHooks::uninstall() {
     remove_probe(g_target_scene_draw);
     remove_probe(g_target_usens_unit);
     remove_probe(g_target_world_update_sens);
+    remove_probe(g_target_get_worker_count);
     g_probe_mask.store(0, std::memory_order_release);
     if (g_target_write_file) {
         MH_DisableHook(g_target_write_file);
@@ -1593,6 +1739,7 @@ void Rv4EngineHooks::set_config(const SharedConfigPod& cfg) noexcept {
 void Rv4EngineHooks::on_present_frame(float last_frame_ms, float avg_frame_ms, uint32_t main_tid) noexcept {
     g_main_tid.store(main_tid, std::memory_order_relaxed);
     g_frame_index.fetch_add(1, std::memory_order_relaxed);
+    try_unlock_gjobmanager_once();
     if (std::isfinite(avg_frame_ms) && avg_frame_ms > 0.1f) {
         g_last_avg_frame_ms.store(avg_frame_ms, std::memory_order_relaxed);
     }
@@ -1814,6 +1961,11 @@ Rv4HooksTelemetry Rv4EngineHooks::snapshot_telemetry() const noexcept {
     t.usens_units_run = g_last_usens_run.load(std::memory_order_relaxed);
     t.usens_units_skipped = g_last_usens_skipped.load(std::memory_order_relaxed);
     t.ai_plan_clamps = g_last_ai_plan_clamps.load(std::memory_order_relaxed);
+
+    t.jobmgr_workers_initial = g_jobmgr_workers_initial.load(std::memory_order_relaxed);
+    t.jobmgr_workers_active = g_jobmgr_workers_active.load(std::memory_order_relaxed);
+    t.jobmgr_workers_added = g_jobmgr_workers_added.load(std::memory_order_relaxed);
+    t.jobmgr_contexts_active = g_jobmgr_contexts_active.load(std::memory_order_relaxed);
 
     t.bench_phase_remaining_s = g_pub_bench_rem_s.load(std::memory_order_relaxed);
     t.bench_off_avg_fps = g_pub_bench_off_fps.load(std::memory_order_relaxed);

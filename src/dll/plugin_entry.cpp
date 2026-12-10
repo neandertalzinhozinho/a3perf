@@ -491,6 +491,10 @@ void populate_rv4_telemetry(FrameTelemetry& ft, const SharedConfigPod& cfg) {
     ft.usens_units_run = rv4.usens_units_run;
     ft.usens_units_skipped = rv4.usens_units_skipped;
     ft.ai_plan_clamps = rv4.ai_plan_clamps;
+    ft.jobmgr_workers_initial = rv4.jobmgr_workers_initial;
+    ft.jobmgr_workers_active = rv4.jobmgr_workers_active;
+    ft.jobmgr_workers_added = rv4.jobmgr_workers_added;
+    ft.jobmgr_contexts_active = rv4.jobmgr_contexts_active;
 
     ft.bench_phase_remaining_s = rv4.bench_phase_remaining_s;
     ft.bench_off_avg_fps = rv4.bench_off_avg_fps;
@@ -659,13 +663,12 @@ void standalone_monitor_loop() {
                 const auto& fb = ft.frame_budget;
                 const float accounted = fb.scripts_ms + fb.sim_ai_ms + fb.par_sim_ms + fb.sensor_main_ms + fb.scene_draw_ms;
                 const float other = std::max(0.0f, ft.avg_frame_time_ms - accounted);
-                char fbuf[320];
+                char fbuf[352];
                 std::snprintf(fbuf, sizeof(fbuf),
-                              "Total=%.2fms [0x%02X] | Scripts=%.2fms | JobWait=%.2fms (uSens=%.2fms run=%u skip=%u planClmp=%u) | SceneDraw=%.2fms | Other=%.2fms",
+                              "Total=%.2fms | Workers=%u(+%u) | Scripts=%.2fms | JobWait=%.2fms (uSens=%.2fms) | SceneDraw=%.2fms | Other=%.2fms",
                               ft.avg_frame_time_ms,
-                              static_cast<unsigned>(fb.probe_mask),
-                              fb.scripts_ms, fb.job_wait_ms,
-                              ft.usens_wall_ms, ft.usens_units_run, ft.usens_units_skipped, ft.ai_plan_clamps,
+                              ft.jobmgr_workers_active, ft.jobmgr_workers_added,
+                              fb.scripts_ms, fb.job_wait_ms, ft.usens_wall_ms,
                               fb.scene_draw_ms, other);
                 Logger::instance().info("FrameBudget", fbuf);
             }

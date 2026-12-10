@@ -1,7 +1,7 @@
-# Como Testar o A3Perf (`v0.9.0`)
+# Como Testar o A3Perf (`v0.9.2`)
 
 Cada versão é empacotada em sua própria pasta isolada em `d:\PROJETOS\ARMA3PERFORMANCE\builds\`:
-- **Build atual (`v0.9.0`):** `d:\PROJETOS\ARMA3PERFORMANCE\builds\v0.9.0\`
+- **Build atual (`v0.9.2`):** `d:\PROJETOS\ARMA3PERFORMANCE\builds\v0.9.2\`
 
 > **Pré-requisito único:** Desmarcar o **BattlEye** no Launcher Oficial do Arma 3 / Steam. **Nenhum arquivo original da instalação do Arma 3 é modificado.**
 
@@ -10,7 +10,7 @@ Cada versão é empacotada em sua própria pasta isolada em `d:\PROJETOS\ARMA3PE
 ## 1. Uso Padrão — 100% Universal (Qualquer Modo de Jogo, Qualquer Modpack)
 
 1. **Importante:** feche **todas** as instâncias antigas do `a3perf_launcher.exe` (ex.: `v0.7.0`/`v0.7.1`) e o `arma3_x64.exe` antes de começar — se o jogo já estiver aberto com uma DLL antiga injetada, a `v0.8.0` não substituirá a DLL em memória.
-2. Abra **`d:\PROJETOS\ARMA3PERFORMANCE\builds\v0.9.0\a3perf_launcher.exe`** (`Auto-Injetar ao abrir Arma 3` já vem ativado).
+2. Abra **`d:\PROJETOS\ARMA3PERFORMANCE\builds\v0.9.2\a3perf_launcher.exe`** (`Auto-Injetar` já vem ativado).
 3. Abra o Arma 3 normalmente pelo **Launcher Oficial da Steam** com seu preset habitual de mods (sem BattlEye) e entre na missão (Singleplayer, Editor ou Host LAN).
 4. Assim que o jogo abrir, o Launcher exibirá **`Arma 3 DLL: CONECTADA`** e os seus mods detectados automaticamente.
 5. Dentro da missão, pressione **`F9`** para abrir o painel tático in-game:

@@ -218,11 +218,21 @@ bool ProcessManager::spawn_managed_process(
 std::wstring ProcessManager::build_mod_param(const A3PerfConfig& cfg, const std::filesystem::path& mod_dir) {
     std::wstring mods;
     if (!cfg.extra_mods.empty()) {
-        mods = utf8_to_wide(cfg.extra_mods);
-        // Strip accidental surrounding quotes from captured command lines
-        while (!mods.empty() && (mods.front() == L'"' || mods.front() == L' ')) mods.erase(mods.begin());
-        while (!mods.empty() && (mods.back() == L'"' || mods.back() == L' ')) mods.pop_back();
-        if (!mods.empty() && mods.back() != L';') {
+        std::wstring raw = utf8_to_wide(cfg.extra_mods);
+        while (!raw.empty() && (raw.front() == L'"' || raw.front() == L' ')) raw.erase(raw.begin());
+        while (!raw.empty() && (raw.back() == L'"' || raw.back() == L' ')) raw.pop_back();
+        size_t pos = 0;
+        while (pos < raw.size()) {
+            size_t semi = raw.find(L';', pos);
+            std::wstring tok = (semi == std::wstring::npos) ? raw.substr(pos) : raw.substr(pos, semi - pos);
+            pos = (semi == std::wstring::npos) ? raw.size() : (semi + 1);
+            if (tok.empty()) continue;
+            std::wstring low = tok;
+            for (wchar_t& ch : low) {
+                if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
+            }
+            if (low.find(L"@a3perf") != std::wstring::npos) continue; // replace older @a3perf build dir cleanly
+            mods += tok;
             mods.push_back(L';');
         }
     } else {

@@ -170,7 +170,7 @@ void LauncherUI::render() {
     {
         ImGui::TextColored(kGreenBright, "A3PERF");
         ImGui::SameLine();
-        ImGui::TextColored(kMuted, "v0.9.3  //  CPU UNLOCKER & RV4 ENGINE BRIDGE");
+        ImGui::TextColored(kMuted, "v0.9.4  //  CPU UNLOCKER & RV4 ENGINE BRIDGE");
         ImGui::SameLine(ImGui::GetContentRegionAvail().x - 280.0f);
         ImGui::TextColored(client_online ? kGreenBright : kMuted,
                            "[%s]", client_online ? "DLL CONECTADA" : "AGUARDANDO ARMA 3");

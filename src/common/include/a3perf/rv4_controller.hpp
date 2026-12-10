@@ -38,6 +38,8 @@ constexpr uint32_t kRvaWorkerCtxInit     = 0x003FC900u;
 constexpr uint32_t kRvaWorkerThreadSpawn = 0x003FEB20u;
 constexpr uint32_t kRvaEnfWorkShortLoop  = 0x003FE7B0u;
 constexpr uint32_t kRvaGetWorkerCount    = 0x00400150u;
+// v0.9.4: Post-simulation entity callback loop (+0x13D5930)
+constexpr uint32_t kRvaPostSimEntities   = 0x013D5930u;
 constexpr uint32_t kRvaCheckPauseA       = 0x01A914C0u;
 constexpr uint32_t kRvaCheckPauseB       = 0x01A913F0u;
 constexpr uint32_t kRvaSubsys1970        = 0x00B4ED40u;
@@ -90,6 +92,7 @@ struct Rv4SignatureReport {
     bool probe_scene_draw_ok = false;
     bool usens_bridge_ok = false;
     bool jobmgr_unlock_ok = false;
+    bool post_sim_entities_ok = false;
     uint32_t resolved_gworld_rva = 0;
 };
 

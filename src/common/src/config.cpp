@@ -52,8 +52,8 @@ void A3PerfConfig::apply_preset(PresetId preset) {
             pod.eachframe_max_divisor = 4;
             pod.eachframe_heavy_threshold_ms = 0.5f;
             pod.usens_bridge_enabled = 1;
-            pod.usens_budget_ms = 2.5f;
-            pod.ai_plan_budget_ms = 1.0f;
+            pod.usens_budget_ms = 1.6f;
+            pod.ai_plan_budget_ms = 0.9f;
             pod.thread_affinity_tuning = 0;
             pod.jobmgr_unlock_enabled = 1;
             pod.work_stealing_chunks_enabled = 1;
@@ -91,8 +91,8 @@ void A3PerfConfig::apply_preset(PresetId preset) {
             pod.eachframe_max_divisor = 3;
             pod.eachframe_heavy_threshold_ms = 0.5f;
             pod.usens_bridge_enabled = 1;
-            pod.usens_budget_ms = 3.5f;
-            pod.ai_plan_budget_ms = 1.4f;
+            pod.usens_budget_ms = 2.2f;
+            pod.ai_plan_budget_ms = 1.2f;
             pod.thread_affinity_tuning = 0;
             pod.jobmgr_unlock_enabled = 1;
             pod.work_stealing_chunks_enabled = 1;
@@ -148,7 +148,7 @@ void A3PerfConfig::apply_preset(PresetId preset) {
             pod.hc_rebalance_interval_sec = 4.0f;
             pod.hc_max_load_imbalance = 0.15f;
             pod.hc_min_fps_threshold = 28.0f;
-            pod.pin_client_to_ccx0 = 1;
+            pod.pin_client_to_ccx0 = 0;
             pod.ccx1_isolate_secondary = 0;
             pod.engine_culling_enabled = 0;
             pod.engine_sim_lod_enabled = 1;
@@ -162,8 +162,8 @@ void A3PerfConfig::apply_preset(PresetId preset) {
             pod.eachframe_max_divisor = 3;
             pod.eachframe_heavy_threshold_ms = 0.5f;
             pod.usens_bridge_enabled = 1;
-            pod.usens_budget_ms = 3.5f;
-            pod.ai_plan_budget_ms = 1.4f;
+            pod.usens_budget_ms = 2.2f;
+            pod.ai_plan_budget_ms = 1.2f;
             pod.thread_affinity_tuning = 0;
             pod.jobmgr_unlock_enabled = 1;
             pod.work_stealing_chunks_enabled = 1;
@@ -183,7 +183,7 @@ bool A3PerfConfig::save_to_file(const std::filesystem::path& path) const {
         }
 
         json j;
-        j["schema_version"] = 93;
+        j["schema_version"] = 94;
         j["preset"] = pod.preset;
         j["enabled"] = (pod.enabled != 0);
         j["overlay_visible_on_start"] = (pod.overlay_visible_on_start != 0);
@@ -349,18 +349,20 @@ bool A3PerfConfig::load_from_file(const std::filesystem::path& path) {
             mission_pbo = p.value("mission_pbo", mission_pbo);
         }
 
-        // v0.9.3 schema migration: auto-upgrade stale v0.9.1/v0.9.2 configs where uSens/AI Plan bridge was disabled
+        // v0.9.4 schema migration: enforce real wall-clock uSens hard-cap & free 12T scheduling
         const int schema_ver = j.value("schema_version", 0);
-        if (schema_ver < 93) {
+        if (schema_ver < 94) {
             pod.usens_bridge_enabled = 1;
-            pod.usens_budget_ms = std::max(pod.usens_budget_ms, 2.5f);
-            pod.ai_plan_budget_ms = std::clamp(pod.ai_plan_budget_ms, 1.0f, 1.8f);
+            pod.usens_budget_ms = std::clamp(pod.usens_budget_ms, 1.5f, 2.2f);
+            pod.ai_plan_budget_ms = std::clamp(pod.ai_plan_budget_ms, 0.9f, 1.2f);
             pod.engine_sim_lod_enabled = 1;
             pod.sqf_sched_limiter_enabled = 1;
             pod.jobmgr_unlock_enabled = 1;
             pod.work_stealing_chunks_enabled = 1;
             pod.eachframe_limiter_enabled = 0;
             pod.thread_affinity_tuning = 0;
+            pod.pin_client_to_ccx0 = 0;
+            pod.ccx1_isolate_secondary = 0;
         }
 
         return true;

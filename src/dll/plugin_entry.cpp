@@ -597,10 +597,19 @@ void standalone_monitor_loop() {
 
         // ThreadRedistributor v5 reacts immediately to mode/mask/benchmark transitions,
         // and performs periodic thread discovery only once every 20s (40 ticks).
+        // Only isolate CCX1 (0x3F/0xFFC) if external HC/Server processes are actually active in IPC,
+        // unless the user explicitly forced manual affinity tuning.
+        bool hc_cluster_active = false;
+        if (g_ipc.is_open()) {
+            SharedServerSlot srv_slot{};
+            SharedHcSlot hc_slots[kMaxHeadlessClients]{};
+            g_ipc.read_cluster(srv_slot, hc_slots);
+            hc_cluster_active = (srv_slot.active != 0) || (hc_slots[0].active != 0) || (hc_slots[1].active != 0);
+        }
         const bool periodic_scan = (tick_count == 2) || ((tick_count % 40) == 0);
         redist.tick(
             g_config.pod.enabled != 0,
-            g_config.pod.ccx1_isolate_secondary != 0,
+            (g_config.pod.ccx1_isolate_secondary != 0) && hc_cluster_active,
             g_config.pod.thread_affinity_tuning != 0,
             Rv4EngineHooks::instance().is_benchmark_bypassing(),
             g_cpu_telemetry.logical_cpu_count(),
@@ -661,14 +670,14 @@ void standalone_monitor_loop() {
             Logger::instance().info("Telemetry", msg);
             if (ft.frame_budget.probe_mask != 0) {
                 const auto& fb = ft.frame_budget;
-                const float accounted = fb.scripts_ms + fb.sim_ai_ms + fb.par_sim_ms + fb.sensor_main_ms + fb.scene_draw_ms;
+                const float accounted = fb.scripts_ms + fb.job_wait_ms + fb.scene_draw_ms;
                 const float other = std::max(0.0f, ft.avg_frame_time_ms - accounted);
-                char fbuf[352];
+                char fbuf[384];
                 std::snprintf(fbuf, sizeof(fbuf),
-                              "Total=%.2fms | Workers=%u(+%u) | Scripts=%.2fms | JobWait=%.2fms (uSens=%.2fms) | SceneDraw=%.2fms | Other=%.2fms",
+                              "Total=%.2fms | Workers=%u(+%u) | Scripts=%.2fms | JobWait=%.2fms (uSens=%.2fms ParSim=%.2fms) | SceneDraw=%.2fms | Other=%.2fms",
                               ft.avg_frame_time_ms,
                               ft.jobmgr_workers_active, ft.jobmgr_workers_added,
-                              fb.scripts_ms, fb.job_wait_ms, ft.usens_wall_ms,
+                              fb.scripts_ms, fb.job_wait_ms, ft.usens_wall_ms, fb.par_sim_ms,
                               fb.scene_draw_ms, other);
                 Logger::instance().info("FrameBudget", fbuf);
             }

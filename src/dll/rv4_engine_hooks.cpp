@@ -46,6 +46,14 @@ using FnAiBrainUpdSens    = void(__fastcall*)(void* ai_brain);
 using FnWorkerCtxInit     = int64_t(__fastcall*)(void* ctx_ptr, int32_t ctx_id, uint32_t queue_cap);
 using FnWorkerThreadSpawn = uint8_t(__fastcall*)(void* thr_ptr, const char* name, void* ctx_ptr, void* loop_fn, uint32_t core_hint);
 using FnGetWorkerCount    = uint32_t(__fastcall*)(void* unused);
+using FnPostSimEntityCb   = void(__fastcall*)(void* ent_adj, float dt, uint32_t tier);
+struct alignas(16) Rv4Pmf16 {
+    FnPostSimEntityCb fn;
+    int32_t this_offset;
+    int32_t pad;
+};
+static_assert(sizeof(Rv4Pmf16) == 16, "Rv4Pmf16 must match 16-byte movups in sub_1413D5930");
+using FnPostSimEntities   = void(__fastcall*)(void* world, float dt, const Rv4Pmf16* pmf);
 using FnWriteFile         = BOOL(WINAPI*)(HANDLE, LPCVOID, DWORD, LPDWORD, LPOVERLAPPED);
 using FnFlushFileBuffers  = BOOL(WINAPI*)(HANDLE);
 using FnCheckPause        = bool(__fastcall*)();
@@ -76,6 +84,7 @@ FnWorkerCtxInit     g_fn_worker_ctx_init = nullptr;
 FnWorkerThreadSpawn g_fn_worker_thread_spawn = nullptr;
 void*               g_addr_enfworkshort_loop = nullptr;
 FnGetWorkerCount    g_orig_get_worker_count = nullptr;
+FnPostSimEntities   g_orig_post_sim_entities = nullptr;
 FnWriteFile         g_orig_write_file = nullptr;
 FnFlushFileBuffers  g_orig_flush_file_buffers = nullptr;
 void*               g_target_prepare_render = nullptr;
@@ -94,6 +103,7 @@ void*               g_target_scene_draw = nullptr;
 void*               g_target_usens_unit = nullptr;
 void*               g_target_world_update_sens = nullptr;
 void*               g_target_get_worker_count = nullptr;
+void*               g_target_post_sim_entities = nullptr;
 void*               g_target_write_file = nullptr;
 void*               g_target_flush_file = nullptr;
 
@@ -120,6 +130,8 @@ std::atomic<float>  g_pub_obj_dist_m{1400.0f};
 std::atomic<float>  g_pub_shd_dist_m{180.0f};
 std::atomic<uint8_t> g_pub_sim_stride{1};
 std::atomic<bool>   g_pub_no_gain_rollback{false};
+std::atomic<bool>   g_auto_scenedraw_cull{false};
+std::atomic<uint32_t> g_frame_usens_dispatched{0};
 
 // Per-frame accumulators (reset each Present) and published last-frame values
 std::atomic<uint32_t> g_acc_cells_rendered{0};
@@ -855,7 +867,14 @@ void __fastcall hooked_usens_unit_callback(void* job_item) {
     const int64_t start_tick = *reinterpret_cast<const int64_t*>(p + 0x10u);
     const float priority = *reinterpret_cast<const float*>(p + 0x18u);
     const float elapsed = g_fn_qpc_elapsed_sec(start_tick);
-    if ((budget_sec - (1.0f - priority) * elapsed) > 0.0f) {
+    const uint32_t order = g_frame_usens_dispatched.fetch_add(1u, std::memory_order_relaxed);
+    // v0.9.4 fix: Bohemia's stock `(1.0f - priority) * elapsed` multiplies elapsed by 0.0 when priority==1.0,
+    // allowing uSens to explode to 6.97ms in heavy combat! Enforce BOTH a real wall-clock hard cap
+    // (`elapsed < budget_sec`) AND damped priority curve, while guaranteeing the top 8 units always run!
+    const float clamped_prio = std::clamp(priority, 0.0f, 1.0f);
+    const bool within_hard_cap = (elapsed < budget_sec);
+    const bool within_prio_curve = ((budget_sec - (1.0f - clamped_prio * 0.70f) * elapsed) > 0.0f);
+    if (order < 8u || (within_hard_cap && within_prio_curve)) {
         g_acc_usens_run.fetch_add(1, std::memory_order_relaxed);
         g_fn_aibrain_update_sensors(unit);
     } else {
@@ -864,6 +883,7 @@ void __fastcall hooked_usens_unit_callback(void* job_item) {
 }
 
 void __fastcall hooked_world_update_sensors(void* world, float dt) {
+    g_frame_usens_dispatched.store(0u, std::memory_order_relaxed);
     if (world && !g_bench_bypass.load(std::memory_order_relaxed)) {
         const SharedConfigPod cfg = read_cfg_lockfree();
         if (cfg.enabled != 0 && cfg.usens_bridge_enabled != 0) {
@@ -1182,11 +1202,16 @@ void __fastcall hooked_prepare_render_cell(void* scene, void* pass_ctx, void* gr
         return;
     }
 
-    const SharedConfigPod cfg = read_cfg_lockfree();
-    if (cfg.enabled == 0 || cfg.engine_culling_enabled == 0) {
+    SharedConfigPod cfg = read_cfg_lockfree();
+    const bool auto_cull = g_auto_scenedraw_cull.load(std::memory_order_relaxed);
+    if (cfg.enabled == 0 || (cfg.engine_culling_enabled == 0 && !auto_cull)) {
         g_acc_cells_rendered.fetch_add(1, std::memory_order_relaxed);
         g_orig_prepare_render(scene, pass_ctx, grid_cell);
         return;
+    }
+    if (auto_cull) {
+        cfg.engine_culling_enabled = 1;
+        cfg.engine_shadow_cull_enabled = 1;
     }
 
     CellEvalInfoPod info{};
@@ -1446,6 +1471,106 @@ void __fastcall hooked_update_entities(void* world, void* focus_entity, float de
     g_acc_entities_throttled.fetch_add(throttled, std::memory_order_relaxed);
 }
 
+// v0.9.4: Post-Simulation Entity Callback LOD Wrapper (sub_1413D5930 / +0x13D5930).
+// Wraps the 16-byte PMF descriptor `{ fn_ptr, this_offset }` passed by sub_1413D08B0 so:
+// - Tier 0 (+0x2370 primary vehicles/units & +0x2690 sliced background) ALWAYS runs at 100% 1/1 native rate.
+// - Tiers 1..3 (+0x2438, +0x2500, +0x25C8) run 1/1 within `near_full_sim_dist_m` (200m), and stride 1/2..1/4
+//   with delta-time compensation (`dt * stride`) beyond 200m when FPS < target_fps — zero array mutation!
+struct PostSimTlsCtx {
+    FnPostSimEntityCb orig_fn;
+    int32_t this_offset;
+    Vec3 cam_pos;
+    float near_sq;
+    uint8_t stride;
+    uint32_t frame_idx;
+};
+thread_local PostSimTlsCtx tl_post_sim_ctx{};
+
+bool seh_read_camera_pos(const uint8_t* exe_base, Vec3* out_cam) noexcept {
+    if (!exe_base || !out_cam) return false;
+    __try {
+        const uintptr_t gworld = *reinterpret_cast<const uintptr_t*>(exe_base + rv4_v222::kRvaGWorld);
+        if (gworld < 0x10000u) return false;
+        const uintptr_t cam_frame = *reinterpret_cast<const uintptr_t*>(gworld + 0xDF0u);
+        if (cam_frame < 0x10000u) return false;
+        const Vec3 p = *reinterpret_cast<const Vec3*>(cam_frame + 0x2Cu);
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) return false;
+        *out_cam = p;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool seh_is_postsim_entity_distant(const void* ent, const Vec3* cam_pos, float near_sq) noexcept {
+    if (!ent || !cam_pos) return false;
+    __try {
+        const uintptr_t e_addr = reinterpret_cast<uintptr_t>(ent);
+        const uintptr_t vtbl = *reinterpret_cast<const uintptr_t*>(e_addr);
+        if (vtbl < 0x10000u) return false;
+        auto vfn_get_vis = *reinterpret_cast<VfnGetVisState1A8 const*>(vtbl + 0x1A8u);
+        void* vis = vfn_get_vis(const_cast<void*>(ent));
+        if (!vis) return false;
+        const Vec3 e_pos = *reinterpret_cast<const Vec3*>(reinterpret_cast<uintptr_t>(vis) + 0x2Cu);
+        if (!std::isfinite(e_pos.x) || !std::isfinite(e_pos.y) || !std::isfinite(e_pos.z)) return false;
+        const float dx = e_pos.x - cam_pos->x;
+        const float dy = e_pos.y - cam_pos->y;
+        const float dz = e_pos.z - cam_pos->z;
+        return (dx * dx + dy * dy + dz * dz) > near_sq;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void __fastcall post_sim_entity_trampoline(void* ent_adj, float cb_dt, uint32_t tier) {
+    const PostSimTlsCtx& ctx = tl_post_sim_ctx;
+    if (!ctx.orig_fn) return;
+    if (tier == 0u || ctx.stride <= 1u || !ent_adj) {
+        ctx.orig_fn(ent_adj, cb_dt, tier);
+        return;
+    }
+    const uint8_t* ent_raw = reinterpret_cast<const uint8_t*>(ent_adj) - ctx.this_offset;
+    if (seh_is_postsim_entity_distant(ent_raw, &ctx.cam_pos, ctx.near_sq)) {
+        const uint32_t h = static_cast<uint32_t>((reinterpret_cast<uintptr_t>(ent_raw) >> 5) + ctx.frame_idx);
+        if ((h % ctx.stride) != 0u) {
+            return; // Distant (>200m) secondary/effect entity skipped cleanly on this frame
+        }
+        const float comp_dt = std::min(0.10f, cb_dt * static_cast<float>(ctx.stride));
+        ctx.orig_fn(ent_adj, comp_dt, tier);
+        return;
+    }
+    ctx.orig_fn(ent_adj, cb_dt, tier);
+}
+
+void __fastcall hooked_post_sim_entities(void* world, float dt, const Rv4Pmf16* pmf) {
+    if (!pmf || !pmf->fn || g_bench_bypass.load(std::memory_order_relaxed) ||
+        !std::isfinite(dt) || dt <= 0.0f || dt > 0.5f) {
+        g_orig_post_sim_entities(world, dt, pmf);
+        return;
+    }
+    const SharedConfigPod cfg = read_cfg_lockfree();
+    const uint8_t stride = g_adaptive.active_sim_stride();
+    Vec3 cam_pos{};
+    if (cfg.enabled == 0 || cfg.engine_sim_lod_enabled == 0 || stride <= 1u ||
+        !seh_read_camera_pos(g_exe_base, &cam_pos)) {
+        g_orig_post_sim_entities(world, dt, pmf);
+        return;
+    }
+
+    const float near_d = std::clamp(cfg.engine_near_full_sim_dist_m, 80.0f, 800.0f);
+    const PostSimTlsCtx prev_ctx = tl_post_sim_ctx;
+    tl_post_sim_ctx.orig_fn = pmf->fn;
+    tl_post_sim_ctx.this_offset = pmf->this_offset;
+    tl_post_sim_ctx.cam_pos = cam_pos;
+    tl_post_sim_ctx.near_sq = near_d * near_d;
+    tl_post_sim_ctx.stride = stride;
+    tl_post_sim_ctx.frame_idx = g_frame_index.load(std::memory_order_relaxed);
+
+    alignas(16) Rv4Pmf16 wrapped{&post_sim_entity_trampoline, pmf->this_offset, pmf->pad};
+    g_orig_post_sim_entities(world, dt, &wrapped);
+    tl_post_sim_ctx = prev_ctx;
+}
+
 } // namespace
 
 Rv4EngineHooks& Rv4EngineHooks::instance() {
@@ -1622,6 +1747,16 @@ uint8_t Rv4EngineHooks::install() {
     install_probe(sig.probe_scene_draw_ok, rv4_v222::kRvaSceneDraw,
                   reinterpret_cast<void*>(&hooked_probe_scene_draw),
                   reinterpret_cast<void**>(&g_orig_scene_draw), g_target_scene_draw, 0x20u);
+    if (sig.post_sim_entities_ok) {
+        void* addr_ps = const_cast<uint8_t*>(g_exe_base + rv4_v222::kRvaPostSimEntities);
+        if (MH_CreateHook(addr_ps, reinterpret_cast<void*>(&hooked_post_sim_entities),
+                          reinterpret_cast<void**>(&g_orig_post_sim_entities)) == MH_OK &&
+            MH_EnableHook(addr_ps) == MH_OK) {
+            g_target_post_sim_entities = addr_ps;
+            Logger::instance().info("RV4Hooks",
+                "Hook LOD Pos-Simulacao instalado em World::PostSimEntities (+0x13D5930)");
+        }
+    }
     g_probe_mask.store(pmask, std::memory_order_release);
     if (pmask != 0) {
         char pbuf[160];
@@ -1711,6 +1846,7 @@ void Rv4EngineHooks::uninstall() {
     remove_probe(g_target_usens_unit);
     remove_probe(g_target_world_update_sens);
     remove_probe(g_target_get_worker_count);
+    remove_probe(g_target_post_sim_entities);
     g_probe_mask.store(0, std::memory_order_release);
     if (g_target_write_file) {
         MH_DisableHook(g_target_write_file);
@@ -1824,10 +1960,33 @@ void Rv4EngineHooks::on_present_frame(float last_frame_ms, float avg_frame_ms, u
     }
 
     // Update adaptive 60 FPS visual & simulation LOD thresholds
+    // v0.9.4: Auto-engage visual GridCell & shadow culling ONLY during dense cell spikes (SceneDraw > 2.65ms & FPS < target)
+    const float target_ms_gate = (cfg.target_fps >= 20.0f) ? (1000.0f / cfg.target_fps) : 16.67f;
+    const float sd_ema_ms = g_last_probe_scene_draw_ms.load(std::memory_order_relaxed);
+    bool auto_cull = g_auto_scenedraw_cull.load(std::memory_order_relaxed);
+    if (cfg.enabled == 0 || bypass) {
+        auto_cull = false;
+    } else if (!auto_cull && sd_ema_ms > 2.65f && avg_frame_ms > target_ms_gate * 1.12f) {
+        auto_cull = true;
+    } else if (auto_cull && (sd_ema_ms < 1.80f || avg_frame_ms < target_ms_gate * 0.98f)) {
+        auto_cull = false;
+    }
+    g_auto_scenedraw_cull.store(auto_cull, std::memory_order_relaxed);
+
+    SharedConfigPod eff_cfg = cfg;
+    if (auto_cull) {
+        eff_cfg.engine_culling_enabled = 1;
+        eff_cfg.engine_shadow_cull_enabled = 1;
+    }
+
     const float dt_sec = (std::isfinite(last_frame_ms) && last_frame_ms > 0.1f && last_frame_ms < 250.0f)
         ? (last_frame_ms * 0.001f)
         : 0.0166f;
-    g_adaptive.update_frame_budget(dt_sec, avg_frame_ms, cfg);
+    g_adaptive.update_frame_budget(dt_sec, avg_frame_ms, eff_cfg);
+    g_pub_obj_dist_m.store(g_adaptive.adaptive_obj_dist_m(), std::memory_order_relaxed);
+    g_pub_shd_dist_m.store(g_adaptive.adaptive_shadow_dist_m(), std::memory_order_relaxed);
+    g_pub_sim_stride.store(g_adaptive.active_sim_stride(), std::memory_order_relaxed);
+    g_pub_no_gain_rollback.store(g_adaptive.is_no_gain_rollback(), std::memory_order_relaxed);
 
     // v0.7.1: Publish Top 5 SQF Offenders every 1.0 second
     {

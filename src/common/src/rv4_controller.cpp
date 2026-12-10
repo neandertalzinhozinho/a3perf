@@ -113,6 +113,11 @@ constexpr uint8_t kSigGetWorkerCount[12] = {
     0xE4, 0xC2, 0xFF, 0xFF
 };
 
+constexpr uint8_t kSigPostSimEntities[16] = {
+    0x48, 0x8B, 0xC4, 0x4C, 0x89, 0x40, 0x18, 0x55,
+    0x53, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0x68
+};
+
 constexpr uint8_t kSigCheckPausePrefix[7] = {
     0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x15
 };
@@ -190,6 +195,8 @@ Rv4SignatureReport verify_rv4_v222_image(const uint8_t* image_base, size_t image
     const bool jm_cnt = match_bytes(
         image_base, image_size, rv4_v222::kRvaGetWorkerCount, kSigGetWorkerCount, sizeof(kSigGetWorkerCount));
     rep.jobmgr_unlock_ok = (jm_ctx && jm_spw && jm_loop && jm_cnt);
+    rep.post_sim_entities_ok = match_bytes(
+        image_base, image_size, rv4_v222::kRvaPostSimEntities, kSigPostSimEntities, sizeof(kSigPostSimEntities));
 
     const bool upd_prolog = match_bytes(
         image_base, image_size, rv4_v222::kRvaUpdateEntities, kSigUpdateEntities, sizeof(kSigUpdateEntities));

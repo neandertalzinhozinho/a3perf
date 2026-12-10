@@ -253,7 +253,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
 
     const auto exe_dir = get_exe_dir();
     a3perf::Logger::instance().init(exe_dir / "logs" / "a3perf_launcher.log", a3perf::LogLevel::Info);
-    a3perf::Logger::instance().info("Launcher", smoke_test ? "Starting in smoke-test mode" : "Starting A3Perf Launcher v0.9.3");
+    a3perf::Logger::instance().info("Launcher", smoke_test ? "Starting in smoke-test mode" : "Starting A3Perf Launcher v0.9.4");
     if (!smoke_test) {
         sync_official_arma3_launcher_multicore();
     }

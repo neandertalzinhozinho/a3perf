@@ -146,7 +146,7 @@ void OverlayUI::render_imgui() {
 
     ImGui::SetNextWindowSize(ImVec2(640.0f, 520.0f), ImGuiCond_FirstUseEver);
     bool open = true;
-    if (!ImGui::Begin("A3PERF v0.9.3  //  CPU UNLOCKER & RV4 ENGINE BRIDGE  [F9]", &open, ImGuiWindowFlags_NoCollapse)) {
+    if (!ImGui::Begin("A3PERF v0.9.4  //  CPU UNLOCKER & RV4 ENGINE BRIDGE  [F9]", &open, ImGuiWindowFlags_NoCollapse)) {
         ImGui::End();
         if (!open) set_visible(false);
         return;

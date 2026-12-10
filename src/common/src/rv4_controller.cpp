@@ -43,6 +43,36 @@ constexpr uint8_t kSigEhItemEvaluate[16] = {
     0x24, 0x20, 0x56, 0x57, 0x41, 0x56, 0x48, 0x83
 };
 
+constexpr uint8_t kSigSimulateScripts[16] = {
+    0x48, 0x8B, 0xC4, 0x55, 0x56, 0x48, 0x8D, 0xA8,
+    0xC8, 0xF9, 0xFF, 0xFF, 0x48, 0x81, 0xEC, 0x28
+};
+
+constexpr uint8_t kSigSimulateAI[16] = {
+    0x48, 0x8B, 0xC4, 0x55, 0x48, 0x8D, 0x68, 0xA1,
+    0x48, 0x81, 0xEC, 0xE0, 0x00, 0x00, 0x00, 0x48
+};
+
+constexpr uint8_t kSigSimEntParallel[16] = {
+    0x48, 0x89, 0x54, 0x24, 0x10, 0x48, 0x89, 0x4C,
+    0x24, 0x08, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41
+};
+
+constexpr uint8_t kSigJobManagerWait[16] = {
+    0x48, 0x89, 0x54, 0x24, 0x10, 0x48, 0x89, 0x4C,
+    0x24, 0x08, 0x48, 0x83, 0xEC, 0x58, 0x48, 0x8B
+};
+
+constexpr uint8_t kSigMainSimSensorList[16] = {
+    0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x55, 0x41,
+    0x56, 0x41, 0x57, 0x48, 0x8D, 0xAC, 0x24, 0xF0
+};
+
+constexpr uint8_t kSigSceneDraw[16] = {
+    0x44, 0x88, 0x4C, 0x24, 0x20, 0x4C, 0x89, 0x44,
+    0x24, 0x18, 0x48, 0x89, 0x54, 0x24, 0x10, 0x48
+};
+
 constexpr uint8_t kSigCheckPausePrefix[7] = {
     0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x15
 };
@@ -87,6 +117,19 @@ Rv4SignatureReport verify_rv4_v222_image(const uint8_t* image_base, size_t image
 
     rep.eh_item_eval_ok = match_bytes(
         image_base, image_size, rv4_v222::kRvaEhItemEvaluate, kSigEhItemEvaluate, sizeof(kSigEhItemEvaluate));
+
+    rep.probe_sim_scripts_ok = match_bytes(
+        image_base, image_size, rv4_v222::kRvaSimulateScripts, kSigSimulateScripts, sizeof(kSigSimulateScripts));
+    rep.probe_sim_ai_ok = match_bytes(
+        image_base, image_size, rv4_v222::kRvaSimulateAI, kSigSimulateAI, sizeof(kSigSimulateAI));
+    rep.probe_par_sim_ok = match_bytes(
+        image_base, image_size, rv4_v222::kRvaSimEntParallel, kSigSimEntParallel, sizeof(kSigSimEntParallel));
+    rep.probe_job_wait_ok = match_bytes(
+        image_base, image_size, rv4_v222::kRvaJobManagerWait, kSigJobManagerWait, sizeof(kSigJobManagerWait));
+    rep.probe_sensor_main_ok = match_bytes(
+        image_base, image_size, rv4_v222::kRvaMainSimSensorList, kSigMainSimSensorList, sizeof(kSigMainSimSensorList));
+    rep.probe_scene_draw_ok = match_bytes(
+        image_base, image_size, rv4_v222::kRvaSceneDraw, kSigSceneDraw, sizeof(kSigSceneDraw));
 
     const bool upd_prolog = match_bytes(
         image_base, image_size, rv4_v222::kRvaUpdateEntities, kSigUpdateEntities, sizeof(kSigUpdateEntities));

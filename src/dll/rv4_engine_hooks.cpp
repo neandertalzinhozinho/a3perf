@@ -33,6 +33,12 @@ using FnScriptVmSimulate  = bool(__fastcall*)(void* script_vm, float delta_t, fl
 using FnCSimDoWork        = void(__fastcall*)(void* job);
 using FnTriggerMissionEH  = int64_t(__fastcall*)(void* world, uint32_t event_id);
 using FnEhItemEvaluate    = void*(__fastcall*)(void* eh_code, void* out_ret, void* game_state);
+using FnSimulateScripts   = void(__fastcall*)(void* world, float dt, float dt2);
+using FnSimulateAI        = void(__fastcall*)(void* world, float dt);
+using FnSimEntParallel    = void*(__fastcall*)(void* world, void* out_ret, double a3, void* a4);
+using FnJobManagerWait    = int64_t(__fastcall*)(void* job_mgr, void* barrier);
+using FnMainSimSensorList = int64_t(__fastcall*)(void* world, void* a2);
+using FnSceneDraw         = int64_t(__fastcall*)(void* world, void* a2, void* a3, uint8_t a4, float a5);
 using FnWriteFile         = BOOL(WINAPI*)(HANDLE, LPCVOID, DWORD, LPDWORD, LPOVERLAPPED);
 using FnFlushFileBuffers  = BOOL(WINAPI*)(HANDLE);
 using FnCheckPause        = bool(__fastcall*)();
@@ -49,6 +55,12 @@ FnScriptVmSimulate  g_orig_script_vm_sim = nullptr;
 FnCSimDoWork        g_orig_csim_dowork = nullptr;
 FnTriggerMissionEH  g_orig_trigger_mission_eh = nullptr;
 FnEhItemEvaluate    g_orig_eh_item_eval = nullptr;
+FnSimulateScripts   g_orig_sim_scripts = nullptr;
+FnSimulateAI        g_orig_sim_ai = nullptr;
+FnSimEntParallel    g_orig_par_sim = nullptr;
+FnJobManagerWait    g_orig_job_wait = nullptr;
+FnMainSimSensorList g_orig_sensor_main = nullptr;
+FnSceneDraw         g_orig_scene_draw = nullptr;
 FnWriteFile         g_orig_write_file = nullptr;
 FnFlushFileBuffers  g_orig_flush_file_buffers = nullptr;
 void*               g_target_prepare_render = nullptr;
@@ -58,6 +70,12 @@ void*               g_target_script_vm_sim = nullptr;
 void*               g_target_csim_dowork = nullptr;
 void*               g_target_trigger_mission_eh = nullptr;
 void*               g_target_eh_item_eval = nullptr;
+void*               g_target_sim_scripts = nullptr;
+void*               g_target_sim_ai = nullptr;
+void*               g_target_par_sim = nullptr;
+void*               g_target_job_wait = nullptr;
+void*               g_target_sensor_main = nullptr;
+void*               g_target_scene_draw = nullptr;
 void*               g_target_write_file = nullptr;
 void*               g_target_flush_file = nullptr;
 
@@ -104,6 +122,13 @@ std::atomic<uint32_t> g_acc_rpt_async_writes{0};
 std::atomic<uint64_t> g_acc_eachframe_qpc_ticks{0};
 std::atomic<uint32_t> g_acc_eachframe_handlers{0};
 std::atomic<uint32_t> g_acc_eachframe_skipped{0};
+std::atomic<uint64_t> g_acc_probe_scripts{0};
+std::atomic<uint64_t> g_acc_probe_sim_ai{0};
+std::atomic<uint64_t> g_acc_probe_par_sim{0};
+std::atomic<uint64_t> g_acc_probe_job_wait{0};
+std::atomic<uint64_t> g_acc_probe_sensor_main{0};
+std::atomic<uint64_t> g_acc_probe_scene_draw{0};
+std::atomic<uint8_t>  g_probe_mask{0};
 double                g_qpc_to_ms = 0.0;
 std::atomic<float>    g_last_avg_frame_ms{16.6f};
 
@@ -125,6 +150,12 @@ std::atomic<uint32_t> g_last_rpt_async_writes{0};
 std::atomic<float>    g_last_eachframe_ms{0.0f};
 std::atomic<uint32_t> g_last_eachframe_handlers{0};
 std::atomic<uint32_t> g_last_eachframe_skipped{0};
+std::atomic<float>    g_last_probe_scripts_ms{0.0f};
+std::atomic<float>    g_last_probe_sim_ai_ms{0.0f};
+std::atomic<float>    g_last_probe_par_sim_ms{0.0f};
+std::atomic<float>    g_last_probe_job_wait_ms{0.0f};
+std::atomic<float>    g_last_probe_sensor_main_ms{0.0f};
+std::atomic<float>    g_last_probe_scene_draw_ms{0.0f};
 
 SharedConfigPod read_cfg_lockfree() noexcept;
 
@@ -543,9 +574,7 @@ bool __fastcall hooked_sqf_vm_execute(void* a1, void* a2, uint32_t a3, void* a4,
     const bool is_scheduled = (a5 != nullptr) &&
         (*reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(a5) + 0x08u) != 0u);
     LARGE_INTEGER t0{};
-    char label_buf[72]{};
     if (depth == 0) {
-        seh_extract_sqf_label(a1, a2, label_buf, sizeof(label_buf));
         QueryPerformanceCounter(&t0);
     }
 
@@ -553,7 +582,6 @@ bool __fastcall hooked_sqf_vm_execute(void* a1, void* a2, uint32_t a3, void* a4,
         uint32_t depth;
         bool is_scheduled;
         LARGE_INTEGER t0;
-        const char* label;
         ~SqfTimingGuard() {
             --tl_sqf_depth;
             if (depth == 0) {
@@ -572,15 +600,80 @@ bool __fastcall hooked_sqf_vm_execute(void* a1, void* a2, uint32_t a3, void* a4,
                 while (dt > cur_peak &&
                        !g_acc_sqf_peak_ticks.compare_exchange_weak(cur_peak, dt, std::memory_order_relaxed)) {
                 }
-                const double dt_ms = static_cast<double>(dt) * g_qpc_to_ms;
-                if (dt_ms >= 0.40) {
-                    record_sqf_offender(label, dt_ms, is_scheduled);
-                }
             }
         }
-    } guard{depth, is_scheduled, t0, label_buf};
+    } guard{depth, is_scheduled, t0};
 
     return g_orig_sqf_vm_execute(a1, a2, a3, a4, a5);
+}
+
+// v0.9.0-probe: 6 ultra-light lock-free QPC phase probes (< 0.003 ms/frame total, zero SEH, zero mutex)
+void __fastcall hooked_probe_sim_scripts(void* world, float dt, float dt2) {
+    LARGE_INTEGER t0{}, t1{};
+    QueryPerformanceCounter(&t0);
+    g_orig_sim_scripts(world, dt, dt2);
+    QueryPerformanceCounter(&t1);
+    if (t1.QuadPart > t0.QuadPart) {
+        g_acc_probe_scripts.fetch_add(static_cast<uint64_t>(t1.QuadPart - t0.QuadPart), std::memory_order_relaxed);
+    }
+}
+
+void __fastcall hooked_probe_sim_ai(void* world, float dt) {
+    LARGE_INTEGER t0{}, t1{};
+    QueryPerformanceCounter(&t0);
+    g_orig_sim_ai(world, dt);
+    QueryPerformanceCounter(&t1);
+    if (t1.QuadPart > t0.QuadPart) {
+        g_acc_probe_sim_ai.fetch_add(static_cast<uint64_t>(t1.QuadPart - t0.QuadPart), std::memory_order_relaxed);
+    }
+}
+
+void* __fastcall hooked_probe_par_sim(void* world, void* out_ret, double a3, void* a4) {
+    LARGE_INTEGER t0{}, t1{};
+    QueryPerformanceCounter(&t0);
+    void* ret = g_orig_par_sim(world, out_ret, a3, a4);
+    QueryPerformanceCounter(&t1);
+    if (t1.QuadPart > t0.QuadPart) {
+        g_acc_probe_par_sim.fetch_add(static_cast<uint64_t>(t1.QuadPart - t0.QuadPart), std::memory_order_relaxed);
+    }
+    return ret;
+}
+
+int64_t __fastcall hooked_probe_job_wait(void* job_mgr, void* barrier) {
+    const uint32_t main_tid = g_main_tid.load(std::memory_order_relaxed);
+    if (main_tid != 0 && GetCurrentThreadId() != main_tid) {
+        return g_orig_job_wait(job_mgr, barrier);
+    }
+    LARGE_INTEGER t0{}, t1{};
+    QueryPerformanceCounter(&t0);
+    const int64_t ret = g_orig_job_wait(job_mgr, barrier);
+    QueryPerformanceCounter(&t1);
+    if (t1.QuadPart > t0.QuadPart) {
+        g_acc_probe_job_wait.fetch_add(static_cast<uint64_t>(t1.QuadPart - t0.QuadPart), std::memory_order_relaxed);
+    }
+    return ret;
+}
+
+int64_t __fastcall hooked_probe_sensor_main(void* world, void* a2) {
+    LARGE_INTEGER t0{}, t1{};
+    QueryPerformanceCounter(&t0);
+    const int64_t ret = g_orig_sensor_main(world, a2);
+    QueryPerformanceCounter(&t1);
+    if (t1.QuadPart > t0.QuadPart) {
+        g_acc_probe_sensor_main.fetch_add(static_cast<uint64_t>(t1.QuadPart - t0.QuadPart), std::memory_order_relaxed);
+    }
+    return ret;
+}
+
+int64_t __fastcall hooked_probe_scene_draw(void* world, void* a2, void* a3, uint8_t a4, float a5) {
+    LARGE_INTEGER t0{}, t1{};
+    QueryPerformanceCounter(&t0);
+    const int64_t ret = g_orig_scene_draw(world, a2, a3, a4, a5);
+    QueryPerformanceCounter(&t1);
+    if (t1.QuadPart > t0.QuadPart) {
+        g_acc_probe_scene_draw.fetch_add(static_cast<uint64_t>(t1.QuadPart - t0.QuadPart), std::memory_order_relaxed);
+    }
+    return ret;
 }
 
 bool __fastcall hooked_script_vm_simulate(void* script_vm, float delta_t, float time_budget_sec) {
@@ -1248,37 +1341,42 @@ uint8_t Rv4EngineHooks::install() {
         }
     }
 
-    if (sig.csim_dowork_ok) {
-        void* addr = const_cast<uint8_t*>(g_exe_base + rv4_v222::kRvaCSimDoWork);
-        if (MH_CreateHook(addr, reinterpret_cast<void*>(&hooked_csim_dowork),
-                          reinterpret_cast<void**>(&g_orig_csim_dowork)) == MH_OK &&
-            MH_EnableHook(addr) == MH_OK) {
-            g_target_csim_dowork = addr;
-            mask |= 0x10u;
-            Logger::instance().info("RV4Hooks",
-                "Virtual HC Embutido instalado em cSim::DoWork (+0x1388740) [triagem paralela nos workers]");
-        } else {
-            Logger::instance().warn("RV4Hooks", "Falha ao instalar Virtual HC em cSim::DoWork (+0x1388740)");
+    // v0.9.0-probe: Do NOT install overhead-only cSim/EachFrame hooks by default;
+    // keep the fast 4-hook v0.6.0 core (0x0F) + Async .rpt + 6 lock-free Frame Budget Probes (0x3F).
+    uint8_t pmask = 0;
+    auto install_probe = [&](bool ok, uint32_t rva, void* detour, void** orig, void*& target, uint8_t bit) {
+        if (!ok) return;
+        void* addr = const_cast<uint8_t*>(g_exe_base + rva);
+        if (MH_CreateHook(addr, detour, orig) == MH_OK && MH_EnableHook(addr) == MH_OK) {
+            target = addr;
+            pmask |= bit;
         }
-    }
-
-    if (sig.trigger_mission_eh_ok && sig.eh_item_eval_ok) {
-        void* addr_meh = const_cast<uint8_t*>(g_exe_base + rv4_v222::kRvaTriggerMissionEH);
-        void* addr_eval = const_cast<uint8_t*>(g_exe_base + rv4_v222::kRvaEhItemEvaluate);
-        if (MH_CreateHook(addr_meh, reinterpret_cast<void*>(&hooked_trigger_mission_eh),
-                          reinterpret_cast<void**>(&g_orig_trigger_mission_eh)) == MH_OK &&
-            MH_CreateHook(addr_eval, reinterpret_cast<void*>(&hooked_eh_item_evaluate),
-                          reinterpret_cast<void**>(&g_orig_eh_item_eval)) == MH_OK &&
-            MH_EnableHook(addr_meh) == MH_OK &&
-            MH_EnableHook(addr_eval) == MH_OK) {
-            g_target_trigger_mission_eh = addr_meh;
-            g_target_eh_item_eval = addr_eval;
-            mask |= 0x60u;
-            Logger::instance().info("RV4Hooks",
-                "EachFrame Rate-Limiter nativo instalado em TriggerMissionEH (+0x13771C0) & EHItem::Evaluate (+0x04CB760)");
-        } else {
-            Logger::instance().warn("RV4Hooks", "Falha ao instalar hooks EachFrame (+0x13771C0 / +0x04CB760)");
-        }
+    };
+    install_probe(sig.probe_sim_scripts_ok, rv4_v222::kRvaSimulateScripts,
+                  reinterpret_cast<void*>(&hooked_probe_sim_scripts),
+                  reinterpret_cast<void**>(&g_orig_sim_scripts), g_target_sim_scripts, 0x01u);
+    install_probe(sig.probe_sim_ai_ok, rv4_v222::kRvaSimulateAI,
+                  reinterpret_cast<void*>(&hooked_probe_sim_ai),
+                  reinterpret_cast<void**>(&g_orig_sim_ai), g_target_sim_ai, 0x02u);
+    install_probe(sig.probe_par_sim_ok, rv4_v222::kRvaSimEntParallel,
+                  reinterpret_cast<void*>(&hooked_probe_par_sim),
+                  reinterpret_cast<void**>(&g_orig_par_sim), g_target_par_sim, 0x04u);
+    install_probe(sig.probe_job_wait_ok, rv4_v222::kRvaJobManagerWait,
+                  reinterpret_cast<void*>(&hooked_probe_job_wait),
+                  reinterpret_cast<void**>(&g_orig_job_wait), g_target_job_wait, 0x08u);
+    install_probe(sig.probe_sensor_main_ok, rv4_v222::kRvaMainSimSensorList,
+                  reinterpret_cast<void*>(&hooked_probe_sensor_main),
+                  reinterpret_cast<void**>(&g_orig_sensor_main), g_target_sensor_main, 0x10u);
+    install_probe(sig.probe_scene_draw_ok, rv4_v222::kRvaSceneDraw,
+                  reinterpret_cast<void*>(&hooked_probe_scene_draw),
+                  reinterpret_cast<void**>(&g_orig_scene_draw), g_target_scene_draw, 0x20u);
+    g_probe_mask.store(pmask, std::memory_order_release);
+    if (pmask != 0) {
+        char pbuf[160];
+        std::snprintf(pbuf, sizeof(pbuf),
+                      "RV4 Frame Budget Probe lock-free instalado [0x%02X] (Scripts/SimAI/ParSim/JobWait/SensorMain/SceneDraw)",
+                      static_cast<unsigned>(pmask));
+        Logger::instance().info("RV4Hooks", pbuf);
     }
 
     // v0.7.0: Install Async RPT I/O offload (WriteFile / FlushFileBuffers -> CCX1 worker thread)
@@ -1345,6 +1443,20 @@ void Rv4EngineHooks::uninstall() {
         MH_RemoveHook(g_target_trigger_mission_eh);
         g_target_trigger_mission_eh = nullptr;
     }
+    auto remove_probe = [](void*& target) {
+        if (target) {
+            MH_DisableHook(target);
+            MH_RemoveHook(target);
+            target = nullptr;
+        }
+    };
+    remove_probe(g_target_sim_scripts);
+    remove_probe(g_target_sim_ai);
+    remove_probe(g_target_par_sim);
+    remove_probe(g_target_job_wait);
+    remove_probe(g_target_sensor_main);
+    remove_probe(g_target_scene_draw);
+    g_probe_mask.store(0, std::memory_order_release);
     if (g_target_write_file) {
         MH_DisableHook(g_target_write_file);
         MH_RemoveHook(g_target_write_file);
@@ -1408,6 +1520,18 @@ void Rv4EngineHooks::on_present_frame(float last_frame_ms, float avg_frame_ms, u
     g_last_eachframe_ms.store(static_cast<float>(static_cast<double>(ef_ticks) * g_qpc_to_ms), std::memory_order_relaxed);
     g_last_eachframe_handlers.store(g_acc_eachframe_handlers.exchange(0, std::memory_order_relaxed), std::memory_order_relaxed);
     g_last_eachframe_skipped.store(g_acc_eachframe_skipped.exchange(0, std::memory_order_relaxed), std::memory_order_relaxed);
+
+    auto flush_ema = [](std::atomic<uint64_t>& acc, std::atomic<float>& out) {
+        const float ms = static_cast<float>(static_cast<double>(acc.exchange(0, std::memory_order_relaxed)) * g_qpc_to_ms);
+        const float prev = out.load(std::memory_order_relaxed);
+        out.store((prev <= 0.001f) ? ms : (prev * 0.85f + ms * 0.15f), std::memory_order_relaxed);
+    };
+    flush_ema(g_acc_probe_scripts, g_last_probe_scripts_ms);
+    flush_ema(g_acc_probe_sim_ai, g_last_probe_sim_ai_ms);
+    flush_ema(g_acc_probe_par_sim, g_last_probe_par_sim_ms);
+    flush_ema(g_acc_probe_job_wait, g_last_probe_job_wait_ms);
+    flush_ema(g_acc_probe_sensor_main, g_last_probe_sensor_main_ms);
+    flush_ema(g_acc_probe_scene_draw, g_last_probe_scene_draw_ms);
 
     const SharedConfigPod cfg = read_cfg_lockfree();
 
@@ -1570,6 +1694,14 @@ Rv4HooksTelemetry Rv4EngineHooks::snapshot_telemetry() const noexcept {
             t.eachframe_top[i] = g_pub_eachframe_top[i];
         }
     }
+
+    t.frame_budget.scripts_ms = g_last_probe_scripts_ms.load(std::memory_order_relaxed);
+    t.frame_budget.sim_ai_ms = g_last_probe_sim_ai_ms.load(std::memory_order_relaxed);
+    t.frame_budget.par_sim_ms = g_last_probe_par_sim_ms.load(std::memory_order_relaxed);
+    t.frame_budget.job_wait_ms = g_last_probe_job_wait_ms.load(std::memory_order_relaxed);
+    t.frame_budget.sensor_main_ms = g_last_probe_sensor_main_ms.load(std::memory_order_relaxed);
+    t.frame_budget.scene_draw_ms = g_last_probe_scene_draw_ms.load(std::memory_order_relaxed);
+    t.frame_budget.probe_mask = g_probe_mask.load(std::memory_order_relaxed);
 
     t.bench_phase_remaining_s = g_pub_bench_rem_s.load(std::memory_order_relaxed);
     t.bench_off_avg_fps = g_pub_bench_off_fps.load(std::memory_order_relaxed);

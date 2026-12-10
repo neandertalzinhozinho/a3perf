@@ -44,6 +44,8 @@ struct Rv4HooksTelemetry {
     uint32_t eachframe_top_count = 0;
     EachFrameEntry eachframe_top[kMaxEachFrameHandlers]{};
 
+    FrameBudgetProbe frame_budget{};
+
     float bench_phase_remaining_s = 0.0f;
     float bench_off_avg_fps = 0.0f;
     float bench_off_p95_ms = 0.0f;

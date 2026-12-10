@@ -158,7 +158,7 @@ void LauncherUI::render() {
     const bool session_running = callbacks_.is_session_running ? callbacks_.is_session_running() : false;
 
     // Header
-    ImGui::TextColored(ImVec4(0.95f, 0.67f, 0.20f, 1.0f), "A3PERF v0.8.1 EACHFRAME LIMITER & WORKER PINNING");
+    ImGui::TextColored(ImVec4(0.95f, 0.67f, 0.20f, 1.0f), "A3PERF v0.9.0-PROBE CLEAN CORE & RV4 FRAME BUDGET");
     ImGui::SameLine(ImGui::GetWindowWidth() - 420.0f);
     ImGui::TextColored(client_online ? ImVec4(0.30f, 0.90f, 0.45f, 1.0f) : ImVec4(0.75f, 0.75f, 0.75f, 1.0f),
                        "Arma 3 DLL: %s", client_online ? "CONECTADA" : "Aguardando jogo");
@@ -402,10 +402,16 @@ void LauncherUI::render() {
                             client_ft_.vhc_deferred_kept,
                             client_ft_.vhc_deferred_throttled,
                             client_ft_.rpt_async_writes);
-                ImGui::Text("EachFrame Nativo: %.2f ms/f | Handlers=%u | Skipped=%u/f",
-                            client_ft_.eachframe_total_ms_per_frame,
-                            client_ft_.eachframe_total_handlers,
-                            client_ft_.eachframe_skipped_per_frame);
+                if (client_ft_.frame_budget.probe_mask != 0) {
+                    const auto& fb = client_ft_.frame_budget;
+                    const float accounted = fb.scripts_ms + fb.sim_ai_ms + fb.par_sim_ms + fb.sensor_main_ms + fb.scene_draw_ms;
+                    const float other = (client_ft_.avg_frame_time_ms > accounted) ? (client_ft_.avg_frame_time_ms - accounted) : 0.0f;
+                    ImGui::TextColored(ImVec4(0.40f, 0.92f, 1.0f, 1.0f),
+                        "RV4 Budget [0x%02X]: Scripts=%.2f | SimAI=%.2f | ParSim=%.2f (Wait=%.2f) | SensorMain=%.2f | SceneDraw=%.2f | Other=%.2f ms",
+                        static_cast<unsigned>(fb.probe_mask),
+                        fb.scripts_ms, fb.sim_ai_ms, fb.par_sim_ms, fb.job_wait_ms,
+                        fb.sensor_main_ms, fb.scene_draw_ms, other);
+                }
                 if (client_ft_.eachframe_top_count > 0) {
                     ImGui::SeparatorText("Top EachFrame Handlers (Thread 0)");
                     for (uint32_t i = 0; i < client_ft_.eachframe_top_count && i < kMaxEachFrameHandlers; ++i) {

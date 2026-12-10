@@ -61,15 +61,15 @@ struct SharedConfigPod {
     float engine_shadow_max_dist_m = 180.0f;
     uint32_t benchmark_request_id = 0;      // Increment to trigger 30s A/B benchmark (15s OFF -> 15s ON)
     uint8_t sqf_sched_limiter_enabled = 1;  // v0.6.0: Clamp ScriptVM::Simulate (+0x373E20) spawn budget to curb p95 spikes
-    uint8_t virtual_hc_enabled = 1;         // v0.7.0: Embedded Virtual HC in cSim::DoWork (+0x1388740)
+    uint8_t virtual_hc_enabled = 0;         // Disabled by default (cSim already 99.7% parallel)
     uint8_t async_rpt_enabled = 1;          // v0.7.0: Offload .rpt WriteFile/FlushFileBuffers to CCX1 worker thread
     uint8_t pad5 = 0;
     float sqf_sched_budget_ms = 2.0f;       // Adaptive per-frame spawn budget cap in ms (0.5..6.0ms)
     float virtual_hc_near_dist_m = 250.0f;  // Full-rate 1/1 radius around camera for deferred AI/entities
 
-    // v0.8.0: Native EachFrame MissionEventHandler Selective Rate-Limiter (+0x13771C0 / +0x04CB760)
-    uint8_t eachframe_limiter_enabled = 1;  // Master switch for EachFrame selective throttling
-    uint8_t eachframe_auto_throttle = 1;    // Auto-throttle heavy non-whitelisted EachFrame handlers when FPS < target
+    // v0.8.0: EachFrame Limiter (OFF by default to prevent CBA/SCAI diag_tickTime 3x rebound spikes)
+    uint8_t eachframe_limiter_enabled = 0;
+    uint8_t eachframe_auto_throttle = 0;
     uint8_t eachframe_max_divisor = 3;      // Max auto divisor (2, 3, or 4)
     uint8_t pad6 = 0;
     float eachframe_heavy_threshold_ms = 0.5f; // Handlers averaging >= this ms/frame are eligible for auto-throttling

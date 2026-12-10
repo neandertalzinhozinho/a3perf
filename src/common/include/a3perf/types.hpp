@@ -34,6 +34,18 @@ struct EachFrameEntry {
     char source[64]{};             // Exact RStringData+0x10 snippet from EventHandlerItem
 };
 
+// v0.9.0-probe: Lock-free per-phase RV4 engine frame budget breakdown (ms/frame on Main Thread)
+struct FrameBudgetProbe {
+    float scripts_ms = 0.0f;     // World::SimulateScripts (+0x13D4EF0)
+    float sim_ai_ms = 0.0f;      // World::SimulateAI (+0x13C2110)
+    float par_sim_ms = 0.0f;     // World::SimulateEntitiesParallel (+0x13D1BD0)
+    float job_wait_ms = 0.0f;    // GJobManager::Wait (+0x003FF440) on Main Thread
+    float sensor_main_ms = 0.0f; // World::MainSim_SensorList (+0x13C56E0)
+    float scene_draw_ms = 0.0f;  // Scene::Draw (+0x13B7020)
+    uint8_t probe_mask = 0;      // 6 bits (0x3F = all 6 engine phase probes active)
+    uint8_t pad[3]{};
+};
+
 enum class ProcessRole : uint8_t {
     Unknown = 0,
     ClientSP = 1,       // Singleplayer / Editor solo
@@ -138,6 +150,9 @@ struct FrameTelemetry {
     uint32_t eachframe_skipped_per_frame = 0;
     uint32_t eachframe_top_count = 0;
     EachFrameEntry eachframe_top[kMaxEachFrameHandlers]{};
+
+    // v0.9.0-probe: Lock-free RV4 internal frame budget breakdown
+    FrameBudgetProbe frame_budget{};
 
     // v0.5.0: Automatic 30s A/B Benchmark (15s OFF -> 15s ON)
     float bench_phase_remaining_s = 0.0f;

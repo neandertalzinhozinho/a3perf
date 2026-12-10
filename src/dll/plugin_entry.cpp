@@ -312,20 +312,19 @@ public:
         if (active_mode) {
             if (logical_cpus >= 12 && ccx1_isolate) {
                 desired_mask = static_cast<DWORD_PTR>(0x0FC0u) & sys_mask; // CCX1 only: T6..T11
-                main_mask    = static_cast<DWORD_PTR>(0x0001u) & sys_mask; // Core 0 (T0 exclusive, T1 empty)
+                main_mask    = static_cast<DWORD_PTR>(0x003Fu) & sys_mask; // CCX0 (T0..T5, ideal T0)
                 ideal_base = 6;
                 ideal_span = 6;
             } else if (logical_cpus >= 12) {
-                // v0.8.1 topology: Core 0 (T0 hard-pinned, T1 empty) exclusive to Main Thread;
-                // 5 Prio-15 RV4 JobManager workers (+0x416C20) 1-to-1 on physical cores {T2,T4,T6,T8,T10};
-                // all other secondary threads steered to SMT siblings {T3,T5,T7,T9,T11} inside 0xFFC.
-                desired_mask = static_cast<DWORD_PTR>(0x0FFCu) & sys_mask; // T2..T11 (5 physical cores)
-                main_mask    = static_cast<DWORD_PTR>(0x0001u) & sys_mask; // Hard-pin Main Thread to T0 (zero migration!)
+                // Proven v0.6.0 (+5.8 FPS) topology: CCX0 (0x3F, ideal T0) allows CPPC2 boost & DPC avoidance;
+                // secondary threads steered to 0xFFC (5 physical cores T2..T11, physical-first order).
+                desired_mask = static_cast<DWORD_PTR>(0x0FFCu) & sys_mask;
+                main_mask    = static_cast<DWORD_PTR>(0x003Fu) & sys_mask;
                 ideal_base = 2;
                 ideal_span = 10;
             } else {
                 desired_mask = (sys_mask & ~static_cast<DWORD_PTR>(0x3u));
-                main_mask    = static_cast<DWORD_PTR>(0x0001u) & sys_mask;
+                main_mask    = sys_mask;
             }
         }
         set_high_res_timer(active_mode);
@@ -401,22 +400,12 @@ public:
                     if (configured_tids_.find(te.th32ThreadID) != configured_tids_.end()) continue;
 
                     if (HANDLE hSec = OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, FALSE, te.th32ThreadID)) {
-                        const auto start_va = reinterpret_cast<uintptr_t>(query_thread_start_address(hSec));
-                        const int prio = GetThreadPriority(hSec);
-                        const bool is_heavy_rv4_worker = (rv4_worker_va != 0u && start_va == rv4_worker_va && prio >= THREAD_PRIORITY_ABOVE_NORMAL);
-
                         if (SetThreadAffinityMask(hSec, desired_mask) != 0) {
                             DWORD ideal = MAXIMUM_PROCESSORS;
                             if (active_mode) {
                                 if (logical_cpus >= 12 && !ccx1_isolate) {
-                                    static constexpr DWORD kPhysCores[5] = {2, 4, 6, 8, 10};
-                                    static constexpr DWORD kSmtCores[5]  = {3, 5, 7, 9, 11};
-                                    if (is_heavy_rv4_worker) {
-                                        ideal = kPhysCores[next_rv4_worker_idx_++ % 5u];
-                                        ++rv4_workers_pinned;
-                                    } else {
-                                        ideal = kSmtCores[next_ideal_idx_++ % 5u];
-                                    }
+                                    static constexpr DWORD kPhysFirst[10] = {2, 4, 6, 8, 10, 3, 5, 7, 9, 11};
+                                    ideal = kPhysFirst[next_ideal_idx_++ % 10u];
                                 } else {
                                     ideal = static_cast<DWORD>(ideal_base + (next_ideal_idx_++ % ideal_span));
                                 }
@@ -497,6 +486,7 @@ void populate_rv4_telemetry(FrameTelemetry& ft, const SharedConfigPod& cfg) {
     for (uint32_t i = 0; i < ft.eachframe_top_count && i < kMaxEachFrameHandlers; ++i) {
         ft.eachframe_top[i] = rv4.eachframe_top[i];
     }
+    ft.frame_budget = rv4.frame_budget;
 
     ft.bench_phase_remaining_s = rv4.bench_phase_remaining_s;
     ft.bench_off_avg_fps = rv4.bench_off_avg_fps;
@@ -660,6 +650,19 @@ void standalone_monitor_loop() {
                           cpu.core_usage_pct[0], cpu.core_usage_pct[2],
                           cpu.core_usage_pct[6], cpu.core_usage_pct[8]);
             Logger::instance().info("Telemetry", msg);
+            if (ft.frame_budget.probe_mask != 0) {
+                const auto& fb = ft.frame_budget;
+                const float accounted = fb.scripts_ms + fb.sim_ai_ms + fb.par_sim_ms + fb.sensor_main_ms + fb.scene_draw_ms;
+                const float other = std::max(0.0f, ft.avg_frame_time_ms - accounted);
+                char fbuf[256];
+                std::snprintf(fbuf, sizeof(fbuf),
+                              "Total=%.2fms [0x%02X] | Scripts=%.2fms | SimAI=%.2fms | ParSim=%.2fms (JobWait=%.2fms) | SensorMain=%.2fms | SceneDraw=%.2fms | Other=%.2fms",
+                              ft.avg_frame_time_ms,
+                              static_cast<unsigned>(fb.probe_mask),
+                              fb.scripts_ms, fb.sim_ai_ms, fb.par_sim_ms, fb.job_wait_ms,
+                              fb.sensor_main_ms, fb.scene_draw_ms, other);
+                Logger::instance().info("FrameBudget", fbuf);
+            }
             if (ft.sqf_offender_count > 0) {
                 std::string off_msg = "Top SQF Offenders (>=0.4ms):";
                 const uint32_t show_n = std::min(ft.sqf_offender_count, 3u);

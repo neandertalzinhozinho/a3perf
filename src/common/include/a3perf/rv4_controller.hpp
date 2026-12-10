@@ -20,6 +20,13 @@ constexpr uint32_t kRvaCSimDoWork        = 0x01388740u;
 constexpr uint32_t kRvaTriggerMissionEH  = 0x013771C0u;
 constexpr uint32_t kRvaEhItemEvaluate    = 0x004CB760u;
 constexpr uint32_t kRvaGameValueNilVtbl  = 0x01D86868u;
+// v0.9.0-probe: 6 core RV4 frame phases for exact ms/frame profiling
+constexpr uint32_t kRvaSimulateScripts   = 0x013D4EF0u;
+constexpr uint32_t kRvaSimulateAI        = 0x013C2110u;
+constexpr uint32_t kRvaSimEntParallel    = 0x013D1BD0u;
+constexpr uint32_t kRvaJobManagerWait    = 0x003FF440u;
+constexpr uint32_t kRvaMainSimSensorList = 0x013C56E0u;
+constexpr uint32_t kRvaSceneDraw         = 0x013B7020u;
 constexpr uint32_t kRvaCheckPauseA       = 0x01A914C0u;
 constexpr uint32_t kRvaCheckPauseB       = 0x01A913F0u;
 constexpr uint32_t kRvaSubsys1970        = 0x00B4ED40u;
@@ -64,6 +71,12 @@ struct Rv4SignatureReport {
     bool csim_dowork_ok = false;
     bool trigger_mission_eh_ok = false;
     bool eh_item_eval_ok = false;
+    bool probe_sim_scripts_ok = false;
+    bool probe_sim_ai_ok = false;
+    bool probe_par_sim_ok = false;
+    bool probe_job_wait_ok = false;
+    bool probe_sensor_main_ok = false;
+    bool probe_scene_draw_ok = false;
     uint32_t resolved_gworld_rva = 0;
 };
 

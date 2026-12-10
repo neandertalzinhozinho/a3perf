@@ -47,10 +47,10 @@ void A3PerfConfig::apply_preset(PresetId preset) {
             pod.engine_shadow_max_dist_m = 130.0f;
             pod.sqf_sched_limiter_enabled = 1;
             pod.sqf_sched_budget_ms = 1.5f;
-            pod.eachframe_limiter_enabled = 1;
-            pod.eachframe_auto_throttle = 1;
+            pod.eachframe_limiter_enabled = 0;
+            pod.eachframe_auto_throttle = 0;
             pod.eachframe_max_divisor = 4;
-            pod.eachframe_heavy_threshold_ms = 0.4f;
+            pod.eachframe_heavy_threshold_ms = 0.5f;
             break;
 
         case PresetId::Balanced:
@@ -80,8 +80,8 @@ void A3PerfConfig::apply_preset(PresetId preset) {
             pod.engine_shadow_max_dist_m = 180.0f;
             pod.sqf_sched_limiter_enabled = 1;
             pod.sqf_sched_budget_ms = 2.0f;
-            pod.eachframe_limiter_enabled = 1;
-            pod.eachframe_auto_throttle = 1;
+            pod.eachframe_limiter_enabled = 0;
+            pod.eachframe_auto_throttle = 0;
             pod.eachframe_max_divisor = 3;
             pod.eachframe_heavy_threshold_ms = 0.5f;
             break;
@@ -145,8 +145,8 @@ void A3PerfConfig::apply_preset(PresetId preset) {
             pod.engine_shadow_max_dist_m = 180.0f;
             pod.sqf_sched_limiter_enabled = 1;
             pod.sqf_sched_budget_ms = 2.0f;
-            pod.eachframe_limiter_enabled = 1;
-            pod.eachframe_auto_throttle = 1;
+            pod.eachframe_limiter_enabled = 0;
+            pod.eachframe_auto_throttle = 0;
             pod.eachframe_max_divisor = 3;
             pod.eachframe_heavy_threshold_ms = 0.5f;
             break;

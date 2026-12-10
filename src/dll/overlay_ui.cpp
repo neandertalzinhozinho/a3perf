@@ -104,7 +104,7 @@ void OverlayUI::render_imgui() {
 
     ImGui::SetNextWindowSize(ImVec2(660.0f, 590.0f), ImGuiCond_FirstUseEver);
     bool open = true;
-    if (!ImGui::Begin("A3Perf v0.8.1 - EachFrame Limiter & RV4 Worker Pinning [F9]", &open, ImGuiWindowFlags_NoCollapse)) {
+    if (!ImGui::Begin("A3Perf v0.9.0-probe - Clean Core & RV4 Frame Budget [F9]", &open, ImGuiWindowFlags_NoCollapse)) {
         ImGui::End();
         if (!open) set_visible(false);
         return;
@@ -127,7 +127,7 @@ void OverlayUI::render_imgui() {
                 (cfg_local.pod.ccx1_isolate_secondary != 0) ? "SIM (0xFC0)" : "Misto (0xFFC)");
 
     ImGui::TextColored(
-        (rv4_live.hooks_active_mask == 0x7Fu) ? ImVec4(0.32f, 0.95f, 0.48f, 1.0f) : ImVec4(0.95f, 0.72f, 0.25f, 1.0f),
+        (rv4_live.hooks_active_mask == 0x0Fu) ? ImVec4(0.32f, 0.95f, 0.48f, 1.0f) : ImVec4(0.95f, 0.72f, 0.25f, 1.0f),
         "RV4 Hooks [0x%X]  |  Celulas: %u (Culled: %u)  |  Entidades: %u (Throt: %u, %ux)  |  ObjCut: %.0fm%s",
         static_cast<unsigned>(rv4_live.hooks_active_mask),
         rv4_live.cells_rendered,
@@ -152,12 +152,16 @@ void OverlayUI::render_imgui() {
         rv4_live.vhc_deferred_kept,
         rv4_live.vhc_deferred_throttled,
         rv4_live.rpt_async_writes);
-    ImGui::TextColored(
-        (rv4_live.eachframe_skipped_per_frame > 0) ? ImVec4(0.35f, 0.95f, 0.55f, 1.0f) : ImVec4(0.75f, 0.85f, 1.0f, 1.0f),
-        "EachFrame Nativo: %.2f ms/f  |  Handlers=%u  |  Skipped=%u/f",
-        rv4_live.eachframe_total_ms_per_frame,
-        rv4_live.eachframe_total_handlers,
-        rv4_live.eachframe_skipped_per_frame);
+    if (rv4_live.frame_budget.probe_mask != 0) {
+        const auto& fb = rv4_live.frame_budget;
+        const float accounted = fb.scripts_ms + fb.sim_ai_ms + fb.par_sim_ms + fb.sensor_main_ms + fb.scene_draw_ms;
+        const float other = (ft_local.avg_frame_time_ms > accounted) ? (ft_local.avg_frame_time_ms - accounted) : 0.0f;
+        ImGui::TextColored(ImVec4(0.40f, 0.92f, 1.0f, 1.0f),
+            "RV4 Frame Budget [0x%02X]: Scripts=%.2fms | SimAI=%.2fms | ParSim=%.2fms (Wait=%.2fms) | SensorMain=%.2fms | SceneDraw=%.2fms | Other=%.2fms",
+            static_cast<unsigned>(fb.probe_mask),
+            fb.scripts_ms, fb.sim_ai_ms, fb.par_sim_ms, fb.job_wait_ms,
+            fb.sensor_main_ms, fb.scene_draw_ms, other);
+    }
     if (rv4_live.sqf_offender_count > 0) {
         ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.30f, 1.0f), "Top SQF Offenders (ms/s na Thread 0):");
         for (uint32_t i = 0; i < rv4_live.sqf_offender_count && i < kMaxSqfOffenders; ++i) {

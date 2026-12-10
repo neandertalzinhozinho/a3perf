@@ -303,9 +303,12 @@ bool ProcessManager::launch_multicore_session(
                               a3_dir.wstring(), plan.hc_masks[i], plan.hc_priority, true);
     }
 
-    // 3. Spawn Arma 3 Client connected directly to 127.0.0.1 (no BattlEye)
+    // 3. Spawn Arma 3 Client connected directly to 127.0.0.1 (no BattlEye, full native logical CPU workers)
+    const uint32_t logical_cpus = std::clamp<uint32_t>(
+        (si.dwNumberOfProcessors > 0) ? si.dwNumberOfProcessors : 6u, 2u, 16u);
     const std::wstring cli_args =
-        L"-noLauncher -useBE=0 -skipIntro -noSplash -connect=127.0.0.1 -port=" + port_str +
+        L"-noLauncher -useBE=0 -skipIntro -noSplash -enableHT -cpuCount=" +
+        std::to_wstring(logical_cpus) + L" -connect=127.0.0.1 -port=" + port_str +
         L" " + mod_arg;
 
     return spawn_managed_process("Arma3Client", client_exe.wstring(), cli_args,
@@ -365,9 +368,13 @@ bool ProcessManager::launch_single_client(
 
     SYSTEM_INFO si{};
     GetSystemInfo(&si);
+    const uint32_t logical_cpus = std::clamp<uint32_t>(
+        (si.dwNumberOfProcessors > 0) ? si.dwNumberOfProcessors : 6u, 2u, 16u);
     const auto plan = compute_affinity_plan(si.dwNumberOfProcessors, cfg.pod.pin_client_to_ccx0 != 0);
     const std::wstring mod_arg = build_mod_param(cfg, mod_dir);
-    const std::wstring cli_args = L"-noLauncher -useBE=0 -skipIntro -noSplash " + mod_arg;
+    const std::wstring cli_args =
+        L"-noLauncher -useBE=0 -skipIntro -noSplash -enableHT -cpuCount=" +
+        std::to_wstring(logical_cpus) + L" " + mod_arg;
 
     return spawn_managed_process("Arma3ClientSP", client_exe.wstring(), cli_args,
                                  a3_dir.wstring(), plan.client_mask, plan.client_priority, false);

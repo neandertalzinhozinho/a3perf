@@ -697,11 +697,16 @@ struct JobMgrUnlockResult {
     uint32_t active_contexts;
 };
 
-// Pure POD + SEH helper: spawns extra native "enfWorkShort" threads into GJobManager's pre-allocated
-// 16-slot thread array (mgr+32) and 20-slot WorkerContext array (mgr+1184), unlocking all 12 CPU threads!
+// Pure POD + SEH helper: inspects GJobManager's native boot-allocated enfWorkShort workers & contexts.
+// CRITICAL (v0.9.2 zero-crash guarantee): RV4 subsystems (sub_141A28D30 & sub_141A06D40) pre-allocate
+// fixed (bootWorkers + 1) * 328KB per-worker scratch buffers at boot (inside sub_1404002D0).
+// Spawning extra enfWorkShort workers POST-boot gives them contextIdx >= bootWorkers+1, causing OOB
+// writes in those 328KB buffers. Instead, Arma 3 must boot with -enableHT -cpuCount=<logicalCPUs>
+// (which a3perf_launcher passes automatically) so sub_1404002D0 allocates ALL 11 native workers AND
+// ALL 12 per-worker scratch buffers cleanly at millisecond 0 — zero crash risk!
 JobMgrUnlockResult seh_unlock_gjobmanager(const uint8_t* exe_base, uint32_t logical_cpus) noexcept {
     JobMgrUnlockResult res{false, 0, 0, 0, 0};
-    if (!exe_base || !g_fn_worker_ctx_init || !g_fn_worker_thread_spawn || !g_addr_enfworkshort_loop) {
+    if (!exe_base) {
         return res;
     }
     __try {
@@ -711,52 +716,20 @@ JobMgrUnlockResult seh_unlock_gjobmanager(const uint8_t* exe_base, uint32_t logi
         const uint32_t cur_short = *reinterpret_cast<const uint32_t*>(mgr + 6184u);
         const uint32_t cur_total_ctx = *reinterpret_cast<const uint32_t*>(mgr + 6188u);
         const uint32_t queue_cap = *reinterpret_cast<const uint32_t*>(mgr + 6192u);
-        if (cur_short < 1u || cur_short >= 16u || cur_total_ctx <= cur_short || cur_total_ctx >= 20u ||
+        if (cur_short < 1u || cur_short > 16u || cur_total_ctx < cur_short || cur_total_ctx > 20u ||
             queue_cap < 64u || queue_cap > 65536u) {
             return res;
         }
 
         res.initial_workers = cur_short;
         res.active_workers = cur_short;
+        res.added_workers = 0;
         res.active_contexts = cur_total_ctx;
-
-        const uint32_t desired_short = (logical_cpus > 2u) ? std::min<uint32_t>(logical_cpus - 1u, 15u) : cur_short;
-        const uint32_t need = (desired_short > cur_short) ? (desired_short - cur_short) : 0u;
-        const uint32_t max_thr = 16u - cur_short;
-        const uint32_t max_ctx = 20u - cur_total_ctx;
-        const uint32_t to_spawn = std::min(need, std::min(max_thr, max_ctx));
-
-        uint32_t spawned = 0;
-        for (uint32_t k = 0; k < to_spawn; ++k) {
-            const uint32_t thr_slot = cur_short + k;
-            const uint32_t ctx_id = cur_total_ctx + k;
-            void* ctx_ptr = reinterpret_cast<void*>(mgr + 1184u + 232u * ctx_id);
-            void* thr_ptr = reinterpret_cast<void*>(mgr + 32u + 72u * thr_slot);
-            char name[64]{};
-            std::snprintf(name, sizeof(name), "enfWorkShort %u", ctx_id);
-            g_fn_worker_ctx_init(ctx_ptr, static_cast<int32_t>(ctx_id), queue_cap);
-            const uint32_t core_hint = (logical_cpus > 1u) ? ((thr_slot + 1u) % logical_cpus) : 0u;
-            if (g_fn_worker_thread_spawn(thr_ptr, name, ctx_ptr, g_addr_enfworkshort_loop, core_hint) != 0) {
-                ++spawned;
-            } else {
-                break;
-            }
-        }
-
-        if (spawned > 0) {
-            // Publish new context count (mgr+6188: 10 -> 16) so GJobManager::StealJob steals across all 11 live enfWorkShort workers!
-            // CRITICAL (v0.9.2 fix): Do NOT mutate mgr+6184 (boot shortWorkerCount) post-boot because subsystems like
-            // sub_141A28D30 pre-allocated a fixed (bootWorkers+1)*337KB scratch buffer at boot and loop 0..GetWorkerCount()-1.
-            // Instead, uSens (172 per-unit jobs) and cSim (24 micro-chunks via tl_in_par_sim) automatically feed all 11 workers safely!
-            InterlockedExchange(reinterpret_cast<volatile LONG*>(mgr + 6188u), static_cast<LONG>(cur_total_ctx + spawned));
-            res.active_workers = cur_short + spawned;
-            res.added_workers = spawned;
-            res.active_contexts = cur_total_ctx + spawned;
-        }
         res.ok = true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         res.ok = false;
     }
+    (void)logical_cpus;
     return res;
 }
 
@@ -771,6 +744,7 @@ void try_unlock_gjobmanager_once() noexcept {
     SYSTEM_INFO si{};
     GetSystemInfo(&si);
     const uint32_t logical_cpus = (si.dwNumberOfProcessors > 0) ? si.dwNumberOfProcessors : 6u;
+    const uint32_t desired_short = (logical_cpus > 2u) ? std::min<uint32_t>(logical_cpus - 1u, 15u) : 1u;
     const auto r = seh_unlock_gjobmanager(g_exe_base, logical_cpus);
     if (r.ok) {
         g_jobmgr_workers_initial.store(r.initial_workers, std::memory_order_relaxed);
@@ -778,11 +752,18 @@ void try_unlock_gjobmanager_once() noexcept {
         g_jobmgr_workers_added.store(r.added_workers, std::memory_order_relaxed);
         g_jobmgr_contexts_active.store(r.active_contexts, std::memory_order_relaxed);
         g_jobmgr_unlock_done.store(true, std::memory_order_release);
-        char msg[224];
-        std::snprintf(msg, sizeof(msg),
-                      "CPU UNLOCKER ATIVO! GJobManager enfWorkShort expandido: %u -> %u workers (+%u nativos) | Contextos: %u/20 (CPU %uT)",
-                      r.initial_workers, r.active_workers, r.added_workers, r.active_contexts, logical_cpus);
-        Logger::instance().info("CPUUnlock", msg);
+        char msg[256];
+        if (r.active_workers >= desired_short) {
+            std::snprintf(msg, sizeof(msg),
+                          "CPU 100%% DESTRAVADA NO BOOT (Zero-Crash)! GJobManager: %u/%u enfWorkShort nativos | Contextos: %u/20 | 24 micro-chunks ativos (CPU %uT)",
+                          r.active_workers, desired_short, r.active_contexts, logical_cpus);
+            Logger::instance().info("CPUUnlock", msg);
+        } else {
+            std::snprintf(msg, sizeof(msg),
+                          "Modo Seguro (Zero-Crash): GJobManager iniciou com %u/%u workers (sem -enableHT -cpuCount=%u). Ative Hyper-Threading/CPU Count=%u no Launcher ou inicie via a3perf_launcher para destravar %u workers nativos!",
+                          r.active_workers, desired_short, logical_cpus, logical_cpus, desired_short);
+            Logger::instance().warn("CPUUnlock", msg);
+        }
     }
 }
 

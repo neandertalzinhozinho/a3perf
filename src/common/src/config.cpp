@@ -51,8 +51,8 @@ void A3PerfConfig::apply_preset(PresetId preset) {
             pod.eachframe_auto_throttle = 0;
             pod.eachframe_max_divisor = 4;
             pod.eachframe_heavy_threshold_ms = 0.5f;
-            pod.usens_bridge_enabled = 0;
-            pod.usens_budget_ms = 1.5f;
+            pod.usens_bridge_enabled = 1;
+            pod.usens_budget_ms = 2.5f;
             pod.ai_plan_budget_ms = 1.0f;
             pod.thread_affinity_tuning = 0;
             pod.jobmgr_unlock_enabled = 1;
@@ -90,9 +90,9 @@ void A3PerfConfig::apply_preset(PresetId preset) {
             pod.eachframe_auto_throttle = 0;
             pod.eachframe_max_divisor = 3;
             pod.eachframe_heavy_threshold_ms = 0.5f;
-            pod.usens_bridge_enabled = 0;
-            pod.usens_budget_ms = 2.0f;
-            pod.ai_plan_budget_ms = 1.5f;
+            pod.usens_bridge_enabled = 1;
+            pod.usens_budget_ms = 3.5f;
+            pod.ai_plan_budget_ms = 1.4f;
             pod.thread_affinity_tuning = 0;
             pod.jobmgr_unlock_enabled = 1;
             pod.work_stealing_chunks_enabled = 1;
@@ -161,9 +161,9 @@ void A3PerfConfig::apply_preset(PresetId preset) {
             pod.eachframe_auto_throttle = 0;
             pod.eachframe_max_divisor = 3;
             pod.eachframe_heavy_threshold_ms = 0.5f;
-            pod.usens_bridge_enabled = 0;
-            pod.usens_budget_ms = 2.0f;
-            pod.ai_plan_budget_ms = 1.5f;
+            pod.usens_bridge_enabled = 1;
+            pod.usens_budget_ms = 3.5f;
+            pod.ai_plan_budget_ms = 1.4f;
             pod.thread_affinity_tuning = 0;
             pod.jobmgr_unlock_enabled = 1;
             pod.work_stealing_chunks_enabled = 1;
@@ -183,6 +183,7 @@ bool A3PerfConfig::save_to_file(const std::filesystem::path& path) const {
         }
 
         json j;
+        j["schema_version"] = 93;
         j["preset"] = pod.preset;
         j["enabled"] = (pod.enabled != 0);
         j["overlay_visible_on_start"] = (pod.overlay_visible_on_start != 0);
@@ -346,6 +347,20 @@ bool A3PerfConfig::load_from_file(const std::filesystem::path& path) {
             arma3_path = p.value("arma3_path", arma3_path);
             extra_mods = p.value("extra_mods", extra_mods);
             mission_pbo = p.value("mission_pbo", mission_pbo);
+        }
+
+        // v0.9.3 schema migration: auto-upgrade stale v0.9.1/v0.9.2 configs where uSens/AI Plan bridge was disabled
+        const int schema_ver = j.value("schema_version", 0);
+        if (schema_ver < 93) {
+            pod.usens_bridge_enabled = 1;
+            pod.usens_budget_ms = std::max(pod.usens_budget_ms, 2.5f);
+            pod.ai_plan_budget_ms = std::clamp(pod.ai_plan_budget_ms, 1.0f, 1.8f);
+            pod.engine_sim_lod_enabled = 1;
+            pod.sqf_sched_limiter_enabled = 1;
+            pod.jobmgr_unlock_enabled = 1;
+            pod.work_stealing_chunks_enabled = 1;
+            pod.eachframe_limiter_enabled = 0;
+            pod.thread_affinity_tuning = 0;
         }
 
         return true;

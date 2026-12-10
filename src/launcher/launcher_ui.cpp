@@ -170,7 +170,7 @@ void LauncherUI::render() {
     {
         ImGui::TextColored(kGreenBright, "A3PERF");
         ImGui::SameLine();
-        ImGui::TextColored(kMuted, "v0.9.2  //  CPU UNLOCKER & RV4 ENGINE BRIDGE");
+        ImGui::TextColored(kMuted, "v0.9.3  //  CPU UNLOCKER & RV4 ENGINE BRIDGE");
         ImGui::SameLine(ImGui::GetContentRegionAvail().x - 280.0f);
         ImGui::TextColored(client_online ? kGreenBright : kMuted,
                            "[%s]", client_online ? "DLL CONECTADA" : "AGUARDANDO ARMA 3");
@@ -199,9 +199,27 @@ void LauncherUI::render() {
     ImGui::SameLine();
     ImGui::Checkbox("Auto-Injetar", &auto_inject_enabled_);
 
-    ImGui::SameLine(0.0f, 18.0f);
+    ImGui::SameLine(0.0f, 12.0f);
+    const uint32_t desired_workers = (local_cpu_.logical_count > 2u)
+        ? std::min<uint32_t>(local_cpu_.logical_count - 1u, 15u) : 5u;
+    const bool needs_12t_relaunch = client_online &&
+        (client_ft_.jobmgr_workers_active > 0u) &&
+        (client_ft_.jobmgr_workers_active < desired_workers);
+    ImGui::PushStyleColor(ImGuiCol_Button, needs_12t_relaunch
+        ? ImVec4(0.72f, 0.42f, 0.04f, 1.0f)
+        : ImVec4(0.09f, 0.48f, 0.25f, 1.0f));
+    if (ImGui::Button(needs_12t_relaunch ? "Relancar 12T (Mods)" : "Iniciar Arma 3 (12T)", ImVec2(170.0f, 32.0f))) {
+        save_and_publish();
+        if (callbacks_.on_launch_single) {
+            callbacks_.on_launch_single(config_);
+            status_banner_ = "Arma 3 iniciado em Modo 12-Threads Nativo (-enableHT -cpuCount -exThreads=7 -hugePages)!";
+        }
+    }
+    ImGui::PopStyleColor();
+
+    ImGui::SameLine(0.0f, 8.0f);
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.07f, 0.34f, 0.18f, 1.0f));
-    if (ImGui::Button("Conectar HCs (CCX1)", ImVec2(175.0f, 32.0f))) {
+    if (ImGui::Button("Conectar HCs", ImVec2(125.0f, 32.0f))) {
         save_and_publish();
         if (callbacks_.on_launch_multicore) {
             callbacks_.on_launch_multicore(config_);
@@ -278,9 +296,12 @@ void LauncherUI::render() {
                     draw_bar("Scene Draw", fb.scene_draw_ms, 4.0f);
                     draw_bar("Motor / IA", other, 10.0f);
 
-                    ImGui::TextColored(client_ft_.jobmgr_workers_added > 0 ? kGreenBright : kMuted,
-                                       "GJobManager: %u/16 enfWorkShort (+%u desbloqueados) | uSens: %.2fms | RPT: %u/f",
-                                       client_ft_.jobmgr_workers_active, client_ft_.jobmgr_workers_added,
+                    const bool ok_12t = (client_ft_.jobmgr_workers_active >= desired_workers);
+                    ImGui::TextColored(ok_12t ? kGreenBright : kAmber,
+                                       ok_12t
+                                           ? "CPU 100%% DESTRAVADA: %u/%u enfWorkShort Nativos | uSens: %.2fms | RPT: %u/f"
+                                           : "MODO 6N (%u/%u Workers) -> Clique em 'Relancar 12T (Mods)' acima! | uSens: %.2fms | RPT: %u/f",
+                                       client_ft_.jobmgr_workers_active, desired_workers,
                                        client_ft_.usens_wall_ms, client_ft_.rpt_async_writes);
                 } else {
                     ImGui::TextDisabled("Abra o Arma 3 pela Steam (sem BattlEye) para ver a telemetria ao vivo.");

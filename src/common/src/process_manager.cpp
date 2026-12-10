@@ -307,7 +307,7 @@ bool ProcessManager::launch_multicore_session(
     const uint32_t logical_cpus = std::clamp<uint32_t>(
         (si.dwNumberOfProcessors > 0) ? si.dwNumberOfProcessors : 6u, 2u, 16u);
     const std::wstring cli_args =
-        L"-noLauncher -useBE=0 -skipIntro -noSplash -enableHT -cpuCount=" +
+        L"-noLauncher -useBE=0 -skipIntro -noSplash -enableHT -exThreads=7 -hugePages -cpuCount=" +
         std::to_wstring(logical_cpus) + L" -connect=127.0.0.1 -port=" + port_str +
         L" " + mod_arg;
 
@@ -373,7 +373,7 @@ bool ProcessManager::launch_single_client(
     const auto plan = compute_affinity_plan(si.dwNumberOfProcessors, cfg.pod.pin_client_to_ccx0 != 0);
     const std::wstring mod_arg = build_mod_param(cfg, mod_dir);
     const std::wstring cli_args =
-        L"-noLauncher -useBE=0 -skipIntro -noSplash -enableHT -cpuCount=" +
+        L"-noLauncher -useBE=0 -skipIntro -noSplash -enableHT -exThreads=7 -hugePages -cpuCount=" +
         std::to_wstring(logical_cpus) + L" " + mod_arg;
 
     return spawn_managed_process("Arma3ClientSP", client_exe.wstring(), cli_args,

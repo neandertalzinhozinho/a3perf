@@ -146,7 +146,7 @@ void OverlayUI::render_imgui() {
 
     ImGui::SetNextWindowSize(ImVec2(640.0f, 520.0f), ImGuiCond_FirstUseEver);
     bool open = true;
-    if (!ImGui::Begin("A3PERF v0.9.2  //  CPU UNLOCKER & RV4 ENGINE BRIDGE  [F9]", &open, ImGuiWindowFlags_NoCollapse)) {
+    if (!ImGui::Begin("A3PERF v0.9.3  //  CPU UNLOCKER & RV4 ENGINE BRIDGE  [F9]", &open, ImGuiWindowFlags_NoCollapse)) {
         ImGui::End();
         if (!open) set_visible(false);
         return;
@@ -263,12 +263,20 @@ void OverlayUI::render_imgui() {
             {
                 ImGui::TextColored(kGreenBright, "RV4 CPU UNLOCKER & ENGINE BRIDGE");
                 ImGui::Separator();
-                ImGui::TextColored(rv4_live.jobmgr_workers_added > 0 ? kGreenBright : kAmber,
-                    "GJobManager enfWorkShort: %u/16 Workers (%u -> %u, +%u desbloqueados | Ctx %u/20)",
-                    rv4_live.jobmgr_workers_active, rv4_live.jobmgr_workers_initial,
-                    rv4_live.jobmgr_workers_active, rv4_live.jobmgr_workers_added,
-                    rv4_live.jobmgr_contexts_active);
-                ImGui::Text("uSens: %.2f ms  |  SQF: %.2f ms (Sched %.2f / Unsched %.2f)  |  Async RPT: %u/f",
+                const uint32_t desired_w = (cpu_local.logical_count > 2u)
+                    ? std::min<uint32_t>(cpu_local.logical_count - 1u, 15u) : 5u;
+                const bool unlocked_12t = (rv4_live.jobmgr_workers_active >= desired_w);
+                if (unlocked_12t) {
+                    ImGui::TextColored(kGreenBright,
+                        "CPU 100%% DESTRAVADA: %u/%u enfWorkShort Nativos (%uT + 24 Micro-Chunks | Ctx %u/20)",
+                        rv4_live.jobmgr_workers_active, desired_w, cpu_local.logical_count,
+                        rv4_live.jobmgr_contexts_active);
+                } else {
+                    ImGui::TextColored(kAmber,
+                        "MODO 6N (%u/%u Workers) -> Clique em 'Relancar 12T' no Launcher para ativar %u Workers Nativos!",
+                        rv4_live.jobmgr_workers_active, desired_w, desired_w);
+                }
+                ImGui::Text("uSens: %.2f ms  |  SQF+FSM: %.2f ms (Sched %.2f / Unsched %.2f)  |  Async RPT: %u/f",
                             rv4_live.usens_wall_ms, rv4_live.sqf_ms_per_frame,
                             rv4_live.sqf_sched_ms_per_frame, rv4_live.sqf_unsched_ms_per_frame,
                             rv4_live.rpt_async_writes);
@@ -307,9 +315,11 @@ void OverlayUI::render_imgui() {
             {
                 ImGui::TextColored(kGreenBright, "CPU UNLOCKER & ESCALONAMENTO");
                 ImGui::Separator();
-                ImGui::TextColored(rv4_live.jobmgr_workers_added > 0 ? kGreenBright : kMuted,
-                    "RV4 GJobManager: %u/16 enfWorkShort Workers (+%u desbloqueados)  |  Work-Stealing 24 chunks: %s",
-                    rv4_live.jobmgr_workers_active, rv4_live.jobmgr_workers_added,
+                const uint32_t desired_w = (cpu_local.logical_count > 2u)
+                    ? std::min<uint32_t>(cpu_local.logical_count - 1u, 15u) : 5u;
+                ImGui::TextColored((rv4_live.jobmgr_workers_active >= desired_w) ? kGreenBright : kAmber,
+                    "RV4 GJobManager: %u/%u enfWorkShort Nativos  |  Work-Stealing 24 chunks: %s",
+                    rv4_live.jobmgr_workers_active, desired_w,
                     cfg_local.pod.work_stealing_chunks_enabled ? "ON" : "OFF");
                 bool ws_on = cfg_local.pod.work_stealing_chunks_enabled != 0;
                 if (ImGui::Checkbox("Work-Stealing Fino 24 Micro-Chunks em cSim (+0x400150)", &ws_on)) {

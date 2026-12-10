@@ -307,9 +307,11 @@ void AdaptiveRv4Controller::update_frame_budget(
         }
     }
 
-    // 3. v0.5.1 No-Gain Rollback detector: if cutting aggressively for 5s yielded < 1.0ms gain,
-    //    the bottleneck is SQF/AI rather than rendering -> restore visual quality cleanly!
-    const bool cutting_aggressively = (adaptive_obj_dist_m_ < max_obj * 0.80f) || (active_sim_stride_ >= 2);
+    // 3. Visual No-Gain Rollback detector (ONLY when visual culling is enabled!):
+    //    If shrinking draw distance aggressively for 5s yielded < 1.0ms gain, rendering is not the bottleneck ->
+    //    restore visual draw distance cleanly, while NEVER disabling entity simulation LOD when culling is OFF!
+    const bool cutting_aggressively = (cfg.engine_culling_enabled != 0) &&
+        ((adaptive_obj_dist_m_ < max_obj * 0.80f) || (active_sim_stride_ >= 2));
     if (cutting_aggressively) {
         if (!cut_eval_active_) {
             cut_eval_active_ = true;

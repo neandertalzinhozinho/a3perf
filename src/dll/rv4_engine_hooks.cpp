@@ -640,11 +640,35 @@ bool __fastcall hooked_sqf_vm_execute(void* a1, void* a2, uint32_t a3, void* a4,
     return g_orig_sqf_vm_execute(a1, a2, a3, a4, a5);
 }
 
-// v0.9.0-probe: 6 ultra-light lock-free QPC phase probes (< 0.003 ms/frame total, zero SEH, zero mutex)
-void __fastcall hooked_probe_sim_scripts(void* world, float dt, float dt2) {
+// v0.9.3: Master World::SimulateScripts (+0x13D4EF0) Native Budget Controller + QPC Probe.
+// IDA Pro 9.3 proved parameter `budget_sec` (a3 / xmm2) governs RV4's unified priority-aged scheduler
+// (sub_141380F00) across ALL 3 scheduled pools together: SQS (Type 1), SQF spawn/execVM (Type 2),
+// AND AI FSMs (Type 3: danger.fsm, SCAI, FRAI, combat FSMs) — with zero starvation or diag_tickTime rebound!
+void __fastcall hooked_probe_sim_scripts(void* world, float dt, float budget_sec) {
+    float eff_budget = budget_sec;
+    if (!g_bench_bypass.load(std::memory_order_relaxed) &&
+        std::isfinite(budget_sec) && budget_sec > 0.0004f) {
+        const SharedConfigPod cfg = read_cfg_lockfree();
+        if (cfg.enabled != 0 && cfg.sqf_sched_limiter_enabled != 0) {
+            const float target_ms = (cfg.target_fps >= 20.0f) ? (1000.0f / cfg.target_fps) : 16.67f;
+            const float avg_ms = g_last_avg_frame_ms.load(std::memory_order_relaxed);
+            if (avg_ms > target_ms * 1.03f) {
+                const float cfg_ms = std::clamp(cfg.sqf_sched_budget_ms, 0.5f, 6.0f);
+                // Scale proportionally under heavy frame deficit down to [0.75ms .. cfg_ms]
+                const float overload = std::clamp((avg_ms - target_ms) / target_ms, 0.0f, 1.0f);
+                const float min_ms = std::max(0.75f, cfg_ms * 0.45f);
+                const float dyn_ms = cfg_ms - (cfg_ms - min_ms) * overload;
+                const float cap_sec = dyn_ms * 0.001f;
+                if (eff_budget > cap_sec) {
+                    eff_budget = cap_sec;
+                    g_acc_sqf_sched_clamps.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        }
+    }
     LARGE_INTEGER t0{}, t1{};
     QueryPerformanceCounter(&t0);
-    g_orig_sim_scripts(world, dt, dt2);
+    g_orig_sim_scripts(world, dt, eff_budget);
     QueryPerformanceCounter(&t1);
     if (t1.QuadPart > t0.QuadPart) {
         g_acc_probe_scripts.fetch_add(static_cast<uint64_t>(t1.QuadPart - t0.QuadPart), std::memory_order_relaxed);
@@ -1402,8 +1426,8 @@ void __fastcall hooked_update_entities(void* world, void* focus_entity, float de
     }
 
     // Fast path: when cruising at target FPS (stride == 1) without bombardment burst,
-    // OR when No-Gain Rollback is active (bottleneck is SQF/AI), execute 100% native with zero wrapper overhead.
-    if (g_adaptive.is_no_gain_rollback() || (g_adaptive.active_sim_stride() <= 1 && !has_bombardment_burst)) {
+    // execute 100% native with zero wrapper overhead. Never oscillate off on visual No-Gain Rollback!
+    if (g_adaptive.active_sim_stride() <= 1 && !has_bombardment_burst) {
         g_acc_entities_updated.fetch_add(total_entities, std::memory_order_relaxed);
         g_orig_update_entities(world, focus_entity, delta_t);
         return;

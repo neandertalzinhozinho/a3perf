@@ -15,8 +15,12 @@
 #include <imgui_impl_dx11.h>
 #include <imgui_impl_win32.h>
 
+#include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(
@@ -149,6 +153,91 @@ std::filesystem::path get_exe_dir() {
     return std::filesystem::path(buf).parent_path();
 }
 
+bool set_or_insert_launcher_setting(std::string& xml, const std::string& name, const std::string& val) {
+    const std::string tag = "<setting name=\"" + name + "\"";
+    const size_t pos = xml.find(tag);
+    if (pos != std::string::npos) {
+        const size_t end_set = xml.find("</setting>", pos);
+        if (end_set == std::string::npos) return false;
+        const size_t v_open = xml.find("<value>", pos);
+        const size_t v_empty = xml.find("<value", pos);
+        if (v_open != std::string::npos && v_open < end_set) {
+            const size_t v_close = xml.find("</value>", v_open);
+            if (v_close != std::string::npos && v_close < end_set) {
+                const std::string cur = xml.substr(v_open + 7, v_close - (v_open + 7));
+                if (cur == val) return false;
+                xml.replace(v_open + 7, v_close - (v_open + 7), val);
+                return true;
+            }
+        } else if (v_empty != std::string::npos && v_empty < end_set) {
+            const size_t gt = xml.find("/>", v_empty);
+            if (gt != std::string::npos && gt < end_set) {
+                xml.replace(v_empty, (gt + 2) - v_empty, "<value>" + val + "</value>");
+                return true;
+            }
+        }
+        return false;
+    }
+
+    const std::string sec = "<Launcher.Properties.Settings>";
+    const size_t sec_pos = xml.find(sec);
+    if (sec_pos == std::string::npos) return false;
+    const std::string block =
+        "\r\n            <setting name=\"" + name + "\" serializeAs=\"String\">\r\n"
+        "                <value>" + val + "</value>\r\n"
+        "            </setting>";
+    xml.insert(sec_pos + sec.size(), block);
+    return true;
+}
+
+void sync_official_arma3_launcher_multicore() {
+    const wchar_t* local_app = _wgetenv(L"LOCALAPPDATA");
+    if (!local_app) return;
+    const std::filesystem::path bi_dir = std::filesystem::path(local_app) / "Bohemia_Interactive";
+    std::error_code ec;
+    if (!std::filesystem::exists(bi_dir, ec)) return;
+
+    SYSTEM_INFO si{};
+    GetSystemInfo(&si);
+    const uint32_t logical_cpus = std::clamp<uint32_t>(
+        (si.dwNumberOfProcessors > 0) ? si.dwNumberOfProcessors : 6u, 2u, 16u);
+    const std::string cpu_str = std::to_string(logical_cpus);
+
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(bi_dir, ec)) {
+        if (ec || !entry.is_regular_file(ec)) continue;
+        if (entry.path().filename() != L"user.config") continue;
+        const std::wstring full_w = entry.path().wstring();
+        if (full_w.find(L"arma3launcher.exe") == std::wstring::npos) continue;
+
+        std::ifstream in(entry.path(), std::ios::binary);
+        if (!in.is_open()) continue;
+        std::string xml((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        in.close();
+        if (xml.find("<Launcher.Properties.Settings>") == std::string::npos) continue;
+
+        bool dirty = false;
+        dirty |= set_or_insert_launcher_setting(xml, "EnableHT", "True");
+        dirty |= set_or_insert_launcher_setting(xml, "CPUCount", "True");
+        dirty |= set_or_insert_launcher_setting(xml, "CPUCountValue", cpu_str);
+        dirty |= set_or_insert_launcher_setting(xml, "ExThreads", "True");
+        dirty |= set_or_insert_launcher_setting(xml, "ExThreadsValue", "7");
+        dirty |= set_or_insert_launcher_setting(xml, "HugePages", "True");
+        dirty |= set_or_insert_launcher_setting(xml, "UseBattleEye", "False");
+
+        if (dirty) {
+            std::ofstream out(entry.path(), std::ios::binary | std::ios::trunc);
+            if (out.is_open()) {
+                out.write(xml.data(), static_cast<std::streamsize>(xml.size()));
+                out.close();
+                a3perf::Logger::instance().info(
+                    "LauncherSync",
+                    "Arma 3 Official Launcher user.config sincronizado (-enableHT -cpuCount=" +
+                    cpu_str + " -exThreads=7 -hugePages -useBE=0)");
+            }
+        }
+    }
+}
+
 } // namespace
 
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
@@ -164,7 +253,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
 
     const auto exe_dir = get_exe_dir();
     a3perf::Logger::instance().init(exe_dir / "logs" / "a3perf_launcher.log", a3perf::LogLevel::Info);
-    a3perf::Logger::instance().info("Launcher", smoke_test ? "Starting in smoke-test mode" : "Starting A3Perf Launcher");
+    a3perf::Logger::instance().info("Launcher", smoke_test ? "Starting in smoke-test mode" : "Starting A3Perf Launcher v0.9.3");
+    if (!smoke_test) {
+        sync_official_arma3_launcher_multicore();
+    }
 
     WNDCLASSEXW wc{sizeof(wc), CS_CLASSDC, WndProc, 0L, 0L, hInstance,
                    nullptr, nullptr, nullptr, nullptr, L"A3PerfLauncherClass", nullptr};
@@ -211,6 +303,16 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
             proc_mgr.launch_hcs_for_host_lan(cfg, mod_dir, runtime_dir);
         },
         [&](const a3perf::A3PerfConfig& cfg) {
+            sync_official_arma3_launcher_multicore();
+            const auto existing_pids = a3perf::Injector::find_processes_by_name(L"arma3_x64.exe");
+            for (uint32_t pid : existing_pids) {
+                HANDLE hp = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
+                if (hp) {
+                    TerminateProcess(hp, 0);
+                    WaitForSingleObject(hp, 3000);
+                    CloseHandle(hp);
+                }
+            }
             proc_mgr.launch_single_client(cfg, mod_dir);
         },
         [&]() {

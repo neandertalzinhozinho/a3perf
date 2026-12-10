@@ -80,13 +80,13 @@ struct SharedConfigPod {
     };
     EachFrameOverridePod eachframe_overrides[kMaxEachFrameHandlers]{};
 
-    // v0.9.0 / v0.9.2: Native RV4 CPU Unlocker (GJobManager 5->11 workers) & Optional uSens Budget
-    uint8_t usens_bridge_enabled = 0;       // OFF by default in v0.9.2 (pure CPU unlock first, no AI throttling)
+    // v0.9.0 / v0.9.3: Native RV4 CPU Unlocker (GJobManager 11 native workers) & uSens/AI Plan Budget
+    uint8_t usens_bridge_enabled = 1;       // ON in v0.9.3: caps sequential GWorld+0x2C88 AISubgroup::Think while feeding 11 workers
     uint8_t thread_affinity_tuning = 0;     // 0 = Windows native 12T scheduling + HIGH priority + 0.5ms timer
-    uint8_t jobmgr_unlock_enabled = 1;      // v0.9.2: Unlock GJobManager enfWorkShort pool (5 -> 11 workers on 12T!)
-    uint8_t work_stealing_chunks_enabled = 1; // v0.9.2: Split cSim into 24 fine-grained work-stealing micro-chunks
-    float usens_budget_ms = 2.0f;           // Optional uSens sensor cap when usens_bridge_enabled=1
-    float ai_plan_budget_ms = 1.5f;         // Optional GWorld+0x2C88 AI subgroup planning cap when usens_bridge_enabled=1
+    uint8_t jobmgr_unlock_enabled = 1;      // Unlock GJobManager enfWorkShort pool (11 workers on 12T!)
+    uint8_t work_stealing_chunks_enabled = 1; // Split cSim into 24 fine-grained work-stealing micro-chunks
+    float usens_budget_ms = 3.5f;           // Parallel uSens budget across 11 workers when below target_fps
+    float ai_plan_budget_ms = 1.4f;         // Sequential Thread 0 GWorld+0x2C88 AI subgroup planning cap when below target_fps
 };
 
 struct A3PerfConfig {

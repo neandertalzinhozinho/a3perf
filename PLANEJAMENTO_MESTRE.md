@@ -7,14 +7,15 @@
 
 ---
 
-## 1. Objetivo Final do Projeto
+## 1. Objetivo Final Indiscutível do Projeto
 
-Alcançar **60 FPS estáveis (`<= 16,67 ms/frame`, `p95 <= 22 ms`)** em missões pesadas com **45–60+ mods** (ex.: `[AAL]`, `CBA_A3`, `RHS`, `SCAI`, `FRAI`, `babe_ai`, `JSRS`, `Blastcore`, `100–170 IAs`), cumprindo **4 requisitos inegociáveis**:
+> **PRINCÍPIO INEGOCIÁVEL:** **REMOVER A LIMITAÇÃO DE USO DE CPU DO ARMA 3 E DISTRIBUIR O PROCESSAMENTO DA THREAD PRINCIPAL ENTRE TODOS OS NÚCLEOS/THREADS DA CPU (`6C/12T` — USAR TODO O PODER REAL DO PROCESSADOR NO JOGO).**  
+> Limitar/cortar recursos (culling, caps de orçamento) é **apenas apoio secundário** — o objetivo central é **paralelização real no motor RV4 e distribuição verdadeira entre os 12 threads** para alcançar **60 FPS estáveis (`<= 16,67 ms/frame`, `p95 <= 22 ms`)** em missões pesadas com **45–60+ mods** (`100–170+ IAs`), cumprindo **4 requisitos obrigatórios**:
 
-1. **Universalidade total:** funcionar em **qualquer modo de jogo** (Singleplayer, Editor 3DEN, Campanha, Host LAN) e com **qualquer modpack**, sem edição manual de lista de mods nem alteração de arquivos originais do Arma 3.
-2. **Estabilidade zero-crash:** toda engenharia reversa validada por assinatura de 16 bytes + proteção SEH + CTest real contra `Arma3_x64.exe`.
-3. **Sem regressão visual à toa:** `No-Gain Rollback` automático quando o gargalo for SQF/IA (e não renderização).
-4. **Progresso orientado a evidência real:** cada versão medida em campo com **Benchmark A/B (`15s OFF → 15s ON`)**, telemetria CSV e auditoria de logs/processos antes de planejar o passo seguinte.
+1. **Usar todo o poder da CPU (6 núcleos / 12 threads):** quebrar a limitação do `GJobManager` (5 workers fixos / 6 chunks estáticos gigantes) e distribuir simulação/sensores/IA pelos núcleos ociosos do Ryzen 5 4600G — seja via **Bridge Multithread Nativa no motor RV4** (expansão de workers + work-stealing + paralelização de loops sequenciais de `World::UpdateSensors`) e/ou **Multi-Core HCs automáticos no CCX1**.
+2. **Universalidade total:** funcionar em **qualquer modo de jogo** (Singleplayer, Editor 3DEN, Campanha, Host LAN) e com **qualquer modpack**, sem edição manual de lista de mods nem alteração de arquivos originais do Arma 3.
+3. **Estabilidade zero-crash:** toda engenharia reversa validada por assinatura de 16 bytes + proteção SEH + CTest real contra `Arma3_x64.exe`.
+4. **Progresso orientado a evidência real:** cada versão medida em campo com **Benchmark A/B (`15s OFF → 15s ON`)** e sonda `[FrameBudget]`. Se uma mudança der regressão, sai fora imediatamente.
 
 ---
 

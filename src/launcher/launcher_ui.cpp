@@ -17,6 +17,19 @@
 namespace a3perf {
 
 namespace {
+constexpr ImVec4 kGreenBright = ImVec4(0.10f, 0.90f, 0.44f, 1.00f);
+constexpr ImVec4 kGreenMid    = ImVec4(0.08f, 0.64f, 0.31f, 1.00f);
+constexpr ImVec4 kGreenSoft   = ImVec4(0.35f, 0.88f, 0.56f, 1.00f);
+constexpr ImVec4 kAmber       = ImVec4(0.95f, 0.74f, 0.18f, 1.00f);
+constexpr ImVec4 kRed         = ImVec4(0.95f, 0.28f, 0.26f, 1.00f);
+constexpr ImVec4 kMuted       = ImVec4(0.52f, 0.62f, 0.56f, 1.00f);
+
+ImVec4 usage_color(float pct) noexcept {
+    if (pct >= 90.0f) return kRed;
+    if (pct >= 75.0f) return kAmber;
+    return kGreenBright;
+}
+
 void copy_to_buf(const std::string& src, char* dst, size_t cap) {
     if (cap == 0) return;
     std::strncpy(dst, src.c_str(), cap - 1);
@@ -40,7 +53,6 @@ void LauncherUI::init(const std::filesystem::path& config_path, const std::wstri
     config_path_ = config_path;
     if (!config_.load_from_file(config_path_)) {
         config_ = A3PerfConfig::from_preset(PresetId::Balanced);
-        // Auto-detect @CBA_A3 if present in Arma 3 Workshop
         const auto cba = std::filesystem::path(config_.arma3_path) / "!Workshop" / "@CBA_A3";
         if (std::filesystem::exists(cba)) {
             config_.extra_mods = cba.string();
@@ -84,7 +96,6 @@ void LauncherUI::tick() {
     if (ipc_.is_open()) {
         ipc_.touch_launcher_heartbeat(GetCurrentProcessId());
 
-        // Pull config updates made inside the in-game ImGui Overlay
         SharedConfigPod incoming{};
         if (ipc_.read_config(incoming, last_cfg_seq_)) {
             config_.pod = incoming;
@@ -93,7 +104,6 @@ void LauncherUI::tick() {
 
         ipc_.read_telemetry(client_ft_, client_cpu_, last_tel_seq_);
 
-        // v0.6.0 Auto-Clone: sync live Arma 3 -mod=... list captured by injected DLL
         std::string cap_dir, cap_mods;
         uint32_t cap_cnt = 0;
         if (ipc_.read_client_env(cap_dir, cap_mods, cap_cnt, last_env_seq_)) {
@@ -113,10 +123,8 @@ void LauncherUI::tick() {
             }
             if (updated) {
                 config_.save_to_file(config_path_);
-                char bmsg[192];
-                std::snprintf(bmsg, sizeof(bmsg),
-                              "Auto-Clone: %u mod(s) capturados do Arma 3! Prontos para Multi-Core HC (1-Clique).",
-                              cloned_mod_count_);
+                char bmsg[160];
+                std::snprintf(bmsg, sizeof(bmsg), "Auto-Clone: %u mods capturados do Arma 3.", cloned_mod_count_);
                 status_banner_ = bmsg;
             }
         }
@@ -127,7 +135,6 @@ void LauncherUI::tick() {
         cpu_telemetry_.sample(local_cpu_);
     }
 
-    // Auto-detect running arma3_x64.exe (launched from Steam/Arma3 Launcher with any mod preset!)
     if (now - last_auto_inject_ms_ >= 1500) {
         last_auto_inject_ms_ = now;
         const auto pids = Injector::find_processes_by_name(L"arma3_x64.exe");
@@ -156,26 +163,32 @@ void LauncherUI::render() {
 
     const bool client_online = ipc_.is_client_alive(3000);
     const bool session_running = callbacks_.is_session_running ? callbacks_.is_session_running() : false;
+    bool changed = false;
 
-    // Header
-    ImGui::TextColored(ImVec4(0.95f, 0.67f, 0.20f, 1.0f), "A3PERF v0.9.0 RV4 ENGINE BRIDGE (uSens & AI BUDGET)");
-    ImGui::SameLine(ImGui::GetWindowWidth() - 420.0f);
-    ImGui::TextColored(client_online ? ImVec4(0.30f, 0.90f, 0.45f, 1.0f) : ImVec4(0.75f, 0.75f, 0.75f, 1.0f),
-                       "Arma 3 DLL: %s", client_online ? "CONECTADA" : "Aguardando jogo");
-    ImGui::SameLine();
-    ImGui::Text(" | Mods: %u | %s", cloned_mod_count_, preset_to_string(static_cast<PresetId>(config_.pod.preset)));
-    ImGui::Separator();
-
-    // Primary Action Strip: External DLL Injector (works with ANY Arma 3 Launcher mod preset!)
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14f, 0.46f, 0.72f, 1.0f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.20f, 0.58f, 0.88f, 1.0f));
-    char inject_lbl[96];
-    if (detected_arma_pid_ != 0) {
-        std::snprintf(inject_lbl, sizeof(inject_lbl), "Injetar no Arma 3 Aberto (PID %u)", detected_arma_pid_);
-    } else {
-        std::snprintf(inject_lbl, sizeof(inject_lbl), "Injetar no Arma 3 Aberto (Aguardando...)");
+    // Header Bar
+    ImGui::BeginChild("LauncherHeader", ImVec2(0.0f, 44.0f), true, ImGuiWindowFlags_NoScrollbar);
+    {
+        ImGui::TextColored(kGreenBright, "A3PERF");
+        ImGui::SameLine();
+        ImGui::TextColored(kMuted, "v0.9.1  //  MULTI-CORE CPU & RV4 BRIDGE");
+        ImGui::SameLine(ImGui::GetContentRegionAvail().x - 280.0f);
+        ImGui::TextColored(client_online ? kGreenBright : kMuted,
+                           "[%s]", client_online ? "DLL CONECTADA" : "AGUARDANDO ARMA 3");
+        ImGui::SameLine();
+        ImGui::TextColored(kMuted, " | Mods: %u", cloned_mod_count_);
     }
-    if (ImGui::Button(inject_lbl, ImVec2(310.0f, 36.0f))) {
+    ImGui::EndChild();
+
+    // Primary Action Strip
+    ImGui::PushStyleColor(ImGuiCol_Button, kGreenMid);
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, kGreenBright);
+    char inject_lbl[80];
+    if (detected_arma_pid_ != 0) {
+        std::snprintf(inject_lbl, sizeof(inject_lbl), "Injetar no Arma 3 (PID %u)", detected_arma_pid_);
+    } else {
+        std::snprintf(inject_lbl, sizeof(inject_lbl), "Injetar no Arma 3");
+    }
+    if (ImGui::Button(inject_lbl, ImVec2(220.0f, 32.0f))) {
         save_and_publish();
         if (callbacks_.on_inject_running) {
             status_banner_ = callbacks_.on_inject_running(config_);
@@ -184,313 +197,322 @@ void LauncherUI::render() {
     ImGui::PopStyleColor(2);
 
     ImGui::SameLine();
-    ImGui::Checkbox("Auto-Injetar ao abrir Arma 3", &auto_inject_enabled_);
+    ImGui::Checkbox("Auto-Injetar", &auto_inject_enabled_);
 
-    ImGui::SameLine();
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.16f, 0.48f, 0.24f, 1.0f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.22f, 0.62f, 0.32f, 1.0f));
-    if (ImGui::Button("Conectar HCs no Host LAN", ImVec2(200.0f, 36.0f))) {
+    ImGui::SameLine(0.0f, 18.0f);
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.07f, 0.34f, 0.18f, 1.0f));
+    if (ImGui::Button("Conectar HCs (CCX1)", ImVec2(175.0f, 32.0f))) {
         save_and_publish();
         if (callbacks_.on_launch_multicore) {
             callbacks_.on_launch_multicore(config_);
-            status_banner_ = "HCs conectados no seu Host LAN (127.0.0.1) no CCX1 (T8-T11) com seus mods clonados!";
+            status_banner_ = "HCs conectados no Host LAN (127.0.0.1) no CCX1.";
         }
     }
-    ImGui::PopStyleColor(2);
+    ImGui::PopStyleColor();
 
     ImGui::SameLine();
     ImGui::BeginDisabled(!session_running);
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.58f, 0.18f, 0.18f, 1.0f));
-    if (ImGui::Button("Parar HCs", ImVec2(100.0f, 36.0f))) {
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.48f, 0.12f, 0.12f, 1.0f));
+    if (ImGui::Button("Parar HCs", ImVec2(95.0f, 32.0f))) {
         if (callbacks_.on_stop_session) {
             callbacks_.on_stop_session();
-            status_banner_ = "Sessao local encerrada com seguranca.";
+            status_banner_ = "HCs encerrados com seguranca.";
         }
     }
     ImGui::PopStyleColor();
     ImGui::EndDisabled();
-
-    if (callbacks_.session_status_text) {
-        const std::string st = callbacks_.session_status_text();
-        if (!st.empty()) {
-            ImGui::TextColored(ImVec4(0.55f, 0.85f, 1.0f, 1.0f), "Status: %s", st.c_str());
-        } else {
-            ImGui::TextDisabled("Status: %s", status_banner_.c_str());
-        }
-    } else {
-        ImGui::TextDisabled("Status: %s", status_banner_.c_str());
-    }
-    ImGui::Separator();
-
-    bool changed = false;
-
-    // Presets
-    ImGui::Text("Presets Rapidos:");
-    ImGui::SameLine();
-    const struct { const char* label; PresetId id; } presets[] = {
-        {"Max FPS", PresetId::MaxFps},
-        {"Balanceado", PresetId::Balanced},
-        {"Fidelidade", PresetId::Fidelity},
-        {"Multi-Core HC", PresetId::MultiCoreHC},
-    };
-    for (int i = 0; i < 4; ++i) {
-        if (i > 0) ImGui::SameLine();
-        const bool active = (config_.pod.preset == static_cast<uint8_t>(presets[i].id));
-        if (active) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.85f, 0.56f, 0.14f, 1.0f));
-        if (ImGui::Button(presets[i].label, ImVec2(120.0f, 26.0f))) {
-            config_.apply_preset(presets[i].id);
-            changed = true;
-        }
-        if (active) ImGui::PopStyleColor();
-    }
 
     ImGui::SameLine();
     const auto b_phase = static_cast<BenchmarkPhase>(client_ft_.benchmark_phase);
     const bool b_running = client_online &&
         (b_phase == BenchmarkPhase::BaselineOff || b_phase == BenchmarkPhase::ActiveOn);
     ImGui::BeginDisabled(!client_online || b_running);
-    if (ImGui::Button("Benchmark A/B (30s)", ImVec2(165.0f, 26.0f))) {
+    if (ImGui::Button("Benchmark A/B (30s)", ImVec2(160.0f, 32.0f))) {
         config_.pod.benchmark_request_id += 1u;
         if (config_.pod.benchmark_request_id == 0u) config_.pod.benchmark_request_id = 1u;
         changed = true;
-        status_banner_ = "Benchmark A/B (15s OFF -> 15s ON) disparado no Arma 3!";
+        status_banner_ = "Benchmark A/B disparado no Arma 3.";
     }
     ImGui::EndDisabled();
 
-    if (b_running) {
-        ImGui::TextColored(ImVec4(1.0f, 0.80f, 0.25f, 1.0f),
-            "Benchmark A/B ativo no jogo: %s (%.1fs restantes)",
-            (b_phase == BenchmarkPhase::BaselineOff) ? "Fase 1/2 STOCK OFF" : "Fase 2/2 A3PERF ON",
-            client_ft_.bench_phase_remaining_s);
-    } else if (client_online && b_phase == BenchmarkPhase::Completed && client_ft_.bench_off_avg_fps > 0.1f) {
-        const float d_fps = client_ft_.bench_on_avg_fps - client_ft_.bench_off_avg_fps;
-        const float d_pct = (d_fps / client_ft_.bench_off_avg_fps) * 100.0f;
-        ImGui::TextColored(ImVec4(0.35f, 0.95f, 0.50f, 1.0f),
-            "Resultado A/B: OFF=%.1f FPS (p95 %.1fms) -> ON=%.1f FPS (p95 %.1fms) | Ganho: %+.1f FPS (%+.1f%%)",
-            client_ft_.bench_off_avg_fps, client_ft_.bench_off_p95_ms,
-            client_ft_.bench_on_avg_fps, client_ft_.bench_on_p95_ms,
-            d_fps, d_pct);
-    }
-    ImGui::Separator();
+    // Compact Status Line
+    const std::string sess_txt = callbacks_.session_status_text ? callbacks_.session_status_text() : "";
+    ImGui::TextColored(kMuted, "%s", !sess_txt.empty() ? sess_txt.c_str() : status_banner_.c_str());
 
     if (ImGui::BeginTabBar("LauncherTabs")) {
-        if (ImGui::BeginTabItem("Configuracoes & Hooks RV4")) {
-            bool master = config_.pod.enabled != 0;
-            if (ImGui::Checkbox("Ativar Otimizacao A3Perf", &master)) {
-                config_.pod.enabled = master ? 1 : 0;
-                changed = true;
-            }
-            ImGui::SameLine();
-            bool ccx1_iso = config_.pod.ccx1_isolate_secondary != 0;
-            if (ImGui::Checkbox("Isolar Secundarias no CCX1 (T6-T11)", &ccx1_iso)) {
-                config_.pod.ccx1_isolate_secondary = ccx1_iso ? 1 : 0;
-                config_.pod.preset = static_cast<uint8_t>(PresetId::Custom);
-                changed = true;
-            }
-            ImGui::SameLine();
-            bool pin_ccx0 = config_.pod.pin_client_to_ccx0 != 0;
-            if (ImGui::Checkbox("Fixar Cliente CCX0 (Modo HC)", &pin_ccx0)) {
-                config_.pod.pin_client_to_ccx0 = pin_ccx0 ? 1 : 0;
-                changed = true;
-            }
+        // ============================================================
+        // TAB 1: PAINEL (2-COLUMN EXECUTIVE DASHBOARD)
+        // ============================================================
+        if (ImGui::BeginTabItem("Painel")) {
+            ImGui::Columns(2, "DashCols", false);
 
-            if (ImGui::SliderFloat("FPS Alvo (60 FPS)", &config_.pod.target_fps, 30.0f, 120.0f, "%.0f FPS")) {
-                config_.pod.preset = static_cast<uint8_t>(PresetId::Custom);
-                changed = true;
-            }
+            // Left Column: Live KPIs + Frame Budget + Presets
+            ImGui::BeginChild("LivePerfCard", ImVec2(0.0f, 220.0f), true);
+            {
+                ImGui::TextColored(kGreenBright, "DESEMPENHO AO VIVO");
+                ImGui::Separator();
+                if (client_online) {
+                    const ImVec4 fps_col = (client_ft_.fps >= config_.pod.target_fps * 0.92f)
+                        ? kGreenBright : ((client_ft_.fps >= 40.0f) ? kAmber : kRed);
+                    ImGui::TextColored(fps_col, "FPS: %.1f", client_ft_.fps);
+                    ImGui::SameLine(0.0f, 16.0f);
+                    ImGui::Text("Avg: %.1f ms  |  p95: %.1f ms  |  RV4 [0x%02X]",
+                                client_ft_.avg_frame_time_ms, client_ft_.p95_frame_time_ms,
+                                static_cast<unsigned>(client_ft_.rv4_hooks_active));
 
-            ImGui::SeparatorText("Hooks Nativos RV4 v0.6 (Culling Visual, LOD & SQF Scheduler)");
-            bool sqf_lim = config_.pod.sqf_sched_limiter_enabled != 0;
-            if (ImGui::Checkbox("Limitador de Budget do Scheduler SQF (+0x373E20, reduz stutters spawn)", &sqf_lim)) {
-                config_.pod.sqf_sched_limiter_enabled = sqf_lim ? 1 : 0;
-                config_.pod.preset = static_cast<uint8_t>(PresetId::Custom);
-                changed = true;
-            }
-            if (ImGui::SliderFloat("Budget Maximo SQF Scheduled (ms/frame)", &config_.pod.sqf_sched_budget_ms, 0.5f, 6.0f, "%.1f ms")) {
-                config_.pod.preset = static_cast<uint8_t>(PresetId::Custom);
-                changed = true;
-            }
-            bool vhc_on = config_.pod.virtual_hc_enabled != 0;
-            if (ImGui::Checkbox("Virtual HC Embutido em cSim::DoWork (+0x1388740 - 100% Universal)", &vhc_on)) {
-                config_.pod.virtual_hc_enabled = vhc_on ? 1 : 0;
-                config_.pod.preset = static_cast<uint8_t>(PresetId::Custom);
-                changed = true;
-            }
-            ImGui::SameLine();
-            bool rpt_on = config_.pod.async_rpt_enabled != 0;
-            if (ImGui::Checkbox("Offload Assincrono .rpt (CCX1)", &rpt_on)) {
-                config_.pod.async_rpt_enabled = rpt_on ? 1 : 0;
-                config_.pod.preset = static_cast<uint8_t>(PresetId::Custom);
-                changed = true;
-            }
-            if (ImGui::SliderFloat("Raio Full-Rate Virtual HC (m)", &config_.pod.virtual_hc_near_dist_m, 80.0f, 1000.0f, "%.0f m")) {
-                config_.pod.preset = static_cast<uint8_t>(PresetId::Custom);
-                changed = true;
-            }
-            bool eng_cull = config_.pod.engine_culling_enabled != 0;
-            if (ImGui::Checkbox("Culling Visual de Celulas (mantem 100% simulado)", &eng_cull)) {
-                config_.pod.engine_culling_enabled = eng_cull ? 1 : 0;
-                config_.pod.preset = static_cast<uint8_t>(PresetId::Custom);
-                changed = true;
-            }
-            ImGui::SameLine();
-            bool shd_cull = config_.pod.engine_shadow_cull_enabled != 0;
-            if (ImGui::Checkbox("Culling de Sombras Distantes", &shd_cull)) {
-                config_.pod.engine_shadow_cull_enabled = shd_cull ? 1 : 0;
-                config_.pod.preset = static_cast<uint8_t>(PresetId::Custom);
-                changed = true;
-            }
-            bool sim_lod = config_.pod.engine_sim_lod_enabled != 0;
-            if (ImGui::Checkbox("LOD Adaptativo de Entidades & Escudo Anti-Bombardeio", &sim_lod)) {
-                config_.pod.engine_sim_lod_enabled = sim_lod ? 1 : 0;
-                config_.pod.preset = static_cast<uint8_t>(PresetId::Custom);
-                changed = true;
-            }
-            if (ImGui::SliderFloat("Raio Seguro Minimo Visual (m)", &config_.pod.culling_min_safe_dist_m, 80.0f, 500.0f, "%.0f m")) {
-                config_.pod.preset = static_cast<uint8_t>(PresetId::Custom);
-                changed = true;
-            }
-            if (ImGui::SliderFloat("Distancia Maxima de Objetos (m)", &config_.pod.culling_max_dist_m, 450.0f, 3000.0f, "%.0f m")) {
-                config_.pod.preset = static_cast<uint8_t>(PresetId::Custom);
-                changed = true;
-            }
-            if (ImGui::SliderFloat("Distancia Maxima de Sombras (m)", &config_.pod.engine_shadow_max_dist_m, 80.0f, 450.0f, "%.0f m")) {
-                config_.pod.preset = static_cast<uint8_t>(PresetId::Custom);
-                changed = true;
-            }
-            if (ImGui::SliderFloat("Raio Full-Rate 1/1 Sim/Audio (m)", &config_.pod.engine_near_full_sim_dist_m, 80.0f, 600.0f, "%.0f m")) {
-                config_.pod.preset = static_cast<uint8_t>(PresetId::Custom);
-                changed = true;
-            }
-
-            ImGui::SeparatorText("Headless Clients Locais (Ryzen 5 4600G CCX1: Threads 6-11)");
-            int hc_cnt = static_cast<int>(config_.pod.hc_count);
-            if (ImGui::SliderInt("Numero de HCs Locais", &hc_cnt, 0, 2)) {
-                config_.pod.hc_count = static_cast<uint32_t>(hc_cnt);
-                changed = true;
-            }
-            if (ImGui::SliderFloat("Intervalo Rebalanceamento HC (s)", &config_.pod.hc_rebalance_interval_sec, 2.0f, 20.0f, "%.1f s")) {
-                changed = true;
-            }
-            if (ImGui::SliderFloat("FPS Minimo HC (gatilho de migracao)", &config_.pod.hc_min_fps_threshold, 15.0f, 45.0f, "%.0f FPS")) {
-                changed = true;
-            }
-            ImGui::EndTabItem();
-        }
-
-        if (ImGui::BeginTabItem("Telemetria 12 Threads & Cluster HC")) {
-            if (client_online) {
-                ImGui::Text("Jogo Ativo [%s] | FPS: %.1f | Frame Avg: %.2f ms (p95: %.2f ms) | Hooks RV4: 0x%X",
-                            role_to_string(client_ft_.role),
-                            client_ft_.fps, client_ft_.avg_frame_time_ms, client_ft_.p95_frame_time_ms,
-                            static_cast<unsigned>(client_ft_.rv4_hooks_active));
-                ImGui::Text("Celulas Render: %u (Culled: %u) | Entidades: %u (Throt: %u, Stride: %ux) | ObjCut: %.0fm%s",
-                            client_ft_.cells_rendered, client_ft_.cells_culled,
-                            client_ft_.entities_updated, client_ft_.entities_throttled,
-                            static_cast<unsigned>(client_ft_.active_sim_stride),
-                            client_ft_.adaptive_obj_dist_m,
-                            client_ft_.no_gain_rollback ? " [Rollback SQF]" : "");
-                ImGui::Text("SQF VM MainThread: %.2f ms (Sched: %.2f | Unsched: %.2f) | Pico: %.2f ms | Calls: %u | Clamps: %u",
-                            client_ft_.sqf_ms_per_frame,
-                            client_ft_.sqf_sched_ms_per_frame,
-                            client_ft_.sqf_unsched_ms_per_frame,
-                            client_ft_.sqf_peak_block_ms,
-                            client_ft_.sqf_calls_per_frame,
-                            client_ft_.sqf_sched_clamps_per_frame);
-                ImGui::Text("Virtual HC (cSim): Paralelo=%u | MainThread Deferred=%u (Throt=%u) | Async RPT=%u/f",
-                            client_ft_.vhc_parallel_sim,
-                            client_ft_.vhc_deferred_kept,
-                            client_ft_.vhc_deferred_throttled,
-                            client_ft_.rpt_async_writes);
-                if (client_ft_.frame_budget.probe_mask != 0) {
+                    ImGui::Spacing();
                     const auto& fb = client_ft_.frame_budget;
+                    const float total = std::max(1.0f, client_ft_.avg_frame_time_ms);
                     const float accounted = fb.scripts_ms + fb.job_wait_ms + fb.scene_draw_ms;
-                    const float other = (client_ft_.avg_frame_time_ms > accounted) ? (client_ft_.avg_frame_time_ms - accounted) : 0.0f;
-                    ImGui::TextColored(ImVec4(0.40f, 0.92f, 1.0f, 1.0f),
-                        "RV4 Budget: Scripts=%.2f | JobWait=%.2f (uSens=%.2fms run=%u skip=%u planClmp=%u) | Draw=%.2f | Other=%.2f",
-                        fb.scripts_ms, fb.job_wait_ms,
-                        client_ft_.usens_wall_ms, client_ft_.usens_units_run, client_ft_.usens_units_skipped, client_ft_.ai_plan_clamps,
-                        fb.scene_draw_ms, other);
-                }
-                if (client_ft_.eachframe_top_count > 0) {
-                    ImGui::SeparatorText("Top EachFrame Handlers (Thread 0)");
-                    for (uint32_t i = 0; i < client_ft_.eachframe_top_count && i < kMaxEachFrameHandlers; ++i) {
-                        const auto& e = client_ft_.eachframe_top[i];
-                        ImGui::Text("#%d | %.2fms (pk %.1f) | 1/%u | sk=%u/s%s | %s",
-                                    e.handler_id, e.avg_ms_per_frame, e.peak_ms,
-                                    static_cast<unsigned>(e.effective_divisor),
-                                    e.skipped_per_sec,
-                                    e.whitelisted ? " [WL]" : "",
-                                    e.source);
-                    }
-                }
-                if (client_ft_.sqf_offender_count > 0) {
-                    ImGui::SeparatorText("Top 5 SQF Offenders (Thread 0)");
-                    for (uint32_t i = 0; i < client_ft_.sqf_offender_count && i < kMaxSqfOffenders; ++i) {
-                        const auto& o = client_ft_.sqf_offenders[i];
-                        ImGui::Text("#%u [%-5s] %6.1f ms/s (pk %4.1fms, %3u/s)  %s",
-                                    i + 1, o.is_scheduled ? "SCHED" : "UNSCH",
-                                    o.total_ms_per_sec, o.peak_ms, o.calls_per_sec, o.label);
-                    }
-                }
-            } else {
-                ImGui::TextDisabled("Jogo offline - exibindo telemetria local da CPU.");
-            }
-            ImGui::Separator();
+                    const float other = std::max(0.0f, client_ft_.avg_frame_time_ms - accounted);
 
-            const CpuSnapshot& cpu = (local_cpu_.logical_count > 0) ? local_cpu_ : client_cpu_;
-            const uint32_t n = std::min(cpu.logical_count, kMaxLogicalCpus);
-            ImGui::Text("Uso Global da CPU: %.1f%% (%u threads logicos)", cpu.total_usage_pct, n);
+                    auto draw_bar = [&](const char* name, float ms, float warn_ms) {
+                        char lbl[64];
+                        std::snprintf(lbl, sizeof(lbl), "%-16s %5.2f ms", name, ms);
+                        ImGui::PushStyleColor(ImGuiCol_PlotHistogram, (ms >= warn_ms) ? kAmber : kGreenMid);
+                        ImGui::ProgressBar(std::clamp(ms / total, 0.0f, 1.0f), ImVec2(-1.0f, 18.0f), lbl);
+                        ImGui::PopStyleColor();
+                    };
+                    draw_bar("Scripts SQF", fb.scripts_ms, 6.0f);
+                    draw_bar("JobWait / uSens", fb.job_wait_ms, 5.0f);
+                    draw_bar("Scene Draw", fb.scene_draw_ms, 4.0f);
+                    draw_bar("Motor / IA", other, 10.0f);
 
-            ImGui::Columns(2, "CcxCols", true);
-            ImGui::TextColored(ImVec4(0.4f, 0.85f, 1.0f, 1.0f), "CCX0 (Threads 0-5: Cliente)");
-            for (uint32_t i = 0; i < std::min(6u, n); ++i) {
-                char buf[32];
-                std::snprintf(buf, sizeof(buf), "T%02u: %5.1f%%", i, cpu.core_usage_pct[i]);
-                ImGui::ProgressBar(cpu.core_usage_pct[i] / 100.0f, ImVec2(-1.0f, 18.0f), buf);
+                    ImGui::TextColored(kMuted, "uSens: %.2f ms (run=%u skip=%u) | Async RPT: %u/f",
+                                       client_ft_.usens_wall_ms, client_ft_.usens_units_run,
+                                       client_ft_.usens_units_skipped, client_ft_.rpt_async_writes);
+                } else {
+                    ImGui::TextDisabled("Abra o Arma 3 pela Steam (sem BattlEye) para ver a telemetria ao vivo.");
+                }
             }
+            ImGui::EndChild();
+
+            ImGui::BeginChild("PresetsCard", ImVec2(0.0f, 130.0f), true);
+            {
+                ImGui::TextColored(kGreenBright, "PRESETS RAPIDOS");
+                ImGui::Separator();
+                const struct { const char* label; PresetId id; } presets[] = {
+                    {"Max FPS", PresetId::MaxFps},
+                    {"Balanceado", PresetId::Balanced},
+                    {"Fidelidade", PresetId::Fidelity},
+                    {"Multi-Core HC", PresetId::MultiCoreHC},
+                };
+                for (int i = 0; i < 4; ++i) {
+                    if (i > 0 && i != 2) ImGui::SameLine();
+                    const bool active = (config_.pod.preset == static_cast<uint8_t>(presets[i].id));
+                    if (active) ImGui::PushStyleColor(ImGuiCol_Button, kGreenMid);
+                    if (ImGui::Button(presets[i].label, ImVec2(145.0f, 28.0f))) {
+                        config_.apply_preset(presets[i].id);
+                        changed = true;
+                    }
+                    if (active) ImGui::PopStyleColor();
+                }
+
+                if (b_running) {
+                    ImGui::TextColored(kAmber, "Benchmark A/B: %s (%.1fs)",
+                        (b_phase == BenchmarkPhase::BaselineOff) ? "1/2 STOCK OFF" : "2/2 A3PERF ON",
+                        client_ft_.bench_phase_remaining_s);
+                } else if (client_online && b_phase == BenchmarkPhase::Completed && client_ft_.bench_off_avg_fps > 0.1f) {
+                    const float d_fps = client_ft_.bench_on_avg_fps - client_ft_.bench_off_avg_fps;
+                    const float d_pct = (d_fps / client_ft_.bench_off_avg_fps) * 100.0f;
+                    ImGui::TextColored(d_fps >= 0.0f ? kGreenBright : kRed,
+                        "A/B: OFF %.1f -> ON %.1f FPS (%+.1f / %+.1f%%)",
+                        client_ft_.bench_off_avg_fps, client_ft_.bench_on_avg_fps, d_fps, d_pct);
+                }
+            }
+            ImGui::EndChild();
+
             ImGui::NextColumn();
-            ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.25f, 1.0f), "CCX1 (Threads 6-11: Server/HCs)");
-            for (uint32_t i = 6; i < std::min(12u, n); ++i) {
-                char buf[32];
-                std::snprintf(buf, sizeof(buf), "T%02u: %5.1f%%", i, cpu.core_usage_pct[i]);
-                ImGui::ProgressBar(cpu.core_usage_pct[i] / 100.0f, ImVec2(-1.0f, 18.0f), buf);
+
+            // Right Column: 12-Thread CPU Distribution + HC Cluster
+            ImGui::BeginChild("CpuCard", ImVec2(0.0f, 250.0f), true);
+            {
+                const CpuSnapshot& cpu = (local_cpu_.logical_count > 0) ? local_cpu_ : client_cpu_;
+                const uint32_t n = std::min(cpu.logical_count, kMaxLogicalCpus);
+                ImGui::TextColored(kGreenBright, "USO DA CPU  //  %.1f%% GLOBAL (%uT)", cpu.total_usage_pct, n);
+                ImGui::Separator();
+
+                ImGui::Columns(2, "InnerCcxCols", false);
+                ImGui::TextColored(kGreenSoft, "CCX0 (T0-T5)");
+                for (uint32_t i = 0; i < std::min(6u, n); ++i) {
+                    char buf[24];
+                    std::snprintf(buf, sizeof(buf), "T%02u %4.0f%%", i, cpu.core_usage_pct[i]);
+                    ImGui::PushStyleColor(ImGuiCol_PlotHistogram, usage_color(cpu.core_usage_pct[i]));
+                    ImGui::ProgressBar(cpu.core_usage_pct[i] / 100.0f, ImVec2(-1.0f, 18.0f), buf);
+                    ImGui::PopStyleColor();
+                }
+                ImGui::NextColumn();
+                ImGui::TextColored(kGreenSoft, "CCX1 (T6-T11)");
+                for (uint32_t i = 6; i < std::min(12u, n); ++i) {
+                    char buf[24];
+                    std::snprintf(buf, sizeof(buf), "T%02u %4.0f%%", i, cpu.core_usage_pct[i]);
+                    ImGui::PushStyleColor(ImGuiCol_PlotHistogram, usage_color(cpu.core_usage_pct[i]));
+                    ImGui::ProgressBar(cpu.core_usage_pct[i] / 100.0f, ImVec2(-1.0f, 18.0f), buf);
+                    ImGui::PopStyleColor();
+                }
+                ImGui::Columns(1);
             }
+            ImGui::EndChild();
+
+            ImGui::BeginChild("HcCard", ImVec2(0.0f, 100.0f), true);
+            {
+                ImGui::TextColored(kGreenBright, "CLUSTER MULTI-CORE HC (IPC)");
+                ImGui::Separator();
+                SharedServerSlot srv{};
+                SharedHcSlot hcs[kMaxHeadlessClients]{};
+                if (ipc_.is_open()) {
+                    ipc_.read_cluster(srv, hcs);
+                }
+                ImGui::Text("Host/Server: %s  |  Grupos IA: %u  |  Transferidos: %u",
+                            srv.active ? "ATIVO" : "Inativo", srv.total_ai_groups, srv.transferred_groups);
+                ImGui::TextColored(kMuted, "HC #1: %s (PID=%u, %u grp)   |   HC #2: %s (PID=%u, %u grp)",
+                                   hcs[0].active ? "ON" : "OFF", hcs[0].pid, hcs[0].local_groups,
+                                   hcs[1].active ? "ON" : "OFF", hcs[1].pid, hcs[1].local_groups);
+            }
+            ImGui::EndChild();
+
             ImGui::Columns(1);
-
-            ImGui::SeparatorText("Cluster Headless Client (IPC)");
-            SharedServerSlot srv{};
-            SharedHcSlot hcs[kMaxHeadlessClients]{};
-            if (ipc_.is_open()) {
-                ipc_.read_cluster(srv, hcs);
-            }
-            ImGui::Text("Servidor Local: %s | PID=%u | FPS=%.1f | Grupos IA=%u | Transferidos=%u | Rebalances=%u",
-                        srv.active ? "ATIVO" : "Inativo",
-                        srv.pid, srv.fps, srv.total_ai_groups, srv.transferred_groups, srv.rebalances_count);
-            for (uint32_t i = 0; i < 2; ++i) {
-                ImGui::Text("HC #%u: %s | PID=%u | Owner=%d | FPS=%.1f | Grupos=%u | Unidades=%u",
-                            i + 1, hcs[i].active ? "ATIVO" : "Inativo",
-                            hcs[i].pid, hcs[i].owner_id, hcs[i].fps, hcs[i].local_groups, hcs[i].local_units);
-            }
             ImGui::EndTabItem();
         }
 
+        // ============================================================
+        // TAB 2: MOTOR RV4 & CPU
+        // ============================================================
+        if (ImGui::BeginTabItem("Motor RV4 & CPU")) {
+            ImGui::Columns(2, "CfgCols", false);
+
+            ImGui::BeginChild("CfgLeft", ImVec2(0.0f, 340.0f), true);
+            {
+                ImGui::TextColored(kGreenBright, "BRIDGE NATIVA RV4");
+                ImGui::Separator();
+                bool master = config_.pod.enabled != 0;
+                if (ImGui::Checkbox("Ativar Motor A3Perf", &master)) {
+                    config_.pod.enabled = master ? 1 : 0;
+                    changed = true;
+                }
+                if (ImGui::SliderFloat("FPS Alvo", &config_.pod.target_fps, 30.0f, 120.0f, "%.0f FPS")) {
+                    config_.pod.preset = static_cast<uint8_t>(PresetId::Custom);
+                    changed = true;
+                }
+                ImGui::Spacing();
+                bool usens_on = config_.pod.usens_bridge_enabled != 0;
+                if (ImGui::Checkbox("Bridge uSens + AI Plan (+0x139CCC0)", &usens_on)) {
+                    config_.pod.usens_bridge_enabled = usens_on ? 1 : 0;
+                    config_.pod.preset = static_cast<uint8_t>(PresetId::Custom);
+                    changed = true;
+                }
+                if (ImGui::SliderFloat("Budget uSens (ms)", &config_.pod.usens_budget_ms, 0.5f, 7.0f, "%.2f ms")) {
+                    config_.pod.preset = static_cast<uint8_t>(PresetId::Custom);
+                    changed = true;
+                }
+                if (ImGui::SliderFloat("Budget AI Plan (ms)", &config_.pod.ai_plan_budget_ms, 0.5f, 6.0f, "%.2f ms")) {
+                    config_.pod.preset = static_cast<uint8_t>(PresetId::Custom);
+                    changed = true;
+                }
+                ImGui::Spacing();
+                bool sqf_lim = config_.pod.sqf_sched_limiter_enabled != 0;
+                if (ImGui::Checkbox("Limitador spawn (+0x373E20)", &sqf_lim)) {
+                    config_.pod.sqf_sched_limiter_enabled = sqf_lim ? 1 : 0;
+                    config_.pod.preset = static_cast<uint8_t>(PresetId::Custom);
+                    changed = true;
+                }
+                if (ImGui::SliderFloat("Budget spawn (ms)", &config_.pod.sqf_sched_budget_ms, 0.5f, 6.0f, "%.1f ms")) {
+                    config_.pod.preset = static_cast<uint8_t>(PresetId::Custom);
+                    changed = true;
+                }
+                bool rpt_on = config_.pod.async_rpt_enabled != 0;
+                if (ImGui::Checkbox("Offload Assincrono .rpt (CCX1)", &rpt_on)) {
+                    config_.pod.async_rpt_enabled = rpt_on ? 1 : 0;
+                    config_.pod.preset = static_cast<uint8_t>(PresetId::Custom);
+                    changed = true;
+                }
+            }
+            ImGui::EndChild();
+
+            ImGui::NextColumn();
+
+            ImGui::BeginChild("CfgRight", ImVec2(0.0f, 340.0f), true);
+            {
+                ImGui::TextColored(kGreenBright, "CPU, VISUAL & HEADLESS CLIENTS");
+                ImGui::Separator();
+                bool aff_on = config_.pod.thread_affinity_tuning != 0;
+                if (ImGui::Checkbox("Forcar Afinidade CCX0/0xFFC", &aff_on)) {
+                    config_.pod.thread_affinity_tuning = aff_on ? 1 : 0;
+                    config_.pod.preset = static_cast<uint8_t>(PresetId::Custom);
+                    changed = true;
+                }
+                bool ccx1_iso = config_.pod.ccx1_isolate_secondary != 0;
+                if (ImGui::Checkbox("Isolar Secundarias CCX1 (0xFC0)", &ccx1_iso)) {
+                    config_.pod.ccx1_isolate_secondary = ccx1_iso ? 1 : 0;
+                    config_.pod.preset = static_cast<uint8_t>(PresetId::Custom);
+                    changed = true;
+                }
+                ImGui::Spacing();
+                bool sim_lod = config_.pod.engine_sim_lod_enabled != 0;
+                if (ImGui::Checkbox("Escudo Anti-Bombardeio (+0x13B3580)", &sim_lod)) {
+                    config_.pod.engine_sim_lod_enabled = sim_lod ? 1 : 0;
+                    config_.pod.preset = static_cast<uint8_t>(PresetId::Custom);
+                    changed = true;
+                }
+                bool eng_cull = config_.pod.engine_culling_enabled != 0;
+                if (ImGui::Checkbox("Culling Visual de Celulas", &eng_cull)) {
+                    config_.pod.engine_culling_enabled = eng_cull ? 1 : 0;
+                    config_.pod.preset = static_cast<uint8_t>(PresetId::Custom);
+                    changed = true;
+                }
+                bool shd_cull = config_.pod.engine_shadow_cull_enabled != 0;
+                if (ImGui::Checkbox("Culling de Sombras Distantes", &shd_cull)) {
+                    config_.pod.engine_shadow_cull_enabled = shd_cull ? 1 : 0;
+                    config_.pod.preset = static_cast<uint8_t>(PresetId::Custom);
+                    changed = true;
+                }
+                ImGui::Spacing();
+                int hc_cnt = static_cast<int>(config_.pod.hc_count);
+                if (ImGui::SliderInt("Qtd HCs Locais", &hc_cnt, 0, 2)) {
+                    config_.pod.hc_count = static_cast<uint32_t>(hc_cnt);
+                    changed = true;
+                }
+                if (ImGui::SliderFloat("Intervalo Rebalance HC (s)", &config_.pod.hc_rebalance_interval_sec, 2.0f, 20.0f, "%.1f s")) {
+                    changed = true;
+                }
+            }
+            ImGui::EndChild();
+
+            ImGui::Columns(1);
+            ImGui::EndTabItem();
+        }
+
+        // ============================================================
+        // TAB 3: CAMINHOS & MODS
+        // ============================================================
         if (ImGui::BeginTabItem("Caminhos & Mods")) {
-            if (ImGui::InputText("Pasta do Arma 3", arma3_path_buf_, sizeof(arma3_path_buf_))) changed = true;
-            if (ImGui::InputText("Mods Extras (separados por ;)", extra_mods_buf_, sizeof(extra_mods_buf_))) changed = true;
-            if (ImGui::InputText("Missao Auto-Load (opcional)", mission_pbo_buf_, sizeof(mission_pbo_buf_))) changed = true;
-            int port = config_.pod.server_port;
-            if (ImGui::InputInt("Porta Servidor Local", &port)) {
-                config_.pod.server_port = static_cast<uint16_t>(std::clamp(port, 1024, 65000));
-                changed = true;
+            ImGui::BeginChild("PathsCard", ImVec2(0.0f, 220.0f), true);
+            {
+                ImGui::TextColored(kGreenBright, "CONFIGURACAO DE INSTALACAO");
+                ImGui::Separator();
+                if (ImGui::InputText("Pasta do Arma 3", arma3_path_buf_, sizeof(arma3_path_buf_))) changed = true;
+                if (ImGui::InputText("Mods Auto-Clonados", extra_mods_buf_, sizeof(extra_mods_buf_))) changed = true;
+                if (ImGui::InputText("Missao Auto-Load", mission_pbo_buf_, sizeof(mission_pbo_buf_))) changed = true;
+                int port = config_.pod.server_port;
+                if (ImGui::InputInt("Porta Host LAN", &port)) {
+                    config_.pod.server_port = static_cast<uint16_t>(std::clamp(port, 1024, 65000));
+                    changed = true;
+                }
+                ImGui::Spacing();
+                ImGui::PushStyleColor(ImGuiCol_Button, kGreenMid);
+                if (ImGui::Button("Salvar Configuracoes", ImVec2(190.0f, 30.0f))) {
+                    save_and_publish();
+                    status_banner_ = "Configuracoes salvas e sincronizadas via IPC.";
+                }
+                ImGui::PopStyleColor();
             }
-            if (ImGui::Button("Salvar Configuracoes Agora")) {
-                save_and_publish();
-                status_banner_ = "Configuracoes salvas em a3perf_config.json e sincronizadas via IPC.";
-            }
+            ImGui::EndChild();
             ImGui::EndTabItem();
         }
 
+        // ============================================================
+        // TAB 4: LOGS
+        // ============================================================
         if (ImGui::BeginTabItem("Logs")) {
             const auto lines = Logger::instance().recent_lines(80);
             ImGui::BeginChild("LauncherLogs", ImVec2(0, 0), true);

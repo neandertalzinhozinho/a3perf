@@ -27,6 +27,11 @@ constexpr uint32_t kRvaSimEntParallel    = 0x013D1BD0u;
 constexpr uint32_t kRvaJobManagerWait    = 0x003FF440u;
 constexpr uint32_t kRvaMainSimSensorList = 0x013C56E0u;
 constexpr uint32_t kRvaSceneDraw         = 0x013B7020u;
+// v0.9.0: Native RV4 uSens & AI Subgroup Plan Budget Bridge
+constexpr uint32_t kRvaUsensUnitCallback = 0x0139CCC0u;
+constexpr uint32_t kRvaWorldUpdateSens   = 0x013B2240u;
+constexpr uint32_t kRvaQpcElapsedSec     = 0x003D8CB0u;
+constexpr uint32_t kRvaAiBrainUpdSens    = 0x0159E470u;
 constexpr uint32_t kRvaCheckPauseA       = 0x01A914C0u;
 constexpr uint32_t kRvaCheckPauseB       = 0x01A913F0u;
 constexpr uint32_t kRvaSubsys1970        = 0x00B4ED40u;
@@ -77,6 +82,7 @@ struct Rv4SignatureReport {
     bool probe_job_wait_ok = false;
     bool probe_sensor_main_ok = false;
     bool probe_scene_draw_ok = false;
+    bool usens_bridge_ok = false;
     uint32_t resolved_gworld_rva = 0;
 };
 

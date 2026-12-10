@@ -285,6 +285,7 @@ class ThreadRedistributor {
 public:
     void tick(bool enabled,
               bool ccx1_isolate,
+              bool affinity_tuning,
               bool bench_bypass,
               uint32_t logical_cpus,
               uint32_t authoritative_main_tid,
@@ -292,6 +293,7 @@ public:
         if (logical_cpus < 6 || authoritative_main_tid == 0) return;
 
         const bool active_mode = enabled && !bench_bypass;
+        const bool steer_threads = active_mode && (affinity_tuning || ccx1_isolate);
         const DWORD desired_prio_class = active_mode ? HIGH_PRIORITY_CLASS : NORMAL_PRIORITY_CLASS;
         if (GetPriorityClass(GetCurrentProcess()) != desired_prio_class) {
             SetPriorityClass(GetCurrentProcess(), desired_prio_class);
@@ -309,15 +311,13 @@ public:
         uint32_t ideal_base = 2;
         uint32_t ideal_span = (logical_cpus > 2) ? (logical_cpus - 2) : 1;
 
-        if (active_mode) {
+        if (steer_threads) {
             if (logical_cpus >= 12 && ccx1_isolate) {
                 desired_mask = static_cast<DWORD_PTR>(0x0FC0u) & sys_mask; // CCX1 only: T6..T11
                 main_mask    = static_cast<DWORD_PTR>(0x003Fu) & sys_mask; // CCX0 (T0..T5, ideal T0)
                 ideal_base = 6;
                 ideal_span = 6;
             } else if (logical_cpus >= 12) {
-                // Proven v0.6.0 (+5.8 FPS) topology: CCX0 (0x3F, ideal T0) allows CPPC2 boost & DPC avoidance;
-                // secondary threads steered to 0xFFC (5 physical cores T2..T11, physical-first order).
                 desired_mask = static_cast<DWORD_PTR>(0x0FFCu) & sys_mask;
                 main_mask    = static_cast<DWORD_PTR>(0x003Fu) & sys_mask;
                 ideal_base = 2;
@@ -487,6 +487,10 @@ void populate_rv4_telemetry(FrameTelemetry& ft, const SharedConfigPod& cfg) {
         ft.eachframe_top[i] = rv4.eachframe_top[i];
     }
     ft.frame_budget = rv4.frame_budget;
+    ft.usens_wall_ms = rv4.usens_wall_ms;
+    ft.usens_units_run = rv4.usens_units_run;
+    ft.usens_units_skipped = rv4.usens_units_skipped;
+    ft.ai_plan_clamps = rv4.ai_plan_clamps;
 
     ft.bench_phase_remaining_s = rv4.bench_phase_remaining_s;
     ft.bench_off_avg_fps = rv4.bench_off_avg_fps;
@@ -593,6 +597,7 @@ void standalone_monitor_loop() {
         redist.tick(
             g_config.pod.enabled != 0,
             g_config.pod.ccx1_isolate_secondary != 0,
+            g_config.pod.thread_affinity_tuning != 0,
             Rv4EngineHooks::instance().is_benchmark_bypassing(),
             g_cpu_telemetry.logical_cpu_count(),
             main_tid,
@@ -654,13 +659,14 @@ void standalone_monitor_loop() {
                 const auto& fb = ft.frame_budget;
                 const float accounted = fb.scripts_ms + fb.sim_ai_ms + fb.par_sim_ms + fb.sensor_main_ms + fb.scene_draw_ms;
                 const float other = std::max(0.0f, ft.avg_frame_time_ms - accounted);
-                char fbuf[256];
+                char fbuf[320];
                 std::snprintf(fbuf, sizeof(fbuf),
-                              "Total=%.2fms [0x%02X] | Scripts=%.2fms | SimAI=%.2fms | ParSim=%.2fms (JobWait=%.2fms) | SensorMain=%.2fms | SceneDraw=%.2fms | Other=%.2fms",
+                              "Total=%.2fms [0x%02X] | Scripts=%.2fms | JobWait=%.2fms (uSens=%.2fms run=%u skip=%u planClmp=%u) | SceneDraw=%.2fms | Other=%.2fms",
                               ft.avg_frame_time_ms,
                               static_cast<unsigned>(fb.probe_mask),
-                              fb.scripts_ms, fb.sim_ai_ms, fb.par_sim_ms, fb.job_wait_ms,
-                              fb.sensor_main_ms, fb.scene_draw_ms, other);
+                              fb.scripts_ms, fb.job_wait_ms,
+                              ft.usens_wall_ms, ft.usens_units_run, ft.usens_units_skipped, ft.ai_plan_clamps,
+                              fb.scene_draw_ms, other);
                 Logger::instance().info("FrameBudget", fbuf);
             }
             if (ft.sqf_offender_count > 0) {

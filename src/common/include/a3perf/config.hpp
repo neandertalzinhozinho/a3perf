@@ -52,11 +52,11 @@ struct SharedConfigPod {
     uint16_t server_port = 2302;
     uint16_t pad4 = 0;
 
-    // v0.5.0 / v0.6.0: Native RV4 Engine Hooks, Core0+0xFFC Topology, SQF Scheduler Limiter & A/B Benchmark
-    uint8_t ccx1_isolate_secondary = 0;     // 0 = Core0(T0+T1) exclusive + 0xFFC(5 cores) for RV4 workers; 1 = 0xFC0(CCX1 only)
-    uint8_t engine_culling_enabled = 1;     // Hook Scene_ObjectListPrepareRender (+0x13B9280) - keeps 100% simulation
+    // v0.5.0 / v0.6.0 / v0.9.0: Native RV4 Engine Bridge, SQF Scheduler Limiter & A/B Benchmark
+    uint8_t ccx1_isolate_secondary = 0;     // 0 = Windows native 12T (no worker throttling); 1 = 0xFC0 (CCX1 only for HC)
+    uint8_t engine_culling_enabled = 0;     // OFF by default (SceneDraw is only ~1.3ms; enable in GPU-heavy scenes)
     uint8_t engine_sim_lod_enabled = 1;     // Hook World_UpdateEntities (+0x13B3580) - bombardment & distant update LOD
-    uint8_t engine_shadow_cull_enabled = 1; // Cull distant grid cells in shadow cascade passes (passType >= 2)
+    uint8_t engine_shadow_cull_enabled = 0; // OFF by default (SceneDraw ~1.3ms)
     float engine_near_full_sim_dist_m = 200.0f;
     float engine_shadow_max_dist_m = 180.0f;
     uint32_t benchmark_request_id = 0;      // Increment to trigger 30s A/B benchmark (15s OFF -> 15s ON)
@@ -79,6 +79,13 @@ struct SharedConfigPod {
         uint8_t pad[3]{};
     };
     EachFrameOverridePod eachframe_overrides[kMaxEachFrameHandlers]{};
+
+    // v0.9.0: Native RV4 Engine Bridge (uSens +0x139CCC0 & World::UpdateSensors +0x13B2240)
+    uint8_t usens_bridge_enabled = 1;       // Adaptive AI Sensor (uSens) & Subgroup Plan budget targeting 60 FPS
+    uint8_t thread_affinity_tuning = 0;     // 0 = Keep Windows native 12T scheduling (faster JobWait) + HIGH priority + 0.5ms timer; 1 = Custom CCX affinity
+    uint8_t pad7[2]{};
+    float usens_budget_ms = 2.0f;           // Adaptive uSens sensor cap under load (replaces hardcoded 7.0ms; 0.5..7.0ms)
+    float ai_plan_budget_ms = 1.5f;         // Adaptive GWorld+0x2C88 AI subgroup planning cap under load (0.5..6.0ms)
 };
 
 struct A3PerfConfig {

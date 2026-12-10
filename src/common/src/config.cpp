@@ -40,9 +40,9 @@ void A3PerfConfig::apply_preset(PresetId preset) {
             pod.hc_count = 2;
             pod.pin_client_to_ccx0 = 0;
             pod.ccx1_isolate_secondary = 0;
-            pod.engine_culling_enabled = 1;
+            pod.engine_culling_enabled = 0;
             pod.engine_sim_lod_enabled = 1;
-            pod.engine_shadow_cull_enabled = 1;
+            pod.engine_shadow_cull_enabled = 0;
             pod.engine_near_full_sim_dist_m = 160.0f;
             pod.engine_shadow_max_dist_m = 130.0f;
             pod.sqf_sched_limiter_enabled = 1;
@@ -51,6 +51,10 @@ void A3PerfConfig::apply_preset(PresetId preset) {
             pod.eachframe_auto_throttle = 0;
             pod.eachframe_max_divisor = 4;
             pod.eachframe_heavy_threshold_ms = 0.5f;
+            pod.usens_bridge_enabled = 1;
+            pod.usens_budget_ms = 1.5f;
+            pod.ai_plan_budget_ms = 1.0f;
+            pod.thread_affinity_tuning = 0;
             break;
 
         case PresetId::Balanced:
@@ -73,9 +77,9 @@ void A3PerfConfig::apply_preset(PresetId preset) {
             pod.hc_count = 2;
             pod.pin_client_to_ccx0 = 0;
             pod.ccx1_isolate_secondary = 0;
-            pod.engine_culling_enabled = 1;
+            pod.engine_culling_enabled = 0;
             pod.engine_sim_lod_enabled = 1;
-            pod.engine_shadow_cull_enabled = 1;
+            pod.engine_shadow_cull_enabled = 0;
             pod.engine_near_full_sim_dist_m = 200.0f;
             pod.engine_shadow_max_dist_m = 180.0f;
             pod.sqf_sched_limiter_enabled = 1;
@@ -84,6 +88,10 @@ void A3PerfConfig::apply_preset(PresetId preset) {
             pod.eachframe_auto_throttle = 0;
             pod.eachframe_max_divisor = 3;
             pod.eachframe_heavy_threshold_ms = 0.5f;
+            pod.usens_bridge_enabled = 1;
+            pod.usens_budget_ms = 2.0f;
+            pod.ai_plan_budget_ms = 1.5f;
+            pod.thread_affinity_tuning = 0;
             break;
 
         case PresetId::Fidelity:
@@ -138,9 +146,9 @@ void A3PerfConfig::apply_preset(PresetId preset) {
             pod.hc_min_fps_threshold = 28.0f;
             pod.pin_client_to_ccx0 = 1;
             pod.ccx1_isolate_secondary = 0;
-            pod.engine_culling_enabled = 1;
+            pod.engine_culling_enabled = 0;
             pod.engine_sim_lod_enabled = 1;
-            pod.engine_shadow_cull_enabled = 1;
+            pod.engine_shadow_cull_enabled = 0;
             pod.engine_near_full_sim_dist_m = 200.0f;
             pod.engine_shadow_max_dist_m = 180.0f;
             pod.sqf_sched_limiter_enabled = 1;
@@ -149,6 +157,10 @@ void A3PerfConfig::apply_preset(PresetId preset) {
             pod.eachframe_auto_throttle = 0;
             pod.eachframe_max_divisor = 3;
             pod.eachframe_heavy_threshold_ms = 0.5f;
+            pod.usens_bridge_enabled = 1;
+            pod.usens_budget_ms = 2.0f;
+            pod.ai_plan_budget_ms = 1.5f;
+            pod.thread_affinity_tuning = 0;
             break;
 
         case PresetId::Custom:
@@ -220,7 +232,11 @@ bool A3PerfConfig::save_to_file(const std::filesystem::path& path) const {
             {"eachframe_limiter_enabled", pod.eachframe_limiter_enabled != 0},
             {"eachframe_auto_throttle", pod.eachframe_auto_throttle != 0},
             {"eachframe_max_divisor", pod.eachframe_max_divisor},
-            {"eachframe_heavy_threshold_ms", pod.eachframe_heavy_threshold_ms}
+            {"eachframe_heavy_threshold_ms", pod.eachframe_heavy_threshold_ms},
+            {"usens_bridge_enabled", pod.usens_bridge_enabled != 0},
+            {"usens_budget_ms", pod.usens_budget_ms},
+            {"ai_plan_budget_ms", pod.ai_plan_budget_ms},
+            {"thread_affinity_tuning", pod.thread_affinity_tuning != 0}
         };
 
         j["paths"] = {
@@ -309,6 +325,10 @@ bool A3PerfConfig::load_from_file(const std::filesystem::path& path) {
                 r.value("eachframe_max_divisor", static_cast<int>(pod.eachframe_max_divisor)), 2, 4));
             pod.eachframe_heavy_threshold_ms = std::clamp(
                 r.value("eachframe_heavy_threshold_ms", pod.eachframe_heavy_threshold_ms), 0.2f, 5.0f);
+            pod.usens_bridge_enabled = r.value("usens_bridge_enabled", pod.usens_bridge_enabled != 0) ? 1 : 0;
+            pod.usens_budget_ms = std::clamp(r.value("usens_budget_ms", pod.usens_budget_ms), 0.5f, 7.0f);
+            pod.ai_plan_budget_ms = std::clamp(r.value("ai_plan_budget_ms", pod.ai_plan_budget_ms), 0.5f, 6.0f);
+            pod.thread_affinity_tuning = r.value("thread_affinity_tuning", pod.thread_affinity_tuning != 0) ? 1 : 0;
         }
 
         if (j.contains("paths")) {

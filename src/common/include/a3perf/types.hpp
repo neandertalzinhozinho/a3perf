@@ -154,6 +154,12 @@ struct FrameTelemetry {
     // v0.9.0-probe: Lock-free RV4 internal frame budget breakdown
     FrameBudgetProbe frame_budget{};
 
+    // v0.9.0: Native RV4 uSens & AI Plan Budget Bridge telemetry (+0x139CCC0 / +0x13B2240)
+    float usens_wall_ms = 0.0f;         // Total World::UpdateSensors wall ms/frame
+    uint32_t usens_units_run = 0;       // High-priority AI sensor updates executed
+    uint32_t usens_units_skipped = 0;   // Low-priority AI sensor updates deferred cleanly
+    uint32_t ai_plan_clamps = 0;        // Times GWorld+0x2C88 AI subgroup planning budget was clamped
+
     // v0.5.0: Automatic 30s A/B Benchmark (15s OFF -> 15s ON)
     float bench_phase_remaining_s = 0.0f;
     float bench_off_avg_fps = 0.0f;

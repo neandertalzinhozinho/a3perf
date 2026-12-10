@@ -73,6 +73,26 @@ constexpr uint8_t kSigSceneDraw[16] = {
     0x24, 0x18, 0x48, 0x89, 0x54, 0x24, 0x10, 0x48
 };
 
+constexpr uint8_t kSigUsensUnitCallback[16] = {
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B,
+    0xD9, 0x48, 0x8B, 0x49, 0x10, 0xE8, 0xDE, 0xBF
+};
+
+constexpr uint8_t kSigWorldUpdateSens[16] = {
+    0x40, 0x55, 0x57, 0x48, 0x8D, 0xAC, 0x24, 0x18,
+    0xFC, 0xFF, 0xFF, 0x48, 0x81, 0xEC, 0xE8, 0x04
+};
+
+constexpr uint8_t kSigQpcElapsedSec[16] = {
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x80, 0x3D,
+    0x7F, 0x19, 0x0A, 0x02, 0x00, 0x48, 0x8B, 0xD9
+};
+
+constexpr uint8_t kSigAiBrainUpdSens[16] = {
+    0x40, 0x53, 0x56, 0x41, 0x54, 0x41, 0x55, 0x41,
+    0x56, 0x48, 0x81, 0xEC, 0xE0, 0x00, 0x00, 0x00
+};
+
 constexpr uint8_t kSigCheckPausePrefix[7] = {
     0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x15
 };
@@ -130,6 +150,16 @@ Rv4SignatureReport verify_rv4_v222_image(const uint8_t* image_base, size_t image
         image_base, image_size, rv4_v222::kRvaMainSimSensorList, kSigMainSimSensorList, sizeof(kSigMainSimSensorList));
     rep.probe_scene_draw_ok = match_bytes(
         image_base, image_size, rv4_v222::kRvaSceneDraw, kSigSceneDraw, sizeof(kSigSceneDraw));
+
+    const bool usens_cb = match_bytes(
+        image_base, image_size, rv4_v222::kRvaUsensUnitCallback, kSigUsensUnitCallback, sizeof(kSigUsensUnitCallback));
+    const bool usens_world = match_bytes(
+        image_base, image_size, rv4_v222::kRvaWorldUpdateSens, kSigWorldUpdateSens, sizeof(kSigWorldUpdateSens));
+    const bool usens_qpc = match_bytes(
+        image_base, image_size, rv4_v222::kRvaQpcElapsedSec, kSigQpcElapsedSec, sizeof(kSigQpcElapsedSec));
+    const bool usens_brain = match_bytes(
+        image_base, image_size, rv4_v222::kRvaAiBrainUpdSens, kSigAiBrainUpdSens, sizeof(kSigAiBrainUpdSens));
+    rep.usens_bridge_ok = (usens_cb && usens_world && usens_qpc && usens_brain);
 
     const bool upd_prolog = match_bytes(
         image_base, image_size, rv4_v222::kRvaUpdateEntities, kSigUpdateEntities, sizeof(kSigUpdateEntities));

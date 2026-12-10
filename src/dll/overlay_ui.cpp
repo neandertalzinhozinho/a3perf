@@ -104,7 +104,7 @@ void OverlayUI::render_imgui() {
 
     ImGui::SetNextWindowSize(ImVec2(660.0f, 590.0f), ImGuiCond_FirstUseEver);
     bool open = true;
-    if (!ImGui::Begin("A3Perf v0.9.0-probe - Clean Core & RV4 Frame Budget [F9]", &open, ImGuiWindowFlags_NoCollapse)) {
+    if (!ImGui::Begin("A3Perf v0.9.0 - RV4 Engine Bridge (uSens & AI Budget) [F9]", &open, ImGuiWindowFlags_NoCollapse)) {
         ImGui::End();
         if (!open) set_visible(false);
         return;
@@ -127,7 +127,7 @@ void OverlayUI::render_imgui() {
                 (cfg_local.pod.ccx1_isolate_secondary != 0) ? "SIM (0xFC0)" : "Misto (0xFFC)");
 
     ImGui::TextColored(
-        (rv4_live.hooks_active_mask == 0x0Fu) ? ImVec4(0.32f, 0.95f, 0.48f, 1.0f) : ImVec4(0.95f, 0.72f, 0.25f, 1.0f),
+        ((rv4_live.hooks_active_mask & 0x8Fu) == 0x8Fu) ? ImVec4(0.32f, 0.95f, 0.48f, 1.0f) : ImVec4(0.95f, 0.72f, 0.25f, 1.0f),
         "RV4 Hooks [0x%X]  |  Celulas: %u (Culled: %u)  |  Entidades: %u (Throt: %u, %ux)  |  ObjCut: %.0fm%s",
         static_cast<unsigned>(rv4_live.hooks_active_mask),
         rv4_live.cells_rendered,
@@ -154,13 +154,13 @@ void OverlayUI::render_imgui() {
         rv4_live.rpt_async_writes);
     if (rv4_live.frame_budget.probe_mask != 0) {
         const auto& fb = rv4_live.frame_budget;
-        const float accounted = fb.scripts_ms + fb.sim_ai_ms + fb.par_sim_ms + fb.sensor_main_ms + fb.scene_draw_ms;
+        const float accounted = fb.scripts_ms + fb.job_wait_ms + fb.scene_draw_ms;
         const float other = (ft_local.avg_frame_time_ms > accounted) ? (ft_local.avg_frame_time_ms - accounted) : 0.0f;
         ImGui::TextColored(ImVec4(0.40f, 0.92f, 1.0f, 1.0f),
-            "RV4 Frame Budget [0x%02X]: Scripts=%.2fms | SimAI=%.2fms | ParSim=%.2fms (Wait=%.2fms) | SensorMain=%.2fms | SceneDraw=%.2fms | Other=%.2fms",
-            static_cast<unsigned>(fb.probe_mask),
-            fb.scripts_ms, fb.sim_ai_ms, fb.par_sim_ms, fb.job_wait_ms,
-            fb.sensor_main_ms, fb.scene_draw_ms, other);
+            "RV4 Frame Budget: Scripts=%.2fms | JobWait=%.2fms (uSens=%.2fms run=%u skip=%u planClmp=%u) | SceneDraw=%.2fms | Other=%.2fms",
+            fb.scripts_ms, fb.job_wait_ms,
+            rv4_live.usens_wall_ms, rv4_live.usens_units_run, rv4_live.usens_units_skipped, rv4_live.ai_plan_clamps,
+            fb.scene_draw_ms, other);
     }
     if (rv4_live.sqf_offender_count > 0) {
         ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.30f, 1.0f), "Top SQF Offenders (ms/s na Thread 0):");
@@ -292,7 +292,7 @@ void OverlayUI::render_imgui() {
             }
             ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem("Otimizadores (v0.8)")) {
+        if (ImGui::BeginTabItem("RV4 Bridge (v0.9)")) {
             bool master = cfg_local.pod.enabled != 0;
             if (ImGui::Checkbox("Ativar Motor A3Perf (Master)", &master)) {
                 cfg_local.pod.enabled = master ? 1 : 0;
@@ -304,7 +304,29 @@ void OverlayUI::render_imgui() {
                 changed = true;
             }
 
-            ImGui::SeparatorText("CPU Topology (Core0 Exclusivo Main Thread + 5 Cores Workers)");
+            ImGui::SeparatorText("Bridge Nativa uSens & AI Subgroup Plan (+0x139CCC0 / +0x13B2240)");
+            bool usens_on = cfg_local.pod.usens_bridge_enabled != 0;
+            if (ImGui::Checkbox("Ativar Bridge Adaptativa uSens + AI Plan (substitui cap fixo 7.0ms)", &usens_on)) {
+                cfg_local.pod.usens_bridge_enabled = usens_on ? 1 : 0;
+                cfg_local.pod.preset = static_cast<uint8_t>(PresetId::Custom);
+                changed = true;
+            }
+            if (ImGui::SliderFloat("Budget uSens sob carga (ms/f)", &cfg_local.pod.usens_budget_ms, 0.5f, 7.0f, "%.2f ms")) {
+                cfg_local.pod.preset = static_cast<uint8_t>(PresetId::Custom);
+                changed = true;
+            }
+            if (ImGui::SliderFloat("Budget AI Plan GWorld+0x2C88 (ms/f)", &cfg_local.pod.ai_plan_budget_ms, 0.5f, 6.0f, "%.2f ms")) {
+                cfg_local.pod.preset = static_cast<uint8_t>(PresetId::Custom);
+                changed = true;
+            }
+
+            ImGui::SeparatorText("CPU Scheduler & Afinidade");
+            bool aff_on = cfg_local.pod.thread_affinity_tuning != 0;
+            if (ImGui::Checkbox("Forcar Afinidade CCX0/0xFFC (OFF = Windows 12T nativo + High Priority)", &aff_on)) {
+                cfg_local.pod.thread_affinity_tuning = aff_on ? 1 : 0;
+                cfg_local.pod.preset = static_cast<uint8_t>(PresetId::Custom);
+                changed = true;
+            }
             bool ccx1_iso = cfg_local.pod.ccx1_isolate_secondary != 0;
             if (ImGui::Checkbox("Modo Estrito CCX1 (0xFC0 - apenas para Multi-Core HC)", &ccx1_iso)) {
                 cfg_local.pod.ccx1_isolate_secondary = ccx1_iso ? 1 : 0;

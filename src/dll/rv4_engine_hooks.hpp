@@ -46,6 +46,11 @@ struct Rv4HooksTelemetry {
 
     FrameBudgetProbe frame_budget{};
 
+    float usens_wall_ms = 0.0f;
+    uint32_t usens_units_run = 0;
+    uint32_t usens_units_skipped = 0;
+    uint32_t ai_plan_clamps = 0;
+
     float bench_phase_remaining_s = 0.0f;
     float bench_off_avg_fps = 0.0f;
     float bench_off_p95_ms = 0.0f;

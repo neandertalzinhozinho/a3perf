@@ -39,6 +39,10 @@ using FnSimEntParallel    = void*(__fastcall*)(void* world, void* out_ret, doubl
 using FnJobManagerWait    = int64_t(__fastcall*)(void* job_mgr, void* barrier);
 using FnMainSimSensorList = int64_t(__fastcall*)(void* world, void* a2);
 using FnSceneDraw         = int64_t(__fastcall*)(void* world, void* a2, void* a3, uint8_t a4, float a5);
+using FnUsensUnitCallback = void(__fastcall*)(void* job_item);
+using FnWorldUpdateSens   = void(__fastcall*)(void* world, float dt);
+using FnQpcElapsedSec     = float(__fastcall*)(int64_t start_tick);
+using FnAiBrainUpdSens    = void(__fastcall*)(void* ai_brain);
 using FnWriteFile         = BOOL(WINAPI*)(HANDLE, LPCVOID, DWORD, LPDWORD, LPOVERLAPPED);
 using FnFlushFileBuffers  = BOOL(WINAPI*)(HANDLE);
 using FnCheckPause        = bool(__fastcall*)();
@@ -61,6 +65,10 @@ FnSimEntParallel    g_orig_par_sim = nullptr;
 FnJobManagerWait    g_orig_job_wait = nullptr;
 FnMainSimSensorList g_orig_sensor_main = nullptr;
 FnSceneDraw         g_orig_scene_draw = nullptr;
+FnUsensUnitCallback g_orig_usens_unit = nullptr;
+FnWorldUpdateSens   g_orig_world_update_sens = nullptr;
+FnQpcElapsedSec     g_fn_qpc_elapsed_sec = nullptr;
+FnAiBrainUpdSens    g_fn_aibrain_update_sensors = nullptr;
 FnWriteFile         g_orig_write_file = nullptr;
 FnFlushFileBuffers  g_orig_flush_file_buffers = nullptr;
 void*               g_target_prepare_render = nullptr;
@@ -76,6 +84,8 @@ void*               g_target_par_sim = nullptr;
 void*               g_target_job_wait = nullptr;
 void*               g_target_sensor_main = nullptr;
 void*               g_target_scene_draw = nullptr;
+void*               g_target_usens_unit = nullptr;
+void*               g_target_world_update_sens = nullptr;
 void*               g_target_write_file = nullptr;
 void*               g_target_flush_file = nullptr;
 
@@ -128,6 +138,10 @@ std::atomic<uint64_t> g_acc_probe_par_sim{0};
 std::atomic<uint64_t> g_acc_probe_job_wait{0};
 std::atomic<uint64_t> g_acc_probe_sensor_main{0};
 std::atomic<uint64_t> g_acc_probe_scene_draw{0};
+std::atomic<uint64_t> g_acc_usens_wall_ticks{0};
+std::atomic<uint32_t> g_acc_usens_run{0};
+std::atomic<uint32_t> g_acc_usens_skipped{0};
+std::atomic<uint32_t> g_acc_ai_plan_clamps{0};
 std::atomic<uint8_t>  g_probe_mask{0};
 double                g_qpc_to_ms = 0.0;
 std::atomic<float>    g_last_avg_frame_ms{16.6f};
@@ -156,6 +170,10 @@ std::atomic<float>    g_last_probe_par_sim_ms{0.0f};
 std::atomic<float>    g_last_probe_job_wait_ms{0.0f};
 std::atomic<float>    g_last_probe_sensor_main_ms{0.0f};
 std::atomic<float>    g_last_probe_scene_draw_ms{0.0f};
+std::atomic<float>    g_last_usens_wall_ms{0.0f};
+std::atomic<uint32_t> g_last_usens_run{0};
+std::atomic<uint32_t> g_last_usens_skipped{0};
+std::atomic<uint32_t> g_last_ai_plan_clamps{0};
 
 SharedConfigPod read_cfg_lockfree() noexcept;
 
@@ -674,6 +692,66 @@ int64_t __fastcall hooked_probe_scene_draw(void* world, void* a2, void* a3, uint
         g_acc_probe_scene_draw.fetch_add(static_cast<uint64_t>(t1.QuadPart - t0.QuadPart), std::memory_order_relaxed);
     }
     return ret;
+}
+
+// v0.9.0: Native RV4 Engine Bridge — Adaptive AI Sensor (uSens) & Subgroup Plan Budget
+// Replaces Bohemia's hardcoded 7.0ms (0.007f) cap in sub_14139CCC0 and clamps GWorld+0x2C88
+// while keeping highest-priority combat/nearby AIs running first (RV4 sorts by priority beforehand).
+void __fastcall hooked_usens_unit_callback(void* job_item) {
+    if (!job_item || !g_fn_qpc_elapsed_sec || !g_fn_aibrain_update_sensors ||
+        g_bench_bypass.load(std::memory_order_relaxed)) {
+        g_orig_usens_unit(job_item);
+        return;
+    }
+    const SharedConfigPod cfg = read_cfg_lockfree();
+    if (cfg.enabled == 0 || cfg.usens_bridge_enabled == 0) {
+        g_orig_usens_unit(job_item);
+        return;
+    }
+
+    const float target_ms = (cfg.target_fps >= 20.0f) ? (1000.0f / cfg.target_fps) : 16.67f;
+    const float avg_ms = g_last_avg_frame_ms.load(std::memory_order_relaxed);
+    float budget_sec = 0.007f; // Stock 7.0ms when already >= target FPS
+    if (avg_ms > target_ms * 1.03f) {
+        budget_sec = std::clamp(cfg.usens_budget_ms, 0.5f, 7.0f) * 0.001f;
+    }
+
+    const uintptr_t p = reinterpret_cast<uintptr_t>(job_item);
+    void* unit = *reinterpret_cast<void* const*>(p + 0x08u);
+    const int64_t start_tick = *reinterpret_cast<const int64_t*>(p + 0x10u);
+    const float priority = *reinterpret_cast<const float*>(p + 0x18u);
+    const float elapsed = g_fn_qpc_elapsed_sec(start_tick);
+    if ((budget_sec - (1.0f - priority) * elapsed) > 0.0f) {
+        g_acc_usens_run.fetch_add(1, std::memory_order_relaxed);
+        g_fn_aibrain_update_sensors(unit);
+    } else {
+        g_acc_usens_skipped.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void __fastcall hooked_world_update_sensors(void* world, float dt) {
+    if (world && !g_bench_bypass.load(std::memory_order_relaxed)) {
+        const SharedConfigPod cfg = read_cfg_lockfree();
+        if (cfg.enabled != 0 && cfg.usens_bridge_enabled != 0) {
+            const float target_ms = (cfg.target_fps >= 20.0f) ? (1000.0f / cfg.target_fps) : 16.67f;
+            const float avg_ms = g_last_avg_frame_ms.load(std::memory_order_relaxed);
+            if (avg_ms > target_ms * 1.03f) {
+                auto* plan_budget = reinterpret_cast<float*>(reinterpret_cast<uintptr_t>(world) + 0x2C88u);
+                const float cap_sec = std::clamp(cfg.ai_plan_budget_ms, 0.5f, 6.0f) * 0.001f;
+                if (std::isfinite(*plan_budget) && *plan_budget > cap_sec) {
+                    *plan_budget = cap_sec;
+                    g_acc_ai_plan_clamps.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        }
+    }
+    LARGE_INTEGER t0{}, t1{};
+    QueryPerformanceCounter(&t0);
+    g_orig_world_update_sens(world, dt);
+    QueryPerformanceCounter(&t1);
+    if (t1.QuadPart > t0.QuadPart) {
+        g_acc_usens_wall_ticks.fetch_add(static_cast<uint64_t>(t1.QuadPart - t0.QuadPart), std::memory_order_relaxed);
+    }
 }
 
 bool __fastcall hooked_script_vm_simulate(void* script_vm, float delta_t, float time_budget_sec) {
@@ -1341,6 +1419,29 @@ uint8_t Rv4EngineHooks::install() {
         }
     }
 
+    if (sig.usens_bridge_ok) {
+        g_fn_qpc_elapsed_sec = reinterpret_cast<FnQpcElapsedSec>(
+            const_cast<uint8_t*>(g_exe_base + rv4_v222::kRvaQpcElapsedSec));
+        g_fn_aibrain_update_sensors = reinterpret_cast<FnAiBrainUpdSens>(
+            const_cast<uint8_t*>(g_exe_base + rv4_v222::kRvaAiBrainUpdSens));
+        void* addr_cb = const_cast<uint8_t*>(g_exe_base + rv4_v222::kRvaUsensUnitCallback);
+        void* addr_ws = const_cast<uint8_t*>(g_exe_base + rv4_v222::kRvaWorldUpdateSens);
+        if (MH_CreateHook(addr_cb, reinterpret_cast<void*>(&hooked_usens_unit_callback),
+                          reinterpret_cast<void**>(&g_orig_usens_unit)) == MH_OK &&
+            MH_CreateHook(addr_ws, reinterpret_cast<void*>(&hooked_world_update_sensors),
+                          reinterpret_cast<void**>(&g_orig_world_update_sens)) == MH_OK &&
+            MH_EnableHook(addr_cb) == MH_OK &&
+            MH_EnableHook(addr_ws) == MH_OK) {
+            g_target_usens_unit = addr_cb;
+            g_target_world_update_sens = addr_ws;
+            mask |= 0x80u;
+            Logger::instance().info("RV4Hooks",
+                "Bridge Nativa uSens & AI Plan instalada em +0x139CCC0 & World::UpdateSensors (+0x13B2240) [substitui cap 7.0ms]");
+        } else {
+            Logger::instance().warn("RV4Hooks", "Falha ao instalar Bridge uSens (+0x139CCC0 / +0x13B2240)");
+        }
+    }
+
     // v0.9.0-probe: Do NOT install overhead-only cSim/EachFrame hooks by default;
     // keep the fast 4-hook v0.6.0 core (0x0F) + Async .rpt + 6 lock-free Frame Budget Probes (0x3F).
     uint8_t pmask = 0;
@@ -1456,6 +1557,8 @@ void Rv4EngineHooks::uninstall() {
     remove_probe(g_target_job_wait);
     remove_probe(g_target_sensor_main);
     remove_probe(g_target_scene_draw);
+    remove_probe(g_target_usens_unit);
+    remove_probe(g_target_world_update_sens);
     g_probe_mask.store(0, std::memory_order_release);
     if (g_target_write_file) {
         MH_DisableHook(g_target_write_file);
@@ -1532,6 +1635,10 @@ void Rv4EngineHooks::on_present_frame(float last_frame_ms, float avg_frame_ms, u
     flush_ema(g_acc_probe_job_wait, g_last_probe_job_wait_ms);
     flush_ema(g_acc_probe_sensor_main, g_last_probe_sensor_main_ms);
     flush_ema(g_acc_probe_scene_draw, g_last_probe_scene_draw_ms);
+    flush_ema(g_acc_usens_wall_ticks, g_last_usens_wall_ms);
+    g_last_usens_run.store(g_acc_usens_run.exchange(0, std::memory_order_relaxed), std::memory_order_relaxed);
+    g_last_usens_skipped.store(g_acc_usens_skipped.exchange(0, std::memory_order_relaxed), std::memory_order_relaxed);
+    g_last_ai_plan_clamps.store(g_acc_ai_plan_clamps.exchange(0, std::memory_order_relaxed), std::memory_order_relaxed);
 
     const SharedConfigPod cfg = read_cfg_lockfree();
 
@@ -1702,6 +1809,11 @@ Rv4HooksTelemetry Rv4EngineHooks::snapshot_telemetry() const noexcept {
     t.frame_budget.sensor_main_ms = g_last_probe_sensor_main_ms.load(std::memory_order_relaxed);
     t.frame_budget.scene_draw_ms = g_last_probe_scene_draw_ms.load(std::memory_order_relaxed);
     t.frame_budget.probe_mask = g_probe_mask.load(std::memory_order_relaxed);
+
+    t.usens_wall_ms = g_last_usens_wall_ms.load(std::memory_order_relaxed);
+    t.usens_units_run = g_last_usens_run.load(std::memory_order_relaxed);
+    t.usens_units_skipped = g_last_usens_skipped.load(std::memory_order_relaxed);
+    t.ai_plan_clamps = g_last_ai_plan_clamps.load(std::memory_order_relaxed);
 
     t.bench_phase_remaining_s = g_pub_bench_rem_s.load(std::memory_order_relaxed);
     t.bench_off_avg_fps = g_pub_bench_off_fps.load(std::memory_order_relaxed);

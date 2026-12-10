@@ -1,7 +1,7 @@
-# A3Perf — Planejamento Mestre Consolidado (`v0.1.0` → `v0.8.1` → `v1.0.0`)
+# A3Perf — Planejamento Mestre Consolidado (`v0.1.0` → `v0.9.0` → `v1.0.0`)
 
 **Última atualização:** 09/12/2026  
-**Versão estável atual:** **`v0.8.1-pre-alpha`** (`builds/v0.8.1/`, **10/10 CTests PASS**, **7 hooks nativos RV4 `0x7F`** + `ThreadRedistributor v8`)  
+**Versão estável atual:** **`v0.9.0-pre-alpha`** (`builds/v0.9.0/`, **10/10 CTests PASS**, **Bridge Nativa `uSens +0x139CCC0` & `World::UpdateSensors +0x13B2240`** + `Frame Budget Probe [0x3F]`)  
 **Hardware alvo:** AMD Ryzen 5 4600G (`6C/12T`, 2 CCXs: `T0..T5` e `T6..T11`) + NVIDIA GeForce RTX 5060 Ti + 24 GB RAM  
 **Jogo alvo:** Arma 3 x64 (`v2.22.154220`, `ImageBase = 0x140000000`, **sem BattlEye / `-useBE=0`**)
 

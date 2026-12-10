@@ -744,10 +744,11 @@ JobMgrUnlockResult seh_unlock_gjobmanager(const uint8_t* exe_base, uint32_t logi
         }
 
         if (spawned > 0) {
-            // Publish new context count first so GJobManager::StealJob steals across all new contexts,
-            // then publish new short worker count so GJobManager::GetWorkerCount() scales all 46 parallel systems!
+            // Publish new context count (mgr+6188: 10 -> 16) so GJobManager::StealJob steals across all 11 live enfWorkShort workers!
+            // CRITICAL (v0.9.2 fix): Do NOT mutate mgr+6184 (boot shortWorkerCount) post-boot because subsystems like
+            // sub_141A28D30 pre-allocated a fixed (bootWorkers+1)*337KB scratch buffer at boot and loop 0..GetWorkerCount()-1.
+            // Instead, uSens (172 per-unit jobs) and cSim (24 micro-chunks via tl_in_par_sim) automatically feed all 11 workers safely!
             InterlockedExchange(reinterpret_cast<volatile LONG*>(mgr + 6188u), static_cast<LONG>(cur_total_ctx + spawned));
-            InterlockedExchange(reinterpret_cast<volatile LONG*>(mgr + 6184u), static_cast<LONG>(cur_short + spawned));
             res.active_workers = cur_short + spawned;
             res.added_workers = spawned;
             res.active_contexts = cur_total_ctx + spawned;

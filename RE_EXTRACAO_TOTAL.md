@@ -63,3 +63,8 @@ Ter um **mapa completo e navegÃ¡vel do motor** (funÃ§Ãµes nomeadas, vtables/RTTI
 3. E2/E3/E4 em paralelo multiprocesso.
 4. E5/E6/E7 + Frida com o autotest.
 5. RelatÃ³rio `RE_RESULTADOS.md` com a lista priorizada de transplantes â†’ sÃ³ entÃ£o escrever cÃ³digo.
+
+## 6. Resultado E9 — auditoria de packer/ofuscação (12/12/2026, build 154245)
+- DIE: MSVC 14.43 / VS2022, assinado (Authenticode), **proteção: SteamStub x64**.
+- Seções (entropia): `.text` 6,46 (código normal, **não cifrado em disco**), `.rdata` 6,09, `.data` 5,21, `.pdata` 6,96, `.rsrc` 6,76, `.reloc` 5,46, **`.bind` 232 KB entropia 7,96 = stub SteamStub (cifrado)**, overlay 12 KB (7,66 = assinatura).
+- Conclusão: **o código do motor (.text) é analisável direto do arquivo**; SteamStub só protege o entry point (.bind). Não há ofuscação de lógica nem virtualização no RV4. Cuidado apenas para (a) não confundir o stub `.bind` com código do motor e (b) usar dump da memória (Frida/x64dbg após o entry) se alguma região mudar em runtime. Para análise estática, o .exe de disco basta.

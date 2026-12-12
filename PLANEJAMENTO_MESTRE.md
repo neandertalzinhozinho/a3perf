@@ -73,3 +73,7 @@ IDA Pro 9.3 (`D:\TOOLS\IDA\idat.exe`) com banco `brain\...\scratch\arma3_re.i64`
 
 ## 8. Cenário de referência
 Missão pesada fixa (Atlas War + 46 mods) e missão VR de 240 IA do autotest; A/B ≥3 repetições; relatório avg/p95/uso por thread/`[FrameBudget]`; promoção de fase exige p95 ≥ 5% melhor ou ≥ 3 FPS, sem crash.
+
+## 9. Status 12/12/2026
+- J1-J4 FEITOS em branch `j1-merge-245`: merge 3-way (v0.9.4 + projeto paralelo), PostSimEntities 154245=0x13EAB70, parallel_for corrigido, culling OFF + piso 2000 m, autotest copiado. v0.9.6 compilada (10/10 ctest, smoke 0, Phase10 valida exe 154245 real), empacotada em `builds\v0.9.6\`. **Pendente: teste in-game na 154245.** Risco: layout de entidade do PostSimEntities assumido igual ao 154220 (SEH protege leituras).
+- Proximo: RE-B (espera de retardatarios em GJobManager::Wait) no IDA da 154245.

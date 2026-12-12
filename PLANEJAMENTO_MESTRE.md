@@ -52,6 +52,7 @@ Métrica de sucesso: uso total de CPU ≥ 85% em cena pesada, T0 ≤ 55% do fram
 
 | Fase | Entrega | Gate (evidência obrigatória) |
 |---|---|---|
+| **RE-TOTAL** | **Extração total do exe (154220+154245): packer/ofuscação, banco 154245 + Diaphora, dump Hex-Rays completo (multiprocesso), RTTI/vtables, mapa de concorrência/alocação, Frida dinâmico, ranking de paralelização.** Plano completo: `RE_EXTRACAO_TOTAL.md` | `RE_RESULTADOS.md` com lista priorizada de transplantes (pré-requisito das Frentes B/C) |
 | **J1** | F-A: portar do projeto paralelo `detect_rv4_build` + `rv4_v245`; adicionar PostSimEntities `0x13EAB70` e demais RVAs v0.9.4 na 245 | `test_rv4_hooks` contra exe 154245 real: todas assinaturas OK |
 | **J2** | `parallel_for` corrigido + teste de worker, versão única CMake, culling visual OFF default + piso 2000 m (e gate SceneDraw automático sem pular scenery) | 10/10 ctest, smoke |
 | **J3** | Autotest autônomo (`autotest_game/standalone`, missão VR 240 IA) | roda sem usuário, relatório FrameBudget |
@@ -69,6 +70,7 @@ Regras: analisar/RE → planejar → compilar **uma vez** por marco; `--clean-fi
 IDA Pro 9.3 (`D:\TOOLS\IDA\idat.exe`) com banco `brain\...\scratch\arma3_re.i64` (154220); Ghidra 12.2 headless (método `-noanalysis`) usado pelo projeto paralelo; Frida/outras em `D:\TOOLS`. **Pendente:** criar banco IDA da 154245 e transpor RE por assinatura.
 
 ## 7. Docs
+- `RE_EXTRACAO_TOTAL.md` = plano e estado honesto da engenharia reversa (diferencial do projeto).
 - Este arquivo = única fonte de planejamento. `AUDITORIA_CRUZADA.md` = comparação dos dois projetos. `ANALISE_RE_RV4_V053/V080.md`, `ULTRAPERFARMA3/*` = histórico de RE. `README.md`, `COMO_TESTAR.md` = uso.
 
 ## 8. Cenário de referência

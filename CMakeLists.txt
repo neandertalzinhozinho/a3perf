@@ -1,5 +1,5 @@
-cmake_minimum_required(VERSION 3.20)
-project(a3perf VERSION 1.0.0 LANGUAGES C CXX)
+﻿cmake_minimum_required(VERSION 3.20)
+project(a3perf VERSION 0.9.6 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -7,6 +7,21 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 # Match Intercept static CRT (/MT in Release, /MTd in Debug) so DLL/EXE have zero VC++ redist dependency
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
+# Fonte Ãºnica de versÃ£o: project(VERSION) -> header gerado + VERSIONINFO (.rc) de exe/dll.
+set(A3PERF_VERSION ${PROJECT_VERSION})
+set(A3PERF_VERSION_MAJOR ${PROJECT_VERSION_MAJOR})
+set(A3PERF_VERSION_MINOR ${PROJECT_VERSION_MINOR})
+set(A3PERF_VERSION_PATCH ${PROJECT_VERSION_PATCH})
+configure_file(
+    "${CMAKE_SOURCE_DIR}/src/common/include/a3perf/version.hpp.in"
+    "${CMAKE_BINARY_DIR}/generated/a3perf/version.hpp" @ONLY)
+configure_file(
+    "${CMAKE_SOURCE_DIR}/src/launcher/a3perf_launcher.rc.in"
+    "${CMAKE_BINARY_DIR}/generated/a3perf_launcher.rc" @ONLY)
+configure_file(
+    "${CMAKE_SOURCE_DIR}/src/dll/a3perf_x64.rc.in"
+    "${CMAKE_BINARY_DIR}/generated/a3perf_x64.rc" @ONLY)
 
 if(MSVC)
     add_compile_options(/W4 /MP /EHsc /permissive- /utf-8)
@@ -74,6 +89,7 @@ add_library(a3perf_common STATIC
 )
 target_include_directories(a3perf_common PUBLIC
     "${CMAKE_SOURCE_DIR}/src/common/include"
+    "${CMAKE_BINARY_DIR}/generated"
     "${JSON_DIR}/include"
 )
 target_link_libraries(a3perf_common PUBLIC
@@ -84,6 +100,7 @@ target_link_libraries(a3perf_common PUBLIC
 # a3perf_x64.dll (Intercept plugin + DX11 ImGui Overlay)
 # ---------------------------------------------------------------------------
 add_library(a3perf_x64 SHARED
+    "${CMAKE_BINARY_DIR}/generated/a3perf_x64.rc"
     src/dll/dllmain.cpp
     src/dll/plugin_entry.cpp
     src/dll/dx11_hook.cpp
@@ -124,6 +141,7 @@ target_link_libraries(a3perf_x64 PRIVATE
 # a3perf_launcher.exe (Win32 + DX11 + Dear ImGui Companion App)
 # ---------------------------------------------------------------------------
 add_executable(a3perf_launcher WIN32
+    "${CMAKE_BINARY_DIR}/generated/a3perf_launcher.rc"
     src/launcher/main.cpp
     src/launcher/launcher_ui.cpp
 )

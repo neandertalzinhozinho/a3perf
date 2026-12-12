@@ -2,6 +2,7 @@
 
 #include "a3perf/injector.hpp"
 #include "a3perf/logger.hpp"
+#include "a3perf/version.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -170,7 +171,7 @@ void LauncherUI::render() {
     {
         ImGui::TextColored(kGreenBright, "A3PERF");
         ImGui::SameLine();
-        ImGui::TextColored(kMuted, "v0.9.4  //  CPU UNLOCKER & RV4 ENGINE BRIDGE");
+        ImGui::TextColored(kMuted, "%s  //  Arma 3 Multi-Core Control", a3perf::kVersionDisplay);
         ImGui::SameLine(ImGui::GetContentRegionAvail().x - 280.0f);
         ImGui::TextColored(client_online ? kGreenBright : kMuted,
                            "[%s]", client_online ? "DLL CONECTADA" : "AGUARDANDO ARMA 3");
@@ -208,11 +209,19 @@ void LauncherUI::render() {
     ImGui::PushStyleColor(ImGuiCol_Button, needs_12t_relaunch
         ? ImVec4(0.72f, 0.42f, 0.04f, 1.0f)
         : ImVec4(0.09f, 0.48f, 0.25f, 1.0f));
-    if (ImGui::Button(needs_12t_relaunch ? "Relancar 12T (Mods)" : "Iniciar Arma 3 (12T)", ImVec2(170.0f, 32.0f))) {
+    char launch_lbl[64];
+    if (needs_12t_relaunch) {
+        std::snprintf(launch_lbl, sizeof(launch_lbl), "Relancar %uT (Mods)", local_cpu_.logical_count);
+    } else {
+        std::snprintf(launch_lbl, sizeof(launch_lbl), "Iniciar Arma 3 (%uT)", local_cpu_.logical_count);
+    }
+    if (ImGui::Button(launch_lbl, ImVec2(170.0f, 32.0f))) {
         save_and_publish();
         if (callbacks_.on_launch_single) {
             callbacks_.on_launch_single(config_);
-            status_banner_ = "Arma 3 iniciado em Modo 12-Threads Nativo (-enableHT -cpuCount -exThreads=7 -hugePages)!";
+            char bb[160];
+            std::snprintf(bb, sizeof(bb), "Arma 3 iniciado multi-thread (-enableHT -cpuCount=%u -exThreads=7 -hugePages).", local_cpu_.logical_count);
+            status_banner_ = bb;
         }
     }
     ImGui::PopStyleColor();
@@ -223,7 +232,7 @@ void LauncherUI::render() {
         save_and_publish();
         if (callbacks_.on_launch_multicore) {
             callbacks_.on_launch_multicore(config_);
-            status_banner_ = "HCs conectados no Host LAN (127.0.0.1) no CCX1.";
+            status_banner_ = "HCs conectados no Host LAN (127.0.0.1).";
         }
     }
     ImGui::PopStyleColor();
@@ -296,13 +305,14 @@ void LauncherUI::render() {
                     draw_bar("Scene Draw", fb.scene_draw_ms, 4.0f);
                     draw_bar("Motor / IA", other, 10.0f);
 
-                    const bool ok_12t = (client_ft_.jobmgr_workers_active >= desired_workers);
-                    ImGui::TextColored(ok_12t ? kGreenBright : kAmber,
-                                       ok_12t
-                                           ? "CPU 100%% DESTRAVADA: %u/%u enfWorkShort Nativos | uSens: %.2fms | RPT: %u/f"
-                                           : "MODO 6N (%u/%u Workers) -> Clique em 'Relancar 12T (Mods)' acima! | uSens: %.2fms | RPT: %u/f",
-                                       client_ft_.jobmgr_workers_active, desired_workers,
+                    const bool workers_ok = (client_ft_.jobmgr_workers_active >= desired_workers);
+                    ImGui::TextColored(workers_ok ? kGreenBright : kAmber,
+                                       "enfWorkShort no boot (leitura): %u/%u esperados p/ %uT | uSens: %.2fms | RPT: %u/f",
+                                       client_ft_.jobmgr_workers_active, desired_workers, local_cpu_.logical_count,
                                        client_ft_.usens_wall_ms, client_ft_.rpt_async_writes);
+                    if (!workers_ok) {
+                        ImGui::TextDisabled("Abaixo do esperado: inicie pelo botao multi-thread acima (flags aplicadas no boot).");
+                    }
                 } else {
                     ImGui::TextDisabled("Abra o Arma 3 pela Steam (sem BattlEye) para ver a telemetria ao vivo.");
                 }
@@ -354,25 +364,30 @@ void LauncherUI::render() {
                 ImGui::TextColored(kGreenBright, "USO DA CPU  //  %.1f%% GLOBAL (%uT)", cpu.total_usage_pct, n);
                 ImGui::Separator();
 
-                ImGui::Columns(2, "InnerCcxCols", false);
-                ImGui::TextColored(kGreenSoft, "CCX0 (T0-T5)");
-                for (uint32_t i = 0; i < std::min(6u, n); ++i) {
-                    char buf[24];
-                    std::snprintf(buf, sizeof(buf), "T%02u %4.0f%%", i, cpu.core_usage_pct[i]);
-                    ImGui::PushStyleColor(ImGuiCol_PlotHistogram, usage_color(cpu.core_usage_pct[i]));
-                    ImGui::ProgressBar(cpu.core_usage_pct[i] / 100.0f, ImVec2(-1.0f, 18.0f), buf);
-                    ImGui::PopStyleColor();
+                if (n == 0u) {
+                    ImGui::TextDisabled("Sem dados de CPU.");
+                } else {
+                    const uint32_t half = (n + 1u) / 2u;
+                    ImGui::Columns(2, "InnerCpuCols", false);
+                    ImGui::TextColored(kGreenSoft, "Threads logicos 0-%u", half - 1u);
+                    for (uint32_t i = 0; i < half; ++i) {
+                        char buf[24];
+                        std::snprintf(buf, sizeof(buf), "T%02u %4.0f%%", i, cpu.core_usage_pct[i]);
+                        ImGui::PushStyleColor(ImGuiCol_PlotHistogram, usage_color(cpu.core_usage_pct[i]));
+                        ImGui::ProgressBar(cpu.core_usage_pct[i] / 100.0f, ImVec2(-1.0f, 18.0f), buf);
+                        ImGui::PopStyleColor();
+                    }
+                    ImGui::NextColumn();
+                    ImGui::TextColored(kGreenSoft, "Threads logicos %u-%u", half, n - 1u);
+                    for (uint32_t i = half; i < n; ++i) {
+                        char buf[24];
+                        std::snprintf(buf, sizeof(buf), "T%02u %4.0f%%", i, cpu.core_usage_pct[i]);
+                        ImGui::PushStyleColor(ImGuiCol_PlotHistogram, usage_color(cpu.core_usage_pct[i]));
+                        ImGui::ProgressBar(cpu.core_usage_pct[i] / 100.0f, ImVec2(-1.0f, 18.0f), buf);
+                        ImGui::PopStyleColor();
+                    }
+                    ImGui::Columns(1);
                 }
-                ImGui::NextColumn();
-                ImGui::TextColored(kGreenSoft, "CCX1 (T6-T11)");
-                for (uint32_t i = 6; i < std::min(12u, n); ++i) {
-                    char buf[24];
-                    std::snprintf(buf, sizeof(buf), "T%02u %4.0f%%", i, cpu.core_usage_pct[i]);
-                    ImGui::PushStyleColor(ImGuiCol_PlotHistogram, usage_color(cpu.core_usage_pct[i]));
-                    ImGui::ProgressBar(cpu.core_usage_pct[i] / 100.0f, ImVec2(-1.0f, 18.0f), buf);
-                    ImGui::PopStyleColor();
-                }
-                ImGui::Columns(1);
             }
             ImGui::EndChild();
 
@@ -418,7 +433,7 @@ void LauncherUI::render() {
                 }
                 ImGui::Spacing();
                 bool usens_on = config_.pod.usens_bridge_enabled != 0;
-                if (ImGui::Checkbox("Bridge uSens + AI Plan (+0x139CCC0)", &usens_on)) {
+                if (ImGui::Checkbox("Bridge uSens + AI Plan", &usens_on)) {
                     config_.pod.usens_bridge_enabled = usens_on ? 1 : 0;
                     config_.pod.preset = static_cast<uint8_t>(PresetId::Custom);
                     changed = true;
@@ -433,7 +448,7 @@ void LauncherUI::render() {
                 }
                 ImGui::Spacing();
                 bool sqf_lim = config_.pod.sqf_sched_limiter_enabled != 0;
-                if (ImGui::Checkbox("Limitador spawn (+0x373E20)", &sqf_lim)) {
+                if (ImGui::Checkbox("Limitar budget de scripts spawned", &sqf_lim)) {
                     config_.pod.sqf_sched_limiter_enabled = sqf_lim ? 1 : 0;
                     config_.pod.preset = static_cast<uint8_t>(PresetId::Custom);
                     changed = true;
@@ -443,7 +458,7 @@ void LauncherUI::render() {
                     changed = true;
                 }
                 bool rpt_on = config_.pod.async_rpt_enabled != 0;
-                if (ImGui::Checkbox("Offload Assincrono .rpt (CCX1)", &rpt_on)) {
+                if (ImGui::Checkbox("Offload assincrono .rpt (worker dedicado)", &rpt_on)) {
                     config_.pod.async_rpt_enabled = rpt_on ? 1 : 0;
                     config_.pod.preset = static_cast<uint8_t>(PresetId::Custom);
                     changed = true;
@@ -455,33 +470,34 @@ void LauncherUI::render() {
 
             ImGui::BeginChild("CfgRight", ImVec2(0.0f, 340.0f), true);
             {
-                ImGui::TextColored(kGreenBright, "CPU UNLOCKER, VISUAL & HCs");
+                ImGui::TextColored(kGreenBright, "MOTOR, VISUAL & HCs");
                 ImGui::Separator();
                 bool jm_on = config_.pod.jobmgr_unlock_enabled != 0;
-                if (ImGui::Checkbox("Desbloquear Workers GJobManager (5 -> 11 enfWorkShort)", &jm_on)) {
+                if (ImGui::Checkbox("Ler contadores do GJobManager (telemetria)", &jm_on)) {
                     config_.pod.jobmgr_unlock_enabled = jm_on ? 1 : 0;
                     changed = true;
                 }
+                ImGui::TextDisabled("Workers extras vem das flags de boot (-cpuCount), nao desta opcao.");
                 bool ws_on = config_.pod.work_stealing_chunks_enabled != 0;
-                if (ImGui::Checkbox("Work-Stealing 24 Micro-Chunks (cSim)", &ws_on)) {
+                if (ImGui::Checkbox("Chunks finos no cSim (via GetWorkerCount, se suportado)", &ws_on)) {
                     config_.pod.work_stealing_chunks_enabled = ws_on ? 1 : 0;
                     changed = true;
                 }
                 bool aff_on = config_.pod.thread_affinity_tuning != 0;
-                if (ImGui::Checkbox("Forcar Afinidade CCX0/0xFFC", &aff_on)) {
+                if (ImGui::Checkbox("Fixar afinidade (T0 + workers nos cores livres)", &aff_on)) {
                     config_.pod.thread_affinity_tuning = aff_on ? 1 : 0;
                     config_.pod.preset = static_cast<uint8_t>(PresetId::Custom);
                     changed = true;
                 }
                 bool ccx1_iso = config_.pod.ccx1_isolate_secondary != 0;
-                if (ImGui::Checkbox("Isolar Secundarias CCX1 (0xFC0)", &ccx1_iso)) {
+                if (ImGui::Checkbox("Isolar threads secundarias no 2o bloco (0xFC0, opt-in)", &ccx1_iso)) {
                     config_.pod.ccx1_isolate_secondary = ccx1_iso ? 1 : 0;
                     config_.pod.preset = static_cast<uint8_t>(PresetId::Custom);
                     changed = true;
                 }
                 ImGui::Spacing();
                 bool sim_lod = config_.pod.engine_sim_lod_enabled != 0;
-                if (ImGui::Checkbox("Escudo Anti-Bombardeio (+0x13B3580)", &sim_lod)) {
+                if (ImGui::Checkbox("LOD adaptativo de entidades", &sim_lod)) {
                     config_.pod.engine_sim_lod_enabled = sim_lod ? 1 : 0;
                     config_.pod.preset = static_cast<uint8_t>(PresetId::Custom);
                     changed = true;

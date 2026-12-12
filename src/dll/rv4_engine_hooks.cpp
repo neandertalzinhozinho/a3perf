@@ -1,5 +1,6 @@
 #include "rv4_engine_hooks.hpp"
 
+#include "a3perf/job_system.hpp"
 #include "a3perf/logger.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -17,6 +18,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cwctype>
+#include <cstdlib>
 #include <deque>
 #include <mutex>
 #include <thread>
@@ -43,6 +45,12 @@ using FnUsensUnitCallback = void(__fastcall*)(void* job_item);
 using FnWorldUpdateSens   = void(__fastcall*)(void* world, float dt);
 using FnQpcElapsedSec     = float(__fastcall*)(int64_t start_tick);
 using FnAiBrainUpdSens    = void(__fastcall*)(void* ai_brain);
+using FnJobDescInit       = void(__fastcall*)(void* desc, void* vtbl, int32_t type, int32_t flags);
+using FnJobEnqueue        = void(__fastcall*)(void* item_desc, void* desc);
+using FnJobWake           = void(__fastcall*)(void* job_mgr, void* wake_list); // {void** begin; uint64 count}
+using FnSliceItemInit     = void(__fastcall*)(void* item, void* range_pair, uint32_t ctx);
+using FnSensorInsertA     = void*(__fastcall*)(void* a, void* b, void* c);
+using FnSensorInsertB     = void(__fastcall*)(void* a, void* b);
 using FnWorkerCtxInit     = int64_t(__fastcall*)(void* ctx_ptr, int32_t ctx_id, uint32_t queue_cap);
 using FnWorkerThreadSpawn = uint8_t(__fastcall*)(void* thr_ptr, const char* name, void* ctx_ptr, void* loop_fn, uint32_t core_hint);
 using FnGetWorkerCount    = uint32_t(__fastcall*)(void* unused);
@@ -80,6 +88,18 @@ FnUsensUnitCallback g_orig_usens_unit = nullptr;
 FnWorldUpdateSens   g_orig_world_update_sens = nullptr;
 FnQpcElapsedSec     g_fn_qpc_elapsed_sec = nullptr;
 FnAiBrainUpdSens    g_fn_aibrain_update_sensors = nullptr;
+FnAiBrainUpdSens    g_orig_aibrain_hook = nullptr;
+FnJobDescInit       g_fn_desc_init = nullptr;
+FnJobEnqueue        g_fn_job_enqueue = nullptr;
+FnJobWake           g_fn_job_wake = nullptr;
+FnSliceItemInit     g_fn_slice_init = nullptr;
+FnSensorInsertA     g_orig_insert_a = nullptr;
+FnSensorInsertB     g_orig_insert_b = nullptr;
+bool                g_transplant_api_ready = false;
+std::atomic<bool>   g_transplant_active{false};
+std::mutex          g_sensor_insert_mu;
+thread_local bool   tl_usens_capture = false;
+std::vector<void*>  g_usens_capture_queue;
 FnWorkerCtxInit     g_fn_worker_ctx_init = nullptr;
 FnWorkerThreadSpawn g_fn_worker_thread_spawn = nullptr;
 void*               g_addr_enfworkshort_loop = nullptr;
@@ -108,6 +128,103 @@ void*               g_target_write_file = nullptr;
 void*               g_target_flush_file = nullptr;
 
 const uint8_t*      g_exe_base = nullptr;
+
+// Tabela RVA ativa selecionada em install() pela build detectada (RE-0b).
+// Campos zerados = não remapeados nesta build: hook/ponteiro correspondente fica desligado.
+struct ActiveRv4Table {
+    Rv4BuildId build = Rv4BuildId::Unknown;
+    uint32_t prepare_render = 0, update_entities = 0, sqf_vm = 0, script_vm_sim = 0;
+    uint32_t trigger_meh = 0, sim_scripts = 0, sim_ai = 0, par_sim = 0, job_wait = 0;
+    uint32_t sensor_list = 0, scene_draw = 0, csim_dowork = 0, eh_item_eval = 0;
+    uint32_t usens_cb = 0, world_sens = 0, qpc = 0, aibrain = 0;
+    uint32_t worker_ctx = 0, worker_spawn = 0, enf_loop = 0, get_worker_count = 0;
+    uint32_t pause_a = 0, pause_b = 0, subsys1970 = 0, subsys1978 = 0;
+    uint32_t gworld = 0, gjobmanager_ptr = 0, sound_scene = 0, sound_gate = 0, pause_flag = 0, nil_vtbl = 0;
+    uint32_t post_sim = 0;
+    uint32_t desc_init = 0, job_enqueue = 0, job_wake = 0, slice_init = 0, slice_thunk = 0, insert_a = 0, insert_b = 0;
+};
+ActiveRv4Table g_active{};
+
+ActiveRv4Table make_active_table(Rv4BuildId build) noexcept {
+    ActiveRv4Table t{};
+    t.build = build;
+    if (build == Rv4BuildId::V222_154220) {
+        t.prepare_render = rv4_v222::kRvaPrepareRenderCell;
+        t.update_entities = rv4_v222::kRvaUpdateEntities;
+        t.sqf_vm = rv4_v222::kRvaSqfVmExecute;
+        t.script_vm_sim = rv4_v222::kRvaScriptVmSimulate;
+        t.trigger_meh = rv4_v222::kRvaTriggerMissionEH;
+        t.sim_scripts = rv4_v222::kRvaSimulateScripts;
+        t.sim_ai = rv4_v222::kRvaSimulateAI;
+        t.par_sim = rv4_v222::kRvaSimEntParallel;
+        t.job_wait = rv4_v222::kRvaJobManagerWait;
+        t.sensor_list = rv4_v222::kRvaMainSimSensorList;
+        t.scene_draw = rv4_v222::kRvaSceneDraw;
+        t.csim_dowork = rv4_v222::kRvaCSimDoWork;
+        t.eh_item_eval = rv4_v222::kRvaEhItemEvaluate;
+        t.usens_cb = rv4_v222::kRvaUsensUnitCallback;
+        t.world_sens = rv4_v222::kRvaWorldUpdateSens;
+        t.qpc = rv4_v222::kRvaQpcElapsedSec;
+        t.aibrain = rv4_v222::kRvaAiBrainUpdSens;
+        t.worker_ctx = rv4_v222::kRvaWorkerCtxInit;
+        t.worker_spawn = rv4_v222::kRvaWorkerThreadSpawn;
+        t.enf_loop = rv4_v222::kRvaEnfWorkShortLoop;
+        t.get_worker_count = rv4_v222::kRvaGetWorkerCount;
+        t.pause_a = rv4_v222::kRvaCheckPauseA;
+        t.pause_b = rv4_v222::kRvaCheckPauseB;
+        t.subsys1970 = rv4_v222::kRvaSubsys1970;
+        t.subsys1978 = rv4_v222::kRvaSubsys1978;
+        t.gworld = rv4_v222::kRvaGWorld;
+        t.gjobmanager_ptr = rv4_v222::kRvaGJobManagerPtr;
+        t.sound_scene = rv4_v222::kRvaGSoundScene;
+        t.sound_gate = rv4_v222::kRvaSoundGate;
+        t.pause_flag = rv4_v222::kRvaPauseFlag;
+        t.nil_vtbl = rv4_v222::kRvaGameValueNilVtbl;
+        t.post_sim = rv4_v222::kRvaPostSimEntities;
+    } else if (build == Rv4BuildId::V222_154245) {
+        // Só o remapeado com evidência (scan AOB 11/12/2026); restante fica 0 até o xref.
+        t.prepare_render = rv4_v245::kRvaPrepareRenderCell;
+        t.update_entities = rv4_v245::kRvaUpdateEntities;
+        t.sqf_vm = rv4_v245::kRvaSqfVmExecute;
+        t.script_vm_sim = rv4_v245::kRvaScriptVmSimulate;
+        t.trigger_meh = rv4_v245::kRvaTriggerMissionEH;
+        t.sim_scripts = rv4_v245::kRvaSimulateScripts;
+        t.sim_ai = rv4_v245::kRvaSimulateAI;
+        t.sensor_list = rv4_v245::kRvaMainSimSensorList;
+        t.world_sens = rv4_v245::kRvaWorldUpdateSens;
+        t.usens_cb = rv4_v245::kRvaUsensUnitCallback;
+        t.aibrain = rv4_v245::kRvaAiBrainUpdSens;
+        t.enf_loop = rv4_v245::kRvaEnfWorkShortLoop;
+        t.get_worker_count = rv4_v245::kRvaGetWorkerCount;
+        t.subsys1970 = rv4_v245::kRvaSubsys1970;
+        t.subsys1978 = rv4_v245::kRvaSubsys1978;
+        t.gworld = rv4_v245::kRvaGWorld;
+        t.gjobmanager_ptr = rv4_v245::kRvaGJobManagerPtr;
+        // RE-0c (11/12/2026): xref/decompilação — probes, som/pausa e QPC agora ativos na 154245.
+        t.par_sim = rv4_v245::kRvaSimEntParallel;
+        t.job_wait = rv4_v245::kRvaJobManagerWait;
+        t.scene_draw = rv4_v245::kRvaSceneDraw;
+        t.csim_dowork = rv4_v245::kRvaCSimDoWork;
+        t.eh_item_eval = rv4_v245::kRvaEhItemEvaluate;
+        t.qpc = rv4_v245::kRvaQpcElapsedSec;
+        t.pause_a = rv4_v245::kRvaCheckPauseA;
+        t.pause_b = rv4_v245::kRvaCheckPauseB;
+        t.sound_scene = rv4_v245::kRvaGSoundScene;
+        t.sound_gate = rv4_v245::kRvaSoundGate;
+        t.pause_flag = rv4_v245::kRvaPauseFlag;
+        t.post_sim = rv4_v245::kRvaPostSimEntities;
+        t.worker_ctx = rv4_v245::kRvaWorkerCtxInit;
+        t.worker_spawn = rv4_v245::kRvaWorkerThreadSpawn;
+        t.desc_init = rv4_v245::kRvaJobDescInit;
+        t.job_enqueue = rv4_v245::kRvaJobEnqueue;
+        t.job_wake = rv4_v245::kRvaJobWake;
+        t.slice_init = rv4_v245::kRvaSliceItemInit;
+        t.slice_thunk = rv4_v245::kRvaSliceThunk;
+        t.insert_a = rv4_v245::kRvaSensorInsertA;
+        t.insert_b = rv4_v245::kRvaSensorInsertB;
+    }
+    return t;
+}
 size_t              g_exe_size = 0;
 FnCheckPause        g_fn_pause_a = nullptr;
 FnCheckPause        g_fn_pause_b = nullptr;
@@ -341,7 +458,7 @@ void seh_vhc_filter_csim_deferred(const uint8_t* exe_base,
             return;
         }
 
-        const uintptr_t gworld = *reinterpret_cast<const uintptr_t*>(exe_base + rv4_v222::kRvaGWorld);
+        const uintptr_t gworld = *reinterpret_cast<const uintptr_t*>(exe_base + g_active.gworld);
         if (gworld < 0x10000u) {
             *out_kept = static_cast<uint32_t>(def_cnt);
             return;
@@ -742,11 +859,11 @@ struct JobMgrUnlockResult {
 // ALL 12 per-worker scratch buffers cleanly at millisecond 0 — zero crash risk!
 JobMgrUnlockResult seh_unlock_gjobmanager(const uint8_t* exe_base, uint32_t logical_cpus) noexcept {
     JobMgrUnlockResult res{false, 0, 0, 0, 0};
-    if (!exe_base) {
+    if (!exe_base || g_active.gjobmanager_ptr == 0) {
         return res;
     }
     __try {
-        const uintptr_t mgr = *reinterpret_cast<const uintptr_t*>(exe_base + rv4_v222::kRvaGJobManagerPtr);
+        const uintptr_t mgr = *reinterpret_cast<const uintptr_t*>(exe_base + g_active.gjobmanager_ptr);
         if (mgr < 0x10000u) return res;
 
         const uint32_t cur_short = *reinterpret_cast<const uint32_t*>(mgr + 6184u);
@@ -882,6 +999,158 @@ void __fastcall hooked_usens_unit_callback(void* job_item) {
     }
 }
 
+// ===== EXP-1 v2 (RE-1e pivô): transplante de sensores via WorkerPool próprio (154245, default ON automático) =====
+// Decisão do usuário (11/12/2026): nasce ligado; circuit-breaker desliga na sessão ao 1º fault de worker.
+// A v1 (fila do motor) crashou: o desc é singleton persistente (0x14254EA80) com protocolo
+// wake/geração não replicável por transliteração. A v2 usa o WorkerPool corrigido:
+// o AiBrainUpdSens e suas callees exportadas não usam TLS (grep GS_OFFSET só no job-system),
+// e os inserts em listas da unidade (FUN_1407CDFA0/FUN_1407C74B0) são serializados por mutex.
+WorkerPool g_transplant_pool;
+std::once_flag g_transplant_pool_once;
+std::atomic<bool> g_transplant_tripped{false}; // breaker: fault em worker -> desliga na sessão
+std::atomic<uint64_t> g_fault_addr{0};
+thread_local bool tl_in_transplant_aibrain = false;
+// VEH diagnostico: grava endereco do fault apenas no contexto AiBrain transplantado (x64 nao tem _exception_info).
+LONG WINAPI transplant_fault_veh(EXCEPTION_POINTERS* info) noexcept {
+    if (tl_in_transplant_aibrain && info && info->ExceptionRecord &&
+        info->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
+        g_fault_addr.store(reinterpret_cast<uint64_t>(info->ExceptionRecord->ExceptionAddress), std::memory_order_relaxed);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+bool ensure_transplant_pool() {
+    std::call_once(g_transplant_pool_once, []() {
+        AddVectoredExceptionHandler(1, &transplant_fault_veh);
+        g_transplant_pool.start(4, 0);
+    });
+    return g_transplant_pool.thread_count() > 0;
+}
+
+void __fastcall hooked_aibrain(void* unit) {
+    if (tl_usens_capture) {
+        if (unit) g_usens_capture_queue.push_back(unit);
+        return;
+    }
+    g_orig_aibrain_hook(unit);
+}
+
+void* __fastcall hooked_sensor_insert_a(void* a, void* b, void* c) {
+    if (g_transplant_active.load(std::memory_order_relaxed)) {
+        std::lock_guard<std::mutex> lk(g_sensor_insert_mu);
+        return g_orig_insert_a(a, b, c);
+    }
+    return g_orig_insert_a(a, b, c);
+}
+
+void __fastcall hooked_sensor_insert_b(void* a, void* b) {
+    if (g_transplant_active.load(std::memory_order_relaxed)) {
+        std::lock_guard<std::mutex> lk(g_sensor_insert_mu);
+        g_orig_insert_b(a, b);
+        return;
+    }
+    g_orig_insert_b(a, b);
+}
+
+// Helper SEH isolado (sem C++ EH/objetos na mesma função — MSVC C2712/C2713).
+bool call_aibrain_seh(void* unit, uint32_t* out_code = nullptr, uint64_t* out_addr = nullptr) noexcept {
+    tl_in_transplant_aibrain = true;
+    __try {
+        g_orig_aibrain_hook(unit);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        tl_in_transplant_aibrain = false;
+        if (out_code) *out_code = static_cast<uint32_t>(_exception_code());
+        if (out_addr) *out_addr = g_fault_addr.load(std::memory_order_relaxed);
+        return false;
+    }
+    tl_in_transplant_aibrain = false;
+    return true;
+}
+
+// Retorna: 0 = não submetido (fallback sequencial), 1 = processado.
+// v3 (race intermitente entre unidades em paralelo, 12/12/2026): fault de UMA
+// unidade pula só ela (sensor dela atrasa 1 frame); breaker só após 30 faults
+// acumulados na sessão. Fallback apenas para unidades não tentadas.
+int try_submit_sensor_transplant(std::vector<void*>& units) noexcept {
+    const size_t total = units.size();
+    if (total < 16 || !g_orig_aibrain_hook || !ensure_transplant_pool()) {
+        return 0;
+    }
+    std::vector<uint8_t> done(total, 0); // 0=pendente 1=ok 2=fault-skip (indices disjuntos por worker)
+    std::atomic<uint32_t> faults{0};
+    std::atomic<uint32_t> fault_code{0};
+    std::atomic<uint64_t> fault_addr{0};
+    std::atomic<uint64_t> fault_unit{0};
+    std::atomic<uint64_t> fault_index{UINT64_MAX};
+    try {
+        g_transplant_pool.parallel_for(total, 16, [&](size_t b, size_t e) {
+            for (size_t i = b; i < e; ++i) {
+                void* unit = units[i];
+                if (!unit) { done[i] = 1; continue; }
+                uint32_t code = 0;
+                uint64_t addr = 0;
+                if (!call_aibrain_seh(unit, &code, &addr)) {
+                    uint32_t expected = 0;
+                    if (fault_code.compare_exchange_strong(expected, code)) {
+                        fault_addr.store(addr, std::memory_order_relaxed);
+                        fault_unit.store(reinterpret_cast<uint64_t>(unit), std::memory_order_relaxed);
+                        fault_index.store(static_cast<uint64_t>(i), std::memory_order_relaxed);
+                    }
+                    done[i] = 2;
+                    faults.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                done[i] = 1;
+                g_acc_usens_run.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    } catch (...) {
+        faults.fetch_add(1, std::memory_order_relaxed);
+    }
+    const uint32_t n_faults = faults.load(std::memory_order_relaxed);
+    if (n_faults > 0) {
+        static std::atomic<uint64_t> s_last_diag_ms{0};
+        const uint64_t now_ms = GetTickCount64();
+        if (now_ms - s_last_diag_ms.load(std::memory_order_relaxed) >= 5000) {
+            s_last_diag_ms.store(now_ms, std::memory_order_relaxed);
+            char diag[256];
+            const uint64_t fa = fault_addr.load(std::memory_order_relaxed);
+            const uint64_t rva = (g_exe_base && fa >= reinterpret_cast<uint64_t>(g_exe_base))
+                                     ? fa - reinterpret_cast<uint64_t>(g_exe_base) : fa;
+            std::snprintf(diag, sizeof(diag),
+                          "EXP-1 fault diag: code=0x%08X addr_rva=0x%llX unit=0x%llX idx=%llu faults=%u (unidade pulada)",
+                          fault_code.load(std::memory_order_relaxed),
+                          static_cast<unsigned long long>(rva),
+                          static_cast<unsigned long long>(fault_unit.load(std::memory_order_relaxed)),
+                          static_cast<unsigned long long>(fault_index.load(std::memory_order_relaxed)),
+                          n_faults);
+            Logger::instance().warn("RV4Hooks", diag);
+        }
+        // Fallback apenas para unidades nao tentadas (nunca reprocessa ok/fault-skip).
+        for (size_t i = 0; i < total; ++i) {
+            if (done[i] != 0 || !units[i]) continue;
+            if (!call_aibrain_seh(units[i])) { done[i] = 2; continue; }
+            done[i] = 1;
+            g_acc_usens_run.fetch_add(1, std::memory_order_relaxed);
+        }
+        // Breaker por contagem acumulada na sessao.
+        static std::atomic<uint64_t> s_fault_total{0};
+        const uint64_t ft = s_fault_total.fetch_add(n_faults, std::memory_order_relaxed) + n_faults;
+        if (ft > 30 && !g_transplant_tripped.exchange(true, std::memory_order_acq_rel)) {
+            SharedConfigPod cfg = read_cfg_lockfree();
+            cfg.usens_transplant_enabled = 0;
+            Rv4EngineHooks::instance().set_config(cfg);
+            char buf[256];
+            std::snprintf(buf, sizeof(buf),
+                          "EXP-1 AUTO-DESLIGADO: %llu faults acumulados — sequencial nesta sessao (p/ desligar de vez: F9)",
+                          static_cast<unsigned long long>(ft));
+            Logger::instance().error("RV4Hooks", buf);
+        }
+    }
+    return 1;
+}
+
+
 void __fastcall hooked_world_update_sensors(void* world, float dt) {
     g_frame_usens_dispatched.store(0u, std::memory_order_relaxed);
     if (world && !g_bench_bypass.load(std::memory_order_relaxed)) {
@@ -901,7 +1170,68 @@ void __fastcall hooked_world_update_sensors(void* world, float dt) {
     }
     LARGE_INTEGER t0{}, t1{};
     QueryPerformanceCounter(&t0);
-    g_orig_world_update_sens(world, dt);
+
+    const SharedConfigPod cfg_now = read_cfg_lockfree();
+    const bool transplant_on = cfg_now.enabled != 0 && cfg_now.usens_transplant_enabled != 0 &&
+                               g_transplant_api_ready && !g_transplant_tripped.load(std::memory_order_relaxed) &&
+                               !g_bench_bypass.load(std::memory_order_relaxed);
+    {   // Diagnostico EXP-1 (uma vez): por que o transplante esta (ou nao) engatando.
+        static std::atomic<uint64_t> s_usens_calls{0};
+        if (s_usens_calls.fetch_add(1, std::memory_order_relaxed) == 0) {
+            char buf[256];
+            std::snprintf(buf, sizeof(buf),
+                          "EXP-1 diag: 1a chamada WorldUpdateSens enabled=%u transplant=%u api_ready=%d bench_bypass=%d tripped=%d",
+                          static_cast<unsigned>(cfg_now.enabled), static_cast<unsigned>(cfg_now.usens_transplant_enabled),
+                          g_transplant_api_ready ? 1 : 0,
+                          g_bench_bypass.load(std::memory_order_relaxed) ? 1 : 0,
+                          g_transplant_tripped.load(std::memory_order_relaxed) ? 1 : 0);
+            Logger::instance().info("RV4Hooks", buf);
+        }
+    }
+    if (transplant_on) {
+        // EXP-1: captura as unidades na chamada original (hook AiBrain só enfileira),
+        // processa as fatias no WorkerPool próprio e aguarda — tudo dentro deste frame.
+        g_usens_capture_queue.clear();
+        tl_usens_capture = true;
+        g_orig_world_update_sens(world, dt);
+        tl_usens_capture = false;
+        {   // Diagnostico EXP-1 (uma vez por marco): tamanho da captura por frame.
+            static std::atomic<bool> s_seen_any{false};
+            static std::atomic<bool> s_seen_big{false};
+            const size_t cap_n = g_usens_capture_queue.size();
+            char buf[192];
+            if (cap_n > 0 && !s_seen_any.exchange(true, std::memory_order_relaxed)) {
+                std::snprintf(buf, sizeof(buf), "EXP-1 diag: captura inicial de %zu unidades/frame", cap_n);
+                Logger::instance().info("RV4Hooks", buf);
+            }
+            if (cap_n >= 64 && !s_seen_big.exchange(true, std::memory_order_relaxed)) {
+                std::snprintf(buf, sizeof(buf), "EXP-1 diag: captura >=64 (%zu unidades) — submit ao pool armado", cap_n);
+                Logger::instance().info("RV4Hooks", buf);
+            }
+        }
+        g_transplant_active.store(true, std::memory_order_relaxed);
+        const int sub = try_submit_sensor_transplant(g_usens_capture_queue);
+        g_transplant_active.store(false, std::memory_order_relaxed);
+        if (sub == 1) {   // Diagnostico EXP-1 (uma vez): primeiro submit real ao pool.
+            static std::atomic<bool> s_seen_submit{false};
+            if (!s_seen_submit.exchange(true, std::memory_order_relaxed)) {
+                char buf[192];
+                std::snprintf(buf, sizeof(buf), "EXP-1 diag: primeiro submit ao pool (%zu unidades)", g_usens_capture_queue.size());
+                Logger::instance().info("RV4Hooks", buf);
+            }
+        }
+        if (sub == 0) {
+            for (void* unit : g_usens_capture_queue) {
+                if (unit) {
+                    g_orig_aibrain_hook(unit);
+                    g_acc_usens_run.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        }
+        g_usens_capture_queue.clear();
+    } else {
+        g_orig_world_update_sens(world, dt);
+    }
     QueryPerformanceCounter(&t1);
     if (t1.QuadPart > t0.QuadPart) {
         g_acc_usens_wall_ticks.fetch_add(static_cast<uint64_t>(t1.QuadPart - t0.QuadPart), std::memory_order_relaxed);
@@ -1097,7 +1427,7 @@ void* __fastcall hooked_eh_item_evaluate(void* eh_code, void* out_ret, void* gam
                 ++e.win_skipped;
                 g_acc_eachframe_skipped.fetch_add(1, std::memory_order_relaxed);
                 auto* out_q = reinterpret_cast<uintptr_t*>(out_ret);
-                out_q[0] = reinterpret_cast<uintptr_t>(g_exe_base + rv4_v222::kRvaGameValueNilVtbl);
+                out_q[0] = reinterpret_cast<uintptr_t>(g_exe_base + g_active.nil_vtbl);
                 out_q[1] = 0;
                 return out_ret;
             }
@@ -1158,7 +1488,7 @@ bool seh_extract_cell_info(const uint8_t* exe_base,
                            CellEvalInfoPod* out_info) noexcept {
     if (!exe_base || !pass_ctx || !grid_cell || !out_info) return false;
     __try {
-        const uintptr_t gworld = *reinterpret_cast<const uintptr_t*>(exe_base + rv4_v222::kRvaGWorld);
+        const uintptr_t gworld = *reinterpret_cast<const uintptr_t*>(exe_base + g_active.gworld);
         if (gworld < 0x10000u) return false;
 
         const uintptr_t cam_frame = *reinterpret_cast<const uintptr_t*>(gworld + 0xDF0u);
@@ -1344,8 +1674,11 @@ bool seh_execute_throttled_update_entities(const uint8_t* exe_base,
                                            uint32_t* out_throttled) noexcept {
     if (!exe_base || !world || !cfg) return false;
     __try {
-        void* sound_scene = *reinterpret_cast<void* const*>(exe_base + rv4_v222::kRvaGSoundScene);
-        const uintptr_t sound_gate = *reinterpret_cast<const uintptr_t*>(exe_base + rv4_v222::kRvaSoundGate);
+        if (g_active.sound_scene == 0 || g_active.sound_gate == 0) {
+            return false; // Globais de som não remapeados nesta build: deixar o nativo intacto
+        }
+        void* sound_scene = *reinterpret_cast<void* const*>(exe_base + g_active.sound_scene);
+        const uintptr_t sound_gate = *reinterpret_cast<const uintptr_t*>(exe_base + g_active.sound_gate);
         if (!sound_scene || sound_gate == 0u) {
             return true; // Native function exits immediately when GSoundScene or gate is null
         }
@@ -1368,7 +1701,7 @@ bool seh_execute_throttled_update_entities(const uint8_t* exe_base,
         const Vec3 cam_pos_val = *cam_pos;
         const float near_r = std::max(50.0f, cfg->engine_near_full_sim_dist_m);
         const float near_sq = near_r * near_r;
-        const uintptr_t gworld_global_addr = reinterpret_cast<uintptr_t>(exe_base + rv4_v222::kRvaGWorld);
+        const uintptr_t gworld_global_addr = reinterpret_cast<uintptr_t>(exe_base + g_active.gworld);
 
         bool pause_checked = false;
         bool is_paused = false;
@@ -1381,8 +1714,9 @@ bool seh_execute_throttled_update_entities(const uint8_t* exe_base,
             if (desc.pause_gated) {
                 if (!pause_checked) {
                     pause_checked = true;
-                    const uint8_t flag_fd = *reinterpret_cast<const uint8_t*>(exe_base + rv4_v222::kRvaPauseFlag);
-                    is_paused = g_fn_pause_a() || g_fn_pause_b() || (flag_fd != 0u);
+                    const uint8_t flag_fd = (g_active.pause_flag != 0)
+                        ? *reinterpret_cast<const uint8_t*>(exe_base + g_active.pause_flag) : 0u;
+                    is_paused = (g_fn_pause_a && g_fn_pause_a()) || (g_fn_pause_b && g_fn_pause_b()) || (flag_fd != 0u);
                 }
                 if (is_paused) {
                     continue;
@@ -1405,11 +1739,15 @@ bool seh_execute_throttled_update_entities(const uint8_t* exe_base,
             }
         }
 
-        if (void* sub1970 = *reinterpret_cast<void* const*>(w + 0x1970u)) {
-            g_fn_subsys_1970(sub1970, delta_t, cam_pos);
+        if (g_fn_subsys_1970) {
+            if (void* sub1970 = *reinterpret_cast<void* const*>(w + 0x1970u)) {
+                g_fn_subsys_1970(sub1970, delta_t, cam_pos);
+            }
         }
-        if (void* sub1978 = *reinterpret_cast<void* const*>(w + 0x1978u)) {
-            g_fn_subsys_1978(sub1978);
+        if (g_fn_subsys_1978) {
+            if (void* sub1978 = *reinterpret_cast<void* const*>(w + 0x1978u)) {
+                g_fn_subsys_1978(sub1978);
+            }
         }
 
         *out_updated = updated;
@@ -1489,7 +1827,7 @@ thread_local PostSimTlsCtx tl_post_sim_ctx{};
 bool seh_read_camera_pos(const uint8_t* exe_base, Vec3* out_cam) noexcept {
     if (!exe_base || !out_cam) return false;
     __try {
-        const uintptr_t gworld = *reinterpret_cast<const uintptr_t*>(exe_base + rv4_v222::kRvaGWorld);
+        const uintptr_t gworld = g_active.gworld ? *reinterpret_cast<const uintptr_t*>(exe_base + g_active.gworld) : 0u;
         if (gworld < 0x10000u) return false;
         const uintptr_t cam_frame = *reinterpret_cast<const uintptr_t*>(gworld + 0xDF0u);
         if (cam_frame < 0x10000u) return false;
@@ -1598,11 +1936,24 @@ uint8_t Rv4EngineHooks::install() {
     g_exe_base = reinterpret_cast<const uint8_t*>(mi.lpBaseOfDll);
     g_exe_size = static_cast<size_t>(mi.SizeOfImage);
 
-    const Rv4SignatureReport sig = verify_rv4_v222_image(g_exe_base, g_exe_size);
+    const Rv4BuildId build_id = detect_rv4_build(g_exe_base, g_exe_size);
+    g_active = make_active_table(build_id);
+    const Rv4SignatureReport sig = (build_id == Rv4BuildId::V222_154245)
+        ? verify_rv4_v245_image(g_exe_base, g_exe_size)
+        : verify_rv4_v222_image(g_exe_base, g_exe_size);
     if (!sig.prepare_render_ok && !sig.update_entities_ok && !sig.sqf_vm_ok && !sig.script_vm_sim_ok && !sig.csim_dowork_ok) {
-        Logger::instance().warn("RV4Hooks",
-            "Assinaturas RV4 v2.22 nao encontradas neste executavel - hooks nativos desativados com seguranca.");
+        char bbuf[128];
+        std::snprintf(bbuf, sizeof(bbuf),
+            "Assinaturas RV4 nao encontradas neste executavel (build=%u) - hooks nativos desativados com seguranca.",
+            static_cast<unsigned>(build_id));
+        Logger::instance().warn("RV4Hooks", bbuf);
         return 0;
+    }
+    {
+        char bbuf[128];
+        std::snprintf(bbuf, sizeof(bbuf), "RV4 build detectada: %u (tabela ativa remapeada; campos 0 = hooks daquela função desligados)",
+                      static_cast<unsigned>(build_id));
+        Logger::instance().info("RV4Hooks", bbuf);
     }
 
     LARGE_INTEGER freq{};
@@ -1618,73 +1969,92 @@ uint8_t Rv4EngineHooks::install() {
     uint8_t mask = 0;
 
     if (sig.prepare_render_ok) {
-        void* addr = const_cast<uint8_t*>(g_exe_base + rv4_v222::kRvaPrepareRenderCell);
+        void* addr = const_cast<uint8_t*>(g_exe_base + g_active.prepare_render);
         if (MH_CreateHook(addr, reinterpret_cast<void*>(&hooked_prepare_render_cell),
                           reinterpret_cast<void**>(&g_orig_prepare_render)) == MH_OK &&
             MH_EnableHook(addr) == MH_OK) {
             g_target_prepare_render = addr;
             mask |= 0x01u;
-            Logger::instance().info("RV4Hooks",
-                "Hook Culling Visual Nativo instalado em Scene::ObjectListPrepareRender (+0x13B9280)");
+            char hbuf[160];
+            std::snprintf(hbuf, sizeof(hbuf),
+                "Hook Culling Visual Nativo instalado em Scene::ObjectListPrepareRender (+0x%X) [build %u]",
+                g_active.prepare_render, static_cast<unsigned>(build_id));
+            Logger::instance().info("RV4Hooks", hbuf);
         } else {
-            Logger::instance().warn("RV4Hooks", "Falha ao instalar hook PrepareRenderCell (+0x13B9280)");
+            char hbuf[128];
+            std::snprintf(hbuf, sizeof(hbuf), "Falha ao instalar hook PrepareRenderCell (+0x%X)", g_active.prepare_render);
+            Logger::instance().warn("RV4Hooks", hbuf);
         }
     }
 
     if (sig.update_entities_ok) {
-        g_fn_pause_a     = reinterpret_cast<FnCheckPause>(const_cast<uint8_t*>(g_exe_base + rv4_v222::kRvaCheckPauseA));
-        g_fn_pause_b     = reinterpret_cast<FnCheckPause>(const_cast<uint8_t*>(g_exe_base + rv4_v222::kRvaCheckPauseB));
-        g_fn_subsys_1970 = reinterpret_cast<FnSubsys1970>(const_cast<uint8_t*>(g_exe_base + rv4_v222::kRvaSubsys1970));
-        g_fn_subsys_1978 = reinterpret_cast<FnSubsys1978>(const_cast<uint8_t*>(g_exe_base + rv4_v222::kRvaSubsys1978));
+        g_fn_pause_a     = g_active.pause_a ? reinterpret_cast<FnCheckPause>(const_cast<uint8_t*>(g_exe_base + g_active.pause_a)) : nullptr;
+        g_fn_pause_b     = g_active.pause_b ? reinterpret_cast<FnCheckPause>(const_cast<uint8_t*>(g_exe_base + g_active.pause_b)) : nullptr;
+        g_fn_subsys_1970 = g_active.subsys1970 ? reinterpret_cast<FnSubsys1970>(const_cast<uint8_t*>(g_exe_base + g_active.subsys1970)) : nullptr;
+        g_fn_subsys_1978 = g_active.subsys1978 ? reinterpret_cast<FnSubsys1978>(const_cast<uint8_t*>(g_exe_base + g_active.subsys1978)) : nullptr;
 
-        void* addr = const_cast<uint8_t*>(g_exe_base + rv4_v222::kRvaUpdateEntities);
+        void* addr = const_cast<uint8_t*>(g_exe_base + g_active.update_entities);
         if (MH_CreateHook(addr, reinterpret_cast<void*>(&hooked_update_entities),
                           reinterpret_cast<void**>(&g_orig_update_entities)) == MH_OK &&
             MH_EnableHook(addr) == MH_OK) {
             g_target_update_entities = addr;
             mask |= 0x02u;
-            Logger::instance().info("RV4Hooks",
-                "Hook LOD Adaptativo & Anti-Bombardeio instalado em World::UpdateEntities (+0x13B3580)");
+            char hbuf[192];
+            std::snprintf(hbuf, sizeof(hbuf),
+                "Hook LOD instalado em World::UpdateEntities (+0x%X) [build %u]%s",
+                g_active.update_entities, static_cast<unsigned>(build_id),
+                (g_active.sound_scene == 0 || g_active.pause_a == 0) ? " (detour delega ao nativo: som/pausa nao remapeados)" : "");
+            Logger::instance().info("RV4Hooks", hbuf);
         } else {
-            Logger::instance().warn("RV4Hooks", "Falha ao instalar hook UpdateEntities (+0x13B3580)");
+            char hbuf[128];
+            std::snprintf(hbuf, sizeof(hbuf), "Falha ao instalar hook UpdateEntities (+0x%X)", g_active.update_entities);
+            Logger::instance().warn("RV4Hooks", hbuf);
         }
     }
 
     if (sig.sqf_vm_ok) {
-        void* addr = const_cast<uint8_t*>(g_exe_base + rv4_v222::kRvaSqfVmExecute);
+        void* addr = const_cast<uint8_t*>(g_exe_base + g_active.sqf_vm);
         if (MH_CreateHook(addr, reinterpret_cast<void*>(&hooked_sqf_vm_execute),
                           reinterpret_cast<void**>(&g_orig_sqf_vm_execute)) == MH_OK &&
             MH_EnableHook(addr) == MH_OK) {
             g_target_sqf_vm_execute = addr;
             mask |= 0x04u;
-            Logger::instance().info("RV4Hooks",
-                "Instrumentacao SQF VM instalada em GameState::Execute (+0x3603A0) [Sched/Unsched split]");
+            char hbuf[192];
+            std::snprintf(hbuf, sizeof(hbuf),
+                "Instrumentacao SQF VM instalada em GameState::Execute (+0x%X) [build %u; Sched/Unsched split]",
+                g_active.sqf_vm, static_cast<unsigned>(build_id));
+            Logger::instance().info("RV4Hooks", hbuf);
         } else {
-            Logger::instance().warn("RV4Hooks", "Falha ao instalar instrumentacao SQF VM (+0x3603A0)");
+            char hbuf[128];
+            std::snprintf(hbuf, sizeof(hbuf), "Falha ao instalar instrumentacao SQF VM (+0x%X)", g_active.sqf_vm);
+            Logger::instance().warn("RV4Hooks", hbuf);
         }
     }
 
     if (sig.script_vm_sim_ok) {
-        void* addr = const_cast<uint8_t*>(g_exe_base + rv4_v222::kRvaScriptVmSimulate);
+        void* addr = const_cast<uint8_t*>(g_exe_base + g_active.script_vm_sim);
         if (MH_CreateHook(addr, reinterpret_cast<void*>(&hooked_script_vm_simulate),
                           reinterpret_cast<void**>(&g_orig_script_vm_sim)) == MH_OK &&
             MH_EnableHook(addr) == MH_OK) {
             g_target_script_vm_sim = addr;
             mask |= 0x08u;
-            Logger::instance().info("RV4Hooks",
-                "Limitador adaptativo do Scheduler SQF instalado em ScriptVM::Simulate (+0x373E20)");
+            char hbuf[192];
+            std::snprintf(hbuf, sizeof(hbuf),
+                "Limitador adaptativo do Scheduler SQF instalado em ScriptVM::Simulate (+0x%X) [build %u]",
+                g_active.script_vm_sim, static_cast<unsigned>(build_id));
+            Logger::instance().info("RV4Hooks", hbuf);
         } else {
-            Logger::instance().warn("RV4Hooks", "Falha ao instalar limitador ScriptVM::Simulate (+0x373E20)");
+            char hbuf[128];
+            std::snprintf(hbuf, sizeof(hbuf), "Falha ao instalar limitador ScriptVM::Simulate (+0x%X)", g_active.script_vm_sim);
+            Logger::instance().warn("RV4Hooks", hbuf);
         }
     }
 
-    if (sig.usens_bridge_ok) {
-        g_fn_qpc_elapsed_sec = reinterpret_cast<FnQpcElapsedSec>(
-            const_cast<uint8_t*>(g_exe_base + rv4_v222::kRvaQpcElapsedSec));
-        g_fn_aibrain_update_sensors = reinterpret_cast<FnAiBrainUpdSens>(
-            const_cast<uint8_t*>(g_exe_base + rv4_v222::kRvaAiBrainUpdSens));
-        void* addr_cb = const_cast<uint8_t*>(g_exe_base + rv4_v222::kRvaUsensUnitCallback);
-        void* addr_ws = const_cast<uint8_t*>(g_exe_base + rv4_v222::kRvaWorldUpdateSens);
+    if (sig.usens_cb_ok && sig.usens_world_ok) {
+        g_fn_qpc_elapsed_sec = g_active.qpc ? reinterpret_cast<FnQpcElapsedSec>(const_cast<uint8_t*>(g_exe_base + g_active.qpc)) : nullptr;
+        g_fn_aibrain_update_sensors = g_active.aibrain ? reinterpret_cast<FnAiBrainUpdSens>(const_cast<uint8_t*>(g_exe_base + g_active.aibrain)) : nullptr;
+        void* addr_cb = const_cast<uint8_t*>(g_exe_base + g_active.usens_cb);
+        void* addr_ws = const_cast<uint8_t*>(g_exe_base + g_active.world_sens);
         if (MH_CreateHook(addr_cb, reinterpret_cast<void*>(&hooked_usens_unit_callback),
                           reinterpret_cast<void**>(&g_orig_usens_unit)) == MH_OK &&
             MH_CreateHook(addr_ws, reinterpret_cast<void*>(&hooked_world_update_sensors),
@@ -1694,20 +2064,56 @@ uint8_t Rv4EngineHooks::install() {
             g_target_usens_unit = addr_cb;
             g_target_world_update_sens = addr_ws;
             mask |= 0x80u;
-            Logger::instance().info("RV4Hooks",
-                "Bridge Nativa uSens & AI Plan instalada em +0x139CCC0 & World::UpdateSensors (+0x13B2240) [substitui cap 7.0ms]");
+            char hbuf[224];
+            std::snprintf(hbuf, sizeof(hbuf),
+                "Bridge uSens & AI Plan instalada em +0x%X & World::UpdateSensors (+0x%X) [build %u]%s",
+                g_active.usens_cb, g_active.world_sens, static_cast<unsigned>(build_id),
+                (g_active.qpc == 0) ? " (callback delega ao nativo: QPC nao remapeado)" : "");
+            Logger::instance().info("RV4Hooks", hbuf);
         } else {
-            Logger::instance().warn("RV4Hooks", "Falha ao instalar Bridge uSens (+0x139CCC0 / +0x13B2240)");
+            char hbuf[160];
+            std::snprintf(hbuf, sizeof(hbuf), "Falha ao instalar Bridge uSens (+0x%X / +0x%X)",
+                          g_active.usens_cb, g_active.world_sens);
+            Logger::instance().warn("RV4Hooks", hbuf);
+        }
+    }
+
+    // EXP-1 (154245): hooks de captura (AiBrain) + serialização de inserts; submit só roda com a flag ligada.
+    if (build_id == Rv4BuildId::V222_154245 && sig.usens_transplant_ok) {
+        auto set_fn = [&](uint32_t rva) -> void* {
+            return rva ? static_cast<void*>(const_cast<uint8_t*>(g_exe_base + rva)) : nullptr;
+        };
+        g_fn_desc_init = reinterpret_cast<FnJobDescInit>(set_fn(g_active.desc_init));
+        g_fn_job_enqueue = reinterpret_cast<FnJobEnqueue>(set_fn(g_active.job_enqueue));
+        g_fn_job_wake = reinterpret_cast<FnJobWake>(set_fn(g_active.job_wake));
+        g_fn_slice_init = reinterpret_cast<FnSliceItemInit>(set_fn(g_active.slice_init));
+        void* addr_ab = set_fn(g_active.aibrain);
+        void* addr_ia = set_fn(g_active.insert_a);
+        void* addr_ib = set_fn(g_active.insert_b);
+        const bool hooks_ok = addr_ab && addr_ia && addr_ib &&
+            MH_CreateHook(addr_ab, reinterpret_cast<void*>(&hooked_aibrain),
+                          reinterpret_cast<void**>(&g_orig_aibrain_hook)) == MH_OK &&
+            MH_EnableHook(addr_ab) == MH_OK &&
+            MH_CreateHook(addr_ia, reinterpret_cast<void*>(&hooked_sensor_insert_a),
+                          reinterpret_cast<void**>(&g_orig_insert_a)) == MH_OK &&
+            MH_EnableHook(addr_ia) == MH_OK &&
+            MH_CreateHook(addr_ib, reinterpret_cast<void*>(&hooked_sensor_insert_b),
+                          reinterpret_cast<void**>(&g_orig_insert_b)) == MH_OK &&
+            MH_EnableHook(addr_ib) == MH_OK;
+        if (hooks_ok) {
+            g_transplant_api_ready = true;
+            Logger::instance().info("RV4Hooks",
+                "EXP-1 v2 pronto: captura AiBrain + inserts serializados instalados (pool proprio; ligado por padrao, breaker auto-desliga em fault)");
+        } else {
+            Logger::instance().warn("RV4Hooks", "EXP-1: falha ao instalar hooks de captura/insert — transplante permanece desligado");
         }
     }
 
     if (sig.jobmgr_unlock_ok) {
-        g_fn_worker_ctx_init = reinterpret_cast<FnWorkerCtxInit>(
-            const_cast<uint8_t*>(g_exe_base + rv4_v222::kRvaWorkerCtxInit));
-        g_fn_worker_thread_spawn = reinterpret_cast<FnWorkerThreadSpawn>(
-            const_cast<uint8_t*>(g_exe_base + rv4_v222::kRvaWorkerThreadSpawn));
-        g_addr_enfworkshort_loop = const_cast<uint8_t*>(g_exe_base + rv4_v222::kRvaEnfWorkShortLoop);
-        void* addr_gwc = const_cast<uint8_t*>(g_exe_base + rv4_v222::kRvaGetWorkerCount);
+        g_fn_worker_ctx_init = g_active.worker_ctx ? reinterpret_cast<FnWorkerCtxInit>(const_cast<uint8_t*>(g_exe_base + g_active.worker_ctx)) : nullptr;
+        g_fn_worker_thread_spawn = g_active.worker_spawn ? reinterpret_cast<FnWorkerThreadSpawn>(const_cast<uint8_t*>(g_exe_base + g_active.worker_spawn)) : nullptr;
+        g_addr_enfworkshort_loop = g_active.enf_loop ? const_cast<uint8_t*>(g_exe_base + g_active.enf_loop) : nullptr;
+        void* addr_gwc = const_cast<uint8_t*>(g_exe_base + g_active.get_worker_count);
         if (MH_CreateHook(addr_gwc, reinterpret_cast<void*>(&hooked_get_worker_count),
                           reinterpret_cast<void**>(&g_orig_get_worker_count)) == MH_OK &&
             MH_EnableHook(addr_gwc) == MH_OK) {
@@ -1722,39 +2128,39 @@ uint8_t Rv4EngineHooks::install() {
     // keep the fast 4-hook v0.6.0 core (0x0F) + Async .rpt + 6 lock-free Frame Budget Probes (0x3F).
     uint8_t pmask = 0;
     auto install_probe = [&](bool ok, uint32_t rva, void* detour, void** orig, void*& target, uint8_t bit) {
-        if (!ok) return;
+        if (!ok || rva == 0) return;
         void* addr = const_cast<uint8_t*>(g_exe_base + rva);
         if (MH_CreateHook(addr, detour, orig) == MH_OK && MH_EnableHook(addr) == MH_OK) {
             target = addr;
             pmask |= bit;
         }
     };
-    install_probe(sig.probe_sim_scripts_ok, rv4_v222::kRvaSimulateScripts,
+    install_probe(sig.probe_sim_scripts_ok, g_active.sim_scripts,
                   reinterpret_cast<void*>(&hooked_probe_sim_scripts),
                   reinterpret_cast<void**>(&g_orig_sim_scripts), g_target_sim_scripts, 0x01u);
-    install_probe(sig.probe_sim_ai_ok, rv4_v222::kRvaSimulateAI,
+    install_probe(sig.probe_sim_ai_ok, g_active.sim_ai,
                   reinterpret_cast<void*>(&hooked_probe_sim_ai),
                   reinterpret_cast<void**>(&g_orig_sim_ai), g_target_sim_ai, 0x02u);
-    install_probe(sig.probe_par_sim_ok, rv4_v222::kRvaSimEntParallel,
+    install_probe(sig.probe_par_sim_ok, g_active.par_sim,
                   reinterpret_cast<void*>(&hooked_probe_par_sim),
                   reinterpret_cast<void**>(&g_orig_par_sim), g_target_par_sim, 0x04u);
-    install_probe(sig.probe_job_wait_ok, rv4_v222::kRvaJobManagerWait,
+    install_probe(sig.probe_job_wait_ok, g_active.job_wait,
                   reinterpret_cast<void*>(&hooked_probe_job_wait),
                   reinterpret_cast<void**>(&g_orig_job_wait), g_target_job_wait, 0x08u);
-    install_probe(sig.probe_sensor_main_ok, rv4_v222::kRvaMainSimSensorList,
+    install_probe(sig.probe_sensor_main_ok, g_active.sensor_list,
                   reinterpret_cast<void*>(&hooked_probe_sensor_main),
                   reinterpret_cast<void**>(&g_orig_sensor_main), g_target_sensor_main, 0x10u);
-    install_probe(sig.probe_scene_draw_ok, rv4_v222::kRvaSceneDraw,
+    install_probe(sig.probe_scene_draw_ok, g_active.scene_draw,
                   reinterpret_cast<void*>(&hooked_probe_scene_draw),
                   reinterpret_cast<void**>(&g_orig_scene_draw), g_target_scene_draw, 0x20u);
-    if (sig.post_sim_entities_ok) {
-        void* addr_ps = const_cast<uint8_t*>(g_exe_base + rv4_v222::kRvaPostSimEntities);
+    if (sig.post_sim_entities_ok && g_active.post_sim != 0) {
+        void* addr_ps = const_cast<uint8_t*>(g_exe_base + g_active.post_sim);
         if (MH_CreateHook(addr_ps, reinterpret_cast<void*>(&hooked_post_sim_entities),
                           reinterpret_cast<void**>(&g_orig_post_sim_entities)) == MH_OK &&
             MH_EnableHook(addr_ps) == MH_OK) {
             g_target_post_sim_entities = addr_ps;
             Logger::instance().info("RV4Hooks",
-                "Hook LOD Pos-Simulacao instalado em World::PostSimEntities (+0x13D5930)");
+                "Hook LOD Pos-Simulacao instalado em World::PostSimEntities (+0x13D5930 @154220 / +0x13EAB70 @154245)");
         }
     }
     g_probe_mask.store(pmask, std::memory_order_release);
@@ -2070,6 +2476,8 @@ void Rv4EngineHooks::on_present_frame(float last_frame_ms, float avg_frame_ms, u
 Rv4HooksTelemetry Rv4EngineHooks::snapshot_telemetry() const noexcept {
     Rv4HooksTelemetry t{};
     t.hooks_active_mask = g_installed_mask.load(std::memory_order_relaxed);
+    t.build_id = static_cast<uint32_t>(g_active.build);
+    t.work_stealing_hook_active = (g_target_get_worker_count != nullptr);
     t.active_sim_stride = g_pub_sim_stride.load(std::memory_order_relaxed);
     t.bench_phase = static_cast<BenchmarkPhase>(g_pub_bench_phase.load(std::memory_order_relaxed));
     t.bypass_optimizations = g_bench_bypass.load(std::memory_order_relaxed);

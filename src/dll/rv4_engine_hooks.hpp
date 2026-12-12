@@ -9,7 +9,9 @@
 namespace a3perf {
 
 struct Rv4HooksTelemetry {
-    uint8_t hooks_active_mask = 0; // bit0=Prep, bit1=UpdEnt, bit2=SqfVm, bit3=ScriptVm, bit4=VirtualHC, bit5=TriggerMEH, bit6=EHItemEval
+    uint8_t hooks_active_mask = 0; // bit0=Prep, bit1=UpdEnt, bit2=SqfVm, bit3=ScriptVm, bit7=uSens; bits 4-6 reservados (nunca instalados)
+    uint32_t build_id = 0; // Rv4BuildId detectada (154220/154245; 0 = desconhecida/não instalada)
+    bool work_stealing_hook_active = false; // hook GetWorkerCount instalado (requer build com assinaturas de jobmgr)
     uint8_t active_sim_stride = 1;
     BenchmarkPhase bench_phase = BenchmarkPhase::Idle;
     bool bypass_optimizations = false;

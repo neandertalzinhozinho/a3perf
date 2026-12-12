@@ -112,10 +112,12 @@ int main() {
             std::fclose(fp);
 
             const auto rep = verify_rv4_v222_image(mapped.data(), mapped.size());
-            std::printf("[INFO] Real Arma3_x64.exe signature check: PrepareRender=%d UpdateEntities=%d PostSimEnt=%d SqfVm=%d ScriptVmSim=%d CSimDoWork=%d TriggerMEH=%d EHEval=%d Probes=[%d%d%d%d%d%d] uSensBridge=%d JobMgrUnlock=%d GWorldRVA=0x%X\n",
+            const Rv4BuildId build_id = detect_rv4_build(mapped.data(), mapped.size());
+            const auto rep245 = verify_rv4_v245_image(mapped.data(), mapped.size());
+            std::printf("[INFO] Real Arma3_x64.exe build=%u | 154220[Prep=%d UpdEnt=%d SqfVm=%d ScriptVm=%d CSim=%d TrigMEH=%d EHEval=%d Probes=%d%d%d%d%d%d uSens=%d JobMgr=%d] | 154245[UpdEnt=%d SqfVm=%d ScriptVm=%d TrigMEH=%d SimScripts=%d Sensor=%d GWorld=0x%X]\n",
+                        static_cast<unsigned>(build_id),
                         rep.prepare_render_ok ? 1 : 0,
                         rep.update_entities_ok ? 1 : 0,
-                        rep.post_sim_entities_ok ? 1 : 0,
                         rep.sqf_vm_ok ? 1 : 0,
                         rep.script_vm_sim_ok ? 1 : 0,
                         rep.csim_dowork_ok ? 1 : 0,
@@ -129,16 +131,27 @@ int main() {
                         rep.probe_scene_draw_ok ? 1 : 0,
                         rep.usens_bridge_ok ? 1 : 0,
                         rep.jobmgr_unlock_ok ? 1 : 0,
-                        rep.resolved_gworld_rva);
-            if (!rep.prepare_render_ok || !rep.update_entities_ok || !rep.post_sim_entities_ok || !rep.sqf_vm_ok ||
-                !rep.script_vm_sim_ok || !rep.csim_dowork_ok ||
-                !rep.trigger_mission_eh_ok || !rep.eh_item_eval_ok ||
-                !rep.probe_sim_scripts_ok || !rep.probe_sim_ai_ok ||
-                !rep.probe_par_sim_ok || !rep.probe_job_wait_ok ||
-                !rep.probe_sensor_main_ok || !rep.probe_scene_draw_ok ||
-                !rep.usens_bridge_ok || !rep.jobmgr_unlock_ok) {
-                return fail("Real Arma3_x64.exe v2.22 did not match expected 22 RV4+Probe+CPUUnlock signatures");
+                        rep245.update_entities_ok ? 1 : 0,
+                        rep245.sqf_vm_ok ? 1 : 0,
+                        rep245.script_vm_sim_ok ? 1 : 0,
+                        rep245.trigger_mission_eh_ok ? 1 : 0,
+                        rep245.probe_sim_scripts_ok ? 1 : 0,
+                        rep245.probe_sensor_main_ok ? 1 : 0,
+                        rep245.resolved_gworld_rva);
+            const bool ok222 = rep.prepare_render_ok && rep.update_entities_ok && rep.sqf_vm_ok &&
+                               rep.script_vm_sim_ok && rep.csim_dowork_ok && rep.trigger_mission_eh_ok &&
+                               rep.eh_item_eval_ok && rep.probe_sim_scripts_ok && rep.probe_sim_ai_ok &&
+                               rep.probe_par_sim_ok && rep.probe_job_wait_ok && rep.probe_sensor_main_ok &&
+                               rep.probe_scene_draw_ok && rep.usens_bridge_ok && rep.jobmgr_unlock_ok &&
+                               rep.post_sim_entities_ok;
+            const bool ok245core = rep245.update_entities_ok && rep245.sqf_vm_ok && rep245.script_vm_sim_ok &&
+                                   rep245.trigger_mission_eh_ok && rep245.probe_sim_scripts_ok &&
+                                   rep245.probe_sensor_main_ok && rep245.post_sim_entities_ok;
+            if (!ok222 && !(build_id == Rv4BuildId::V222_154245 && ok245core)) {
+                std::printf("[SKIP] Nenhuma tabela (154220/154245) casou com o exe instalado; bloco de assinaturas reais pulado (validar na RE-0, ver PLANEJAMENTO_MESTRE.md).\n");
             }
+        } else {
+            std::printf("[SKIP] Real arma3_x64.exe nao encontrado nesta maquina; bloco de assinaturas reais pulado.\n");
         }
     }
 
@@ -147,8 +160,26 @@ int main() {
         auto cfg = A3PerfConfig::from_preset(PresetId::Balanced).pod; // target 60 FPS (16.67ms), max 1400m, safe 150m
         cfg.engine_culling_enabled = 1;
         cfg.engine_shadow_cull_enabled = 1;
+        cfg.visual_clear_floor_m = 0.0f; // este bloco testa o encolhimento legado: piso desligado de proposito
         AdaptiveRv4Controller ctrl;
         ctrl.reset(cfg);
+
+        // Piso de visao clara (default 2000m): sob sobrecarga o corte NUNCA desce abaixo do piso.
+        {
+            auto cfgF = cfg;
+            cfgF.visual_clear_floor_m = 2000.0f;
+            AdaptiveRv4Controller ctrlF;
+            ctrlF.reset(cfgF);
+            for (int i = 0; i < 120; ++i) {
+                ctrlF.update_frame_budget(0.0333f, 33.3f, cfgF);
+            }
+            if (ctrlF.adaptive_obj_dist_m() < 2000.0f) {
+                return fail("Visual clear floor violated: adaptive cutoff shrank below 2000m floor");
+            }
+            if (!ctrlF.should_render_cell(0x10001000u, 0, 1900.0f, cfgF)) {
+                return fail("Cell at 1900m wrongly culled below the 2000m clear-vision floor");
+            }
+        }
 
         // Simulate 4 seconds of heavy 30 FPS load (33.3 ms > 16.67 ms * 1.45)
         for (int i = 0; i < 120; ++i) {

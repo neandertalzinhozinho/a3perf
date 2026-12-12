@@ -27,6 +27,8 @@ public:
     uint32_t groups_suspended() const noexcept { return suspended_.load(std::memory_order_relaxed); }
     float current_view_distance() const noexcept { return current_vd_.load(std::memory_order_relaxed); }
     float current_object_distance() const noexcept { return current_obj_vd_.load(std::memory_order_relaxed); }
+    float last_eval_ms() const noexcept { return last_eval_ms_.load(std::memory_order_relaxed); }
+    uint32_t last_eval_count() const noexcept { return eval_count_.load(std::memory_order_relaxed); }
 
 private:
     void tick_dynsim(
@@ -48,6 +50,8 @@ private:
     std::atomic<bool> dynsim_in_flight_{false};
     std::atomic<uint32_t> simulated_{0};
     std::atomic<uint32_t> suspended_{0};
+    std::atomic<uint32_t> eval_count_{0};
+    std::atomic<float> last_eval_ms_{0.0f};
     std::atomic<float> current_vd_{1600.0f};
     std::atomic<float> current_obj_vd_{1200.0f};
 

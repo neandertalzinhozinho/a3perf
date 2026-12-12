@@ -23,6 +23,11 @@ constexpr uint8_t kSigSqfVmExecute[16] = {
     0x89, 0x48, 0x08, 0x55, 0x53, 0x41, 0x54, 0x48
 };
 
+constexpr uint8_t kSigSqfVmExecute245[16] = {
+    0x48, 0x8B, 0xC4, 0x44, 0x89, 0x40, 0x18, 0x48,
+    0x89, 0x48, 0x08, 0x55, 0x53, 0x57, 0x48, 0x8D
+};
+
 constexpr uint8_t kSigScriptVmSimulate[16] = {
     0x40, 0x53, 0x48, 0x83, 0xEC, 0x70, 0x80, 0x79,
     0x32, 0x00, 0x48, 0x8B, 0xD9, 0x0F, 0x29, 0x74
@@ -86,6 +91,49 @@ constexpr uint8_t kSigWorldUpdateSens[16] = {
 constexpr uint8_t kSigQpcElapsedSec[16] = {
     0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x80, 0x3D,
     0x7F, 0x19, 0x0A, 0x02, 0x00, 0x48, 0x8B, 0xD9
+};
+
+// RE-0c (154245): prólogos dumpados dos endereços confirmados por xref/decompilação.
+constexpr uint8_t kSigQpcElapsedSec245[16] = {
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x80, 0x3D,
+    0x7F, 0x66, 0x0C, 0x02, 0x00, 0x48, 0x8B, 0xD9
+};
+
+constexpr uint8_t kSigWorkerThreadSpawn245[16] = {
+    0x48, 0x89, 0x5C, 0x24, 0x10, 0x57, 0x48, 0x83,
+    0xEC, 0x20, 0x48, 0x8B, 0xFA, 0x4C, 0x89, 0x49
+};
+
+// CheckPauseA/B (154245): par de funções bool; só os 7 primeiros bytes são estáveis (disp RIP varia).
+constexpr uint8_t kSigCheckPause245[7] = {
+    0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x15
+};
+
+// EXP-1 (154245): prólogos dumpados da API de submit (SimEntParallel).
+constexpr uint8_t kSigJobDescInit245[16] = {
+    0x44, 0x89, 0x4C, 0x24, 0x20, 0x44, 0x89, 0x44,
+    0x24, 0x18, 0x48, 0x89, 0x54, 0x24, 0x10, 0x48
+};
+constexpr uint8_t kSigJobEnqueue245[16] = {
+    0x48, 0x89, 0x54, 0x24, 0x10, 0x48, 0x89, 0x4C,
+    0x24, 0x08, 0x48, 0x83, 0xEC, 0x68, 0x48, 0x8B
+};
+constexpr uint8_t kSigJobWake245[16] = {
+    0x48, 0x89, 0x54, 0x24, 0x10, 0x48, 0x89, 0x4C,
+    0x24, 0x08, 0x48, 0x81, 0xEC, 0xC8, 0x02, 0x00
+};
+constexpr uint8_t kSigSliceItemInit245[16] = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74,
+    0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x30, 0x33
+};
+constexpr uint8_t kSigSliceThunk245[3] = {0x48, 0x8B, 0x01}; // mov rax,[rcx]; jmp [rax+0x10] (48 FF 60 10)
+constexpr uint8_t kSigSensorInsertA245[16] = {
+    0x4D, 0x85, 0xC0, 0x0F, 0x84, 0x08, 0x01, 0x00,
+    0x00, 0x48, 0x89, 0x6C, 0x24, 0x18, 0x57, 0x48
+};
+constexpr uint8_t kSigSensorInsertB245[16] = {
+    0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x83,
+    0xEC, 0x20, 0x48, 0x8B, 0xF9, 0x48, 0x8B, 0xF2
 };
 
 constexpr uint8_t kSigAiBrainUpdSens[16] = {
@@ -184,6 +232,8 @@ Rv4SignatureReport verify_rv4_v222_image(const uint8_t* image_base, size_t image
         image_base, image_size, rv4_v222::kRvaQpcElapsedSec, kSigQpcElapsedSec, sizeof(kSigQpcElapsedSec));
     const bool usens_brain = match_bytes(
         image_base, image_size, rv4_v222::kRvaAiBrainUpdSens, kSigAiBrainUpdSens, sizeof(kSigAiBrainUpdSens));
+    rep.usens_cb_ok = usens_cb;
+    rep.usens_world_ok = usens_world;
     rep.usens_bridge_ok = (usens_cb && usens_world && usens_qpc && usens_brain);
 
     const bool jm_ctx = match_bytes(
@@ -229,10 +279,137 @@ Rv4SignatureReport verify_rv4_v222_image(const uint8_t* image_base, size_t image
     return rep;
 }
 
+namespace {
+
+// Resolve o alvo de `mov rax, qword ptr [rip+disp]` em upd_rva+0xB0 (0 se inválido).
+uint32_t resolve_gworld_rva_at(const uint8_t* base, size_t size, uint32_t upd_rva) noexcept {
+    const uint32_t mov_rva = upd_rva + 0xB0u;
+    if (!base || static_cast<size_t>(mov_rva) + 7 > size) return 0;
+    const uint8_t* insn = base + mov_rva;
+    if (insn[0] != 0x48 || insn[1] != 0x8B || insn[2] != 0x05) return 0;
+    int32_t disp = 0;
+    std::memcpy(&disp, insn + 3, sizeof(int32_t));
+    const int64_t target = static_cast<int64_t>(mov_rva) + 7 + static_cast<int64_t>(disp);
+    if (target <= 0 || static_cast<uint64_t>(target) + 8 > size) return 0;
+    return static_cast<uint32_t>(target);
+}
+
+} // namespace
+
+Rv4BuildId detect_rv4_build(const uint8_t* image_base, size_t image_size) noexcept {
+    if (!image_base || image_size < 0x02560000u) return Rv4BuildId::Unknown;
+    if (match_bytes(image_base, image_size, rv4_v222::kRvaUpdateEntities, kSigUpdateEntities, sizeof(kSigUpdateEntities)) &&
+        resolve_gworld_rva_at(image_base, image_size, rv4_v222::kRvaUpdateEntities) == rv4_v222::kRvaGWorld) {
+        return Rv4BuildId::V222_154220;
+    }
+    if (match_bytes(image_base, image_size, rv4_v245::kRvaUpdateEntities, kSigUpdateEntities, sizeof(kSigUpdateEntities)) &&
+        resolve_gworld_rva_at(image_base, image_size, rv4_v245::kRvaUpdateEntities) == rv4_v245::kRvaGWorld) {
+        return Rv4BuildId::V222_154245;
+    }
+    return Rv4BuildId::Unknown;
+}
+
+Rv4SignatureReport verify_rv4_v245_image(const uint8_t* image_base, size_t image_size) noexcept {
+    Rv4SignatureReport rep{};
+    if (!image_base || image_size < 0x02560000u) return rep;
+
+    rep.prepare_render_ok = match_bytes(
+        image_base, image_size, rv4_v245::kRvaPrepareRenderCell, kSigPrepareRender, sizeof(kSigPrepareRender));
+    rep.sqf_vm_ok = match_bytes(
+        image_base, image_size, rv4_v245::kRvaSqfVmExecute, kSigSqfVmExecute245, sizeof(kSigSqfVmExecute245));
+    rep.script_vm_sim_ok = match_bytes(
+        image_base, image_size, rv4_v245::kRvaScriptVmSimulate, kSigScriptVmSimulate, sizeof(kSigScriptVmSimulate));
+    rep.trigger_mission_eh_ok = match_bytes(
+        image_base, image_size, rv4_v245::kRvaTriggerMissionEH, kSigTriggerMissionEH, sizeof(kSigTriggerMissionEH));
+    rep.probe_sim_scripts_ok = match_bytes(
+        image_base, image_size, rv4_v245::kRvaSimulateScripts, kSigSimulateScripts, sizeof(kSigSimulateScripts));
+    rep.probe_sim_ai_ok = match_bytes(
+        image_base, image_size, rv4_v245::kRvaSimulateAI, kSigSimulateAI, sizeof(kSigSimulateAI));
+    rep.probe_sensor_main_ok = match_bytes(
+        image_base, image_size, rv4_v245::kRvaMainSimSensorList, kSigMainSimSensorList, sizeof(kSigMainSimSensorList));
+    // RE-0c (11/12/2026): resolvidos por xref/decompilação Ghidra + prólogo exato em 0x...245.
+    rep.csim_dowork_ok = match_bytes(
+        image_base, image_size, rv4_v245::kRvaCSimDoWork, kSigCSimDoWork, sizeof(kSigCSimDoWork));
+    rep.eh_item_eval_ok = match_bytes(
+        image_base, image_size, rv4_v245::kRvaEhItemEvaluate, kSigEhItemEvaluate, sizeof(kSigEhItemEvaluate));
+    rep.probe_par_sim_ok = match_bytes(
+        image_base, image_size, rv4_v245::kRvaSimEntParallel, kSigSimEntParallel, sizeof(kSigSimEntParallel));
+    rep.probe_job_wait_ok = match_bytes(
+        image_base, image_size, rv4_v245::kRvaJobManagerWait, kSigJobManagerWait, sizeof(kSigJobManagerWait));
+    rep.probe_scene_draw_ok = match_bytes(
+        image_base, image_size, rv4_v245::kRvaSceneDraw, kSigSceneDraw, sizeof(kSigSceneDraw));
+    rep.post_sim_entities_ok = match_bytes(
+        image_base, image_size, rv4_v245::kRvaPostSimEntities, kSigPostSimEntities, sizeof(kSigPostSimEntities));
+
+    // rel32 do call interno mudou na 154245: casar só os 13 bytes do prólogo.
+    const bool usens_cb = match_bytes(
+        image_base, image_size, rv4_v245::kRvaUsensUnitCallback, kSigUsensUnitCallback, 13);
+    const bool usens_world = match_bytes(
+        image_base, image_size, rv4_v245::kRvaWorldUpdateSens, kSigWorldUpdateSens, sizeof(kSigWorldUpdateSens));
+    const bool usens_brain = match_bytes(
+        image_base, image_size, rv4_v245::kRvaAiBrainUpdSens, kSigAiBrainUpdSens, sizeof(kSigAiBrainUpdSens));
+    const bool usens_qpc = match_bytes(
+        image_base, image_size, rv4_v245::kRvaQpcElapsedSec, kSigQpcElapsedSec245, sizeof(kSigQpcElapsedSec245));
+    // EXP-1: API completa de submit presente? (desc/enqueue/wake/slice-init/thunk/inserts)
+    rep.usens_transplant_ok =
+        match_bytes(image_base, image_size, rv4_v245::kRvaJobDescInit, kSigJobDescInit245, sizeof(kSigJobDescInit245)) &&
+        match_bytes(image_base, image_size, rv4_v245::kRvaJobEnqueue, kSigJobEnqueue245, sizeof(kSigJobEnqueue245)) &&
+        match_bytes(image_base, image_size, rv4_v245::kRvaJobWake, kSigJobWake245, sizeof(kSigJobWake245)) &&
+        match_bytes(image_base, image_size, rv4_v245::kRvaSliceItemInit, kSigSliceItemInit245, sizeof(kSigSliceItemInit245)) &&
+        match_bytes(image_base, image_size, rv4_v245::kRvaSliceThunk, kSigSliceThunk245, sizeof(kSigSliceThunk245)) &&
+        match_bytes(image_base, image_size, rv4_v245::kRvaSensorInsertA, kSigSensorInsertA245, sizeof(kSigSensorInsertA245)) &&
+        match_bytes(image_base, image_size, rv4_v245::kRvaSensorInsertB, kSigSensorInsertB245, sizeof(kSigSensorInsertB245));
+    rep.usens_cb_ok = usens_cb;
+    rep.usens_world_ok = usens_world;
+    rep.usens_bridge_ok = (usens_cb && usens_world && usens_brain && usens_qpc);
+
+    const bool jm_loop = match_bytes(
+        image_base, image_size, rv4_v245::kRvaEnfWorkShortLoop, kSigEnfWorkShortLoop, sizeof(kSigEnfWorkShortLoop));
+    bool jm_cnt = false;
+    {
+        const uint32_t rva = rv4_v245::kRvaGetWorkerCount;
+        if (static_cast<size_t>(rva) + 12 <= image_size) {
+            const uint8_t* p = image_base + rva;
+            if (p[0] == 0x48 && p[1] == 0x8B && p[2] == 0x0D && p[7] == 0xE9) {
+                int32_t disp = 0;
+                std::memcpy(&disp, p + 3, sizeof(int32_t));
+                jm_cnt = (static_cast<int64_t>(rva) + 7 + disp == static_cast<int64_t>(rv4_v245::kRvaGJobManagerPtr));
+            }
+        }
+    }
+    const bool jm_ctx = match_bytes(
+        image_base, image_size, rv4_v245::kRvaWorkerCtxInit, kSigWorkerCtxInit, sizeof(kSigWorkerCtxInit));
+    const bool jm_spw = match_bytes(
+        image_base, image_size, rv4_v245::kRvaWorkerThreadSpawn, kSigWorkerThreadSpawn245, sizeof(kSigWorkerThreadSpawn245));
+    (void)jm_ctx; (void)jm_spw; (void)jm_loop; (void)jm_cnt;
+    // RE-0c: ctx/spawn remapeados e verificados, MAS o gate segue FECHADO de propósito:
+    // instalar o hook GetWorkerCount inflando p/ 23 chunks sem provar quem consome o valor
+    // é o risco OOB já rejeitado no mestre §4. Abrir só após o RE-1 (consumidores).
+    rep.jobmgr_unlock_ok = false;
+
+    const bool upd_prolog = match_bytes(
+        image_base, image_size, rv4_v245::kRvaUpdateEntities, kSigUpdateEntities, sizeof(kSigUpdateEntities));
+    const bool sub_1970 = match_bytes(
+        image_base, image_size, rv4_v245::kRvaSubsys1970, kSigSubsys1970, sizeof(kSigSubsys1970));
+    const bool sub_1978 = match_bytes(
+        image_base, image_size, rv4_v245::kRvaSubsys1978, kSigSubsys1978, sizeof(kSigSubsys1978));
+    const uint32_t gw = resolve_gworld_rva_at(image_base, image_size, rv4_v245::kRvaUpdateEntities);
+    rep.resolved_gworld_rva = gw;
+    const bool gworld_ok = (gw == rv4_v245::kRvaGWorld);
+    // RE-0c: CheckPauseA/B remapeados (par bool no gate) — exigidos p/ o detour sair da delegação.
+    const bool pause_a_ok = match_bytes(
+        image_base, image_size, rv4_v245::kRvaCheckPauseA, kSigCheckPause245, sizeof(kSigCheckPause245));
+    const bool pause_b_ok = match_bytes(
+        image_base, image_size, rv4_v245::kRvaCheckPauseB, kSigCheckPause245, sizeof(kSigCheckPause245));
+    rep.update_entities_ok = upd_prolog && sub_1970 && sub_1978 && gworld_ok && pause_a_ok && pause_b_ok;
+    return rep;
+}
+
 AdaptiveRv4Controller::AdaptiveRv4Controller() noexcept = default;
 
 void AdaptiveRv4Controller::reset(const SharedConfigPod& cfg) noexcept {
-    adaptive_obj_dist_m_ = std::clamp(cfg.culling_max_dist_m, 350.0f, 4000.0f);
+    const float floor_m = std::clamp(cfg.visual_clear_floor_m, 0.0f, 6000.0f);
+    adaptive_obj_dist_m_ = std::max(std::clamp(cfg.culling_max_dist_m, 350.0f, 4000.0f), floor_m);
     adaptive_shadow_dist_m_ = std::clamp(cfg.engine_shadow_max_dist_m, 80.0f, 600.0f);
     active_sim_stride_ = 1;
     cut_eval_active_ = false;
@@ -249,7 +426,8 @@ void AdaptiveRv4Controller::reset(const SharedConfigPod& cfg) noexcept {
 void AdaptiveRv4Controller::update_frame_budget(
     float dt_sec, float avg_frame_ms, const SharedConfigPod& cfg) noexcept {
     const float clamped_dt = std::clamp(dt_sec, 0.001f, 0.25f);
-    const float min_obj = std::max(cfg.culling_min_safe_dist_m + 120.0f, 320.0f);
+    const float floor_m = std::clamp(cfg.visual_clear_floor_m, 0.0f, 6000.0f);
+    const float min_obj = std::max({cfg.culling_min_safe_dist_m + 120.0f, 320.0f, floor_m});
     const float max_obj = std::max(min_obj, cfg.culling_max_dist_m);
     const float max_shd = std::clamp(cfg.engine_shadow_max_dist_m, 80.0f, 600.0f);
     const float min_shd = std::min(90.0f, max_shd);
@@ -369,6 +547,11 @@ bool AdaptiveRv4Controller::should_render_cell(
         return true;
     }
 
+    // Piso de visao clara: nunca cortar abaixo do configurado (default 2000 m),
+    // mesmo se adaptive_obj_dist_m_ estiver defasado apos mudanca de config ao vivo.
+    const float floor_m = std::clamp(cfg.visual_clear_floor_m, 0.0f, 6000.0f);
+    const float cutoff_m = std::max(adaptive_obj_dist_m_, floor_m);
+
     const size_t idx = static_cast<size_t>((cell_ptr >> 6) ^ (cell_ptr >> 18)) & (kHysteresisSlots - 1);
     auto& slot = cell_cache_[idx];
 
@@ -376,13 +559,13 @@ bool AdaptiveRv4Controller::should_render_cell(
     if (slot.tag == cell_ptr) {
         if (slot.culled) {
             // Stay culled until cell enters inside (cutoff - band)
-            cull = (edge_dist_m > std::max(safe_radius, adaptive_obj_dist_m_ - kHysteresisBandM));
+            cull = (edge_dist_m > std::max(safe_radius, cutoff_m - kHysteresisBandM));
         } else {
             // Stay visible until cell exceeds (cutoff + band)
-            cull = (edge_dist_m > adaptive_obj_dist_m_ + kHysteresisBandM);
+            cull = (edge_dist_m > cutoff_m + kHysteresisBandM);
         }
     } else {
-        cull = (edge_dist_m > adaptive_obj_dist_m_);
+        cull = (edge_dist_m > cutoff_m);
         slot.tag = cell_ptr;
     }
     slot.culled = cull;

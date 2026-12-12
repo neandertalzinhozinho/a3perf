@@ -2,6 +2,9 @@
 #include "rv4_engine_hooks.hpp"
 
 #include "a3perf/logger.hpp"
+#include "a3perf/version.hpp"
+
+#include <cstdio>
 
 #include <imgui.h>
 
@@ -144,9 +147,11 @@ void OverlayUI::render_imgui() {
         ipc_ptr = ipc_;
     }
 
-    ImGui::SetNextWindowSize(ImVec2(640.0f, 520.0f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(700.0f, 560.0f), ImGuiCond_FirstUseEver);
     bool open = true;
-    if (!ImGui::Begin("A3PERF v0.9.4  //  CPU UNLOCKER & RV4 ENGINE BRIDGE  [F9]", &open, ImGuiWindowFlags_NoCollapse)) {
+    char a3perf_title[128];
+    std::snprintf(a3perf_title, sizeof(a3perf_title), "A3PERF %s  //  RV4 ENGINE BRIDGE  [F9]", a3perf::kVersionDisplay);
+    if (!ImGui::Begin(a3perf_title, &open, ImGuiWindowFlags_NoCollapse)) {
         ImGui::End();
         if (!open) set_visible(false);
         return;
@@ -168,9 +173,10 @@ void OverlayUI::render_imgui() {
         ImGui::SameLine(0.0f, 16.0f);
         ImGui::TextColored(kGreenSoft, "CPU %.0f%%", cpu_local.total_usage_pct);
         ImGui::SameLine(ImGui::GetContentRegionAvail().x - 105.0f);
-        const bool bridge_ok = ((rv4_live.hooks_active_mask & 0x8Fu) == 0x8Fu);
-        ImGui::TextColored(bridge_ok ? kGreenBright : kAmber,
-                           "RV4 [0x%02X]", static_cast<unsigned>(rv4_live.hooks_active_mask));
+        const bool any_hook = (rv4_live.hooks_active_mask != 0u);
+        ImGui::TextColored(any_hook ? kGreenBright : kAmber,
+                           "RV4 build %u [0x%02X]", rv4_live.build_id,
+                           static_cast<unsigned>(rv4_live.hooks_active_mask));
     }
     ImGui::EndChild();
 
@@ -255,28 +261,26 @@ void OverlayUI::render_imgui() {
                 draw_bar("Scripts SQF", fb.scripts_ms, 6.0f);
                 draw_bar("JobWait / uSens", fb.job_wait_ms, 5.0f);
                 draw_bar("Scene Draw", fb.scene_draw_ms, 4.0f);
-                draw_bar("Motor / IA Nativa", other, 10.0f);
+                draw_bar("Outros (residuo)", other, 10.0f);
             }
             ImGui::EndChild();
 
             ImGui::BeginChild("BridgeStatsCard", ImVec2(0.0f, 106.0f), true);
             {
-                ImGui::TextColored(kGreenBright, "RV4 CPU UNLOCKER & ENGINE BRIDGE");
+                ImGui::TextColored(kGreenBright, "MOTOR RV4 - ESTADO REAL");
                 ImGui::Separator();
                 const uint32_t desired_w = (cpu_local.logical_count > 2u)
                     ? std::min<uint32_t>(cpu_local.logical_count - 1u, 15u) : 5u;
-                const bool unlocked_12t = (rv4_live.jobmgr_workers_active >= desired_w);
-                if (unlocked_12t) {
-                    ImGui::TextColored(kGreenBright,
-                        "CPU 100%% DESTRAVADA: %u/%u enfWorkShort Nativos (%uT + 24 Micro-Chunks | Ctx %u/20)",
-                        rv4_live.jobmgr_workers_active, desired_w, cpu_local.logical_count,
-                        rv4_live.jobmgr_contexts_active);
-                } else {
-                    ImGui::TextColored(kAmber,
-                        "MODO 6N (%u/%u Workers) -> Clique em 'Relancar 12T' no Launcher para ativar %u Workers Nativos!",
-                        rv4_live.jobmgr_workers_active, desired_w, desired_w);
+                const bool workers_ok = (rv4_live.jobmgr_workers_active >= desired_w);
+                ImGui::TextColored(workers_ok ? kGreenBright : kAmber,
+                    "enfWorkShort no boot (leitura): %u de %u esperados p/ %uT | contextos: %u",
+                    rv4_live.jobmgr_workers_active, desired_w, cpu_local.logical_count,
+                    rv4_live.jobmgr_contexts_active);
+                if (!workers_ok) {
+                    ImGui::TextDisabled("Inicie pelo launcher A3Perf para aplicar -cpuCount/-exThreads no boot.");
                 }
-                ImGui::Text("uSens: %.2f ms  |  SQF+FSM: %.2f ms (Sched %.2f / Unsched %.2f)  |  Async RPT: %u/f",
+                ImGui::Text("Chunks finos cSim: %s | uSens: %.2f ms | SQF+FSM: %.2f ms (Sched %.2f / Unsched %.2f) | Async RPT: %u/f",
+                            rv4_live.work_stealing_hook_active ? "hook ativo" : "indisponivel nesta build",
                             rv4_live.usens_wall_ms, rv4_live.sqf_ms_per_frame,
                             rv4_live.sqf_sched_ms_per_frame, rv4_live.sqf_unsched_ms_per_frame,
                             rv4_live.rpt_async_writes);
@@ -290,50 +294,56 @@ void OverlayUI::render_imgui() {
         // ============================================================
         if (ImGui::BeginTabItem("CPU & Multi-Core")) {
             const uint32_t n = std::min(cpu_local.logical_count, kMaxLogicalCpus);
-            ImGui::Columns(2, "OverlayCcxCols", false);
-            ImGui::TextColored(kGreenBright, "CCX0 (T0 - T5)");
-            for (uint32_t i = 0; i < std::min(6u, n); ++i) {
-                char buf[32];
-                std::snprintf(buf, sizeof(buf), "T%02u  %5.1f%%", i, cpu_local.core_usage_pct[i]);
-                ImGui::PushStyleColor(ImGuiCol_PlotHistogram, usage_color(cpu_local.core_usage_pct[i]));
-                ImGui::ProgressBar(cpu_local.core_usage_pct[i] / 100.0f, ImVec2(-1.0f, 18.0f), buf);
-                ImGui::PopStyleColor();
+            if (n == 0u) {
+                ImGui::TextDisabled("Sem dados de CPU.");
+            } else {
+                const uint32_t half = (n + 1u) / 2u;
+                ImGui::Columns(2, "OverlayCpuCols", false);
+                ImGui::TextColored(kGreenBright, "Threads logicos 0-%u", half - 1u);
+                for (uint32_t i = 0; i < half; ++i) {
+                    char buf[32];
+                    std::snprintf(buf, sizeof(buf), "T%02u  %5.1f%%", i, cpu_local.core_usage_pct[i]);
+                    ImGui::PushStyleColor(ImGuiCol_PlotHistogram, usage_color(cpu_local.core_usage_pct[i]));
+                    ImGui::ProgressBar(cpu_local.core_usage_pct[i] / 100.0f, ImVec2(-1.0f, 18.0f), buf);
+                    ImGui::PopStyleColor();
+                }
+                ImGui::NextColumn();
+                ImGui::TextColored(kGreenSoft, "Threads logicos %u-%u", half, n - 1u);
+                for (uint32_t i = half; i < n; ++i) {
+                    char buf[32];
+                    std::snprintf(buf, sizeof(buf), "T%02u  %5.1f%%", i, cpu_local.core_usage_pct[i]);
+                    ImGui::PushStyleColor(ImGuiCol_PlotHistogram, usage_color(cpu_local.core_usage_pct[i]));
+                    ImGui::ProgressBar(cpu_local.core_usage_pct[i] / 100.0f, ImVec2(-1.0f, 18.0f), buf);
+                    ImGui::PopStyleColor();
+                }
+                ImGui::Columns(1);
             }
-            ImGui::NextColumn();
-            ImGui::TextColored(kGreenSoft, "CCX1 (T6 - T11)");
-            for (uint32_t i = 6; i < std::min(12u, n); ++i) {
-                char buf[32];
-                std::snprintf(buf, sizeof(buf), "T%02u  %5.1f%%", i, cpu_local.core_usage_pct[i]);
-                ImGui::PushStyleColor(ImGuiCol_PlotHistogram, usage_color(cpu_local.core_usage_pct[i]));
-                ImGui::ProgressBar(cpu_local.core_usage_pct[i] / 100.0f, ImVec2(-1.0f, 18.0f), buf);
-                ImGui::PopStyleColor();
-            }
-            ImGui::Columns(1);
 
             ImGui::Spacing();
             ImGui::BeginChild("CpuControlCard", ImVec2(0.0f, 145.0f), true);
             {
-                ImGui::TextColored(kGreenBright, "CPU UNLOCKER & ESCALONAMENTO");
+                ImGui::TextColored(kGreenBright, "ESCALONAMENTO E WORKERS");
                 ImGui::Separator();
                 const uint32_t desired_w = (cpu_local.logical_count > 2u)
                     ? std::min<uint32_t>(cpu_local.logical_count - 1u, 15u) : 5u;
                 ImGui::TextColored((rv4_live.jobmgr_workers_active >= desired_w) ? kGreenBright : kAmber,
-                    "RV4 GJobManager: %u/%u enfWorkShort Nativos  |  Work-Stealing 24 chunks: %s",
+                    "enfWorkShort no boot: %u/%u | Hook GetWorkerCount: %s | Preferencia chunks finos: %s",
                     rv4_live.jobmgr_workers_active, desired_w,
+                    rv4_live.work_stealing_hook_active ? "ativo" : "indisponivel",
                     cfg_local.pod.work_stealing_chunks_enabled ? "ON" : "OFF");
                 bool ws_on = cfg_local.pod.work_stealing_chunks_enabled != 0;
-                if (ImGui::Checkbox("Work-Stealing Fino 24 Micro-Chunks em cSim (+0x400150)", &ws_on)) {
+                if (ImGui::Checkbox("Chunks finos no cSim (via GetWorkerCount, se suportado)", &ws_on)) {
                     cfg_local.pod.work_stealing_chunks_enabled = ws_on ? 1 : 0;
                     changed = true;
                 }
                 bool aff_on = cfg_local.pod.thread_affinity_tuning != 0;
-                if (ImGui::Checkbox("Forcar Afinidade CCX0/0xFFC (OFF = Windows 12T + High Priority)", &aff_on)) {
+                if (ImGui::Checkbox("Fixar afinidade (T0 + workers nos cores livres; OFF = Windows)", &aff_on)) {
                     cfg_local.pod.thread_affinity_tuning = aff_on ? 1 : 0;
                     cfg_local.pod.preset = static_cast<uint8_t>(PresetId::Custom);
                     changed = true;
                 }
                 bool ccx1_iso = cfg_local.pod.ccx1_isolate_secondary != 0;
-                if (ImGui::Checkbox("Isolar Secundarias no CCX1 (0xFC0 - Modo Multi-Core HC)", &ccx1_iso)) {
+                if (ImGui::Checkbox("Isolar threads secundarias no 2o bloco de cores (0xFC0, opt-in)", &ccx1_iso)) {
                     cfg_local.pod.ccx1_isolate_secondary = ccx1_iso ? 1 : 0;
                     cfg_local.pod.preset = static_cast<uint8_t>(PresetId::Custom);
                     changed = true;
@@ -357,9 +367,9 @@ void OverlayUI::render_imgui() {
         // TAB 3: MOTOR RV4 (BRIDGE CONTROLES)
         // ============================================================
         if (ImGui::BeginTabItem("Motor RV4")) {
-            ImGui::BeginChild("UsensCard", ImVec2(0.0f, 118.0f), true);
+            ImGui::BeginChild("UsensCard", ImVec2(0.0f, 158.0f), true);
             {
-                ImGui::TextColored(kGreenBright, "BRIDGE uSens & AI SUBGROUP PLAN (+0x139CCC0 / +0x13B2240)");
+                ImGui::TextColored(kGreenBright, "BRIDGE uSens & AI SUBGROUP PLAN");
                 ImGui::Separator();
                 bool usens_on = cfg_local.pod.usens_bridge_enabled != 0;
                 if (ImGui::Checkbox("Ativar Bridge Adaptativa uSens + AI Plan", &usens_on)) {
@@ -367,6 +377,13 @@ void OverlayUI::render_imgui() {
                     cfg_local.pod.preset = static_cast<uint8_t>(PresetId::Custom);
                     changed = true;
                 }
+                bool usens_exp = cfg_local.pod.usens_transplant_enabled != 0;
+                if (ImGui::Checkbox("EXP-1 transplante sensores (automatico, pool proprio)", &usens_exp)) {
+                    cfg_local.pod.usens_transplant_enabled = usens_exp ? 1 : 0;
+                    cfg_local.pod.preset = static_cast<uint8_t>(PresetId::Custom);
+                    changed = true;
+                }
+                ImGui::TextDisabled("Experimental 154245: ligado por padrao; auto-desliga se um worker faultar. OFF = sequencial nativo.");
                 if (ImGui::SliderFloat("Budget uSens (ms/f)", &cfg_local.pod.usens_budget_ms, 0.5f, 7.0f, "%.2f ms")) {
                     cfg_local.pod.preset = static_cast<uint8_t>(PresetId::Custom);
                     changed = true;
@@ -383,14 +400,14 @@ void OverlayUI::render_imgui() {
                 ImGui::TextColored(kGreenBright, "SQF SCHEDULER & ASYNC .RPT");
                 ImGui::Separator();
                 bool sqf_lim = cfg_local.pod.sqf_sched_limiter_enabled != 0;
-                if (ImGui::Checkbox("Limitar Budget spawn (+0x373E20)", &sqf_lim)) {
+                if (ImGui::Checkbox("Limitar budget de scripts spawned", &sqf_lim)) {
                     cfg_local.pod.sqf_sched_limiter_enabled = sqf_lim ? 1 : 0;
                     cfg_local.pod.preset = static_cast<uint8_t>(PresetId::Custom);
                     changed = true;
                 }
                 ImGui::SameLine(0.0f, 20.0f);
                 bool rpt_on = cfg_local.pod.async_rpt_enabled != 0;
-                if (ImGui::Checkbox("Async .rpt no CCX1", &rpt_on)) {
+                if (ImGui::Checkbox("Async .rpt (worker dedicado)", &rpt_on)) {
                     cfg_local.pod.async_rpt_enabled = rpt_on ? 1 : 0;
                     cfg_local.pod.preset = static_cast<uint8_t>(PresetId::Custom);
                     changed = true;
@@ -407,7 +424,7 @@ void OverlayUI::render_imgui() {
                 ImGui::TextColored(kGreenBright, "VISUAL & ANTI-BOMBARDEIO (OPCIONAL)");
                 ImGui::Separator();
                 bool sim_lod = cfg_local.pod.engine_sim_lod_enabled != 0;
-                if (ImGui::Checkbox("Escudo Anti-Bombardeio (+0x13B3580)", &sim_lod)) {
+                if (ImGui::Checkbox("LOD adaptativo de entidades", &sim_lod)) {
                     cfg_local.pod.engine_sim_lod_enabled = sim_lod ? 1 : 0;
                     cfg_local.pod.preset = static_cast<uint8_t>(PresetId::Custom);
                     changed = true;
@@ -425,6 +442,9 @@ void OverlayUI::render_imgui() {
                     cfg_local.pod.engine_shadow_cull_enabled = shd_cull ? 1 : 0;
                     cfg_local.pod.preset = static_cast<uint8_t>(PresetId::Custom);
                     changed = true;
+                }
+                if (rv4_live.build_id == 154245u) {
+                    ImGui::TextDisabled("Build 154245: LOD completo delega ao nativo ate remapear som/pausa (RE-0c).");
                 }
                 if (ImGui::SliderFloat("Raio Full-Rate Combate (m)", &cfg_local.pod.engine_near_full_sim_dist_m, 80.0f, 600.0f, "%.0f m")) {
                     cfg_local.pod.preset = static_cast<uint8_t>(PresetId::Custom);
@@ -451,6 +471,7 @@ void OverlayUI::render_imgui() {
                             snap.target_tid,
                             running ? "GRAVANDO (40 Hz)" : "DESLIGADO",
                             static_cast<unsigned long long>(snap.total_samples));
+                ImGui::TextDisabled("Aviso: suspender a main thread pode causar stutter momentaneo.");
                 if (ImGui::Button(running ? "Parar Profiler" : "Iniciar Profiler", ImVec2(140.0f, 24.0f))) {
                     if (running) prof->stop();
                     else prof->start(25);

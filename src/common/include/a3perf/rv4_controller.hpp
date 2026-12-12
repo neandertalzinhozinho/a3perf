@@ -76,6 +76,58 @@ inline constexpr std::array<EntityArrayDesc, 14> kWorldEntityArrays = {{
 }};
 } // namespace rv4_v222
 
+// Arma 3 v2.22.154245 (hotfix 11/12/2026): remapeado por scan AOB em 11/12/2026
+// (PLANEJAMENTO_MESTRE.md §3). Só entram aqui funções com padrão encontrado;
+// confiança baixa (padrão genérico) fica de fora até validação por xref no Ghidra.
+namespace rv4_v245 {
+constexpr uint32_t kRvaPrepareRenderCell = 0x013CE410u; // média (6 hits, delta uniforme +0x15190)
+constexpr uint32_t kRvaUpdateEntities    = 0x013C8710u; // alta (hit único)
+constexpr uint32_t kRvaSqfVmExecute      = 0x00369830u; // média (prólogo novo, kSigSqfVmExecute245)
+constexpr uint32_t kRvaScriptVmSimulate  = 0x0037E620u; // alta (hit único)
+constexpr uint32_t kRvaTriggerMissionEH  = 0x0138C340u; // alta (hit único, prólogo confere)
+constexpr uint32_t kRvaSimulateScripts   = 0x013EA130u; // alta (hit único)
+constexpr uint32_t kRvaSimulateAI        = 0x013D72A0u; // média (8 hits, delta uniforme)
+constexpr uint32_t kRvaMainSimSensorList = 0x013DA870u; // alta (hit único)
+constexpr uint32_t kRvaWorldUpdateSens   = 0x013C73D0u; // alta (hit único)
+constexpr uint32_t kRvaUsensUnitCallback = 0x013B1E40u; // média (4 hits; rel32 do call mudou -> match mascarado)
+constexpr uint32_t kRvaAiBrainUpdSens    = 0x015B24E0u; // alta (hit único)
+constexpr uint32_t kRvaEnfWorkShortLoop  = 0x00409600u; // alta (hit único)
+constexpr uint32_t kRvaGetWorkerCount    = 0x0040B0C0u; // média (mov rcx,[rip] -> GJobManagerPtr)
+constexpr uint32_t kRvaSubsys1970        = 0x00B58F80u; // alta (hit único)
+constexpr uint32_t kRvaSubsys1978        = 0x00B5E030u; // alta (hit único)
+constexpr uint32_t kRvaGJobManagerPtr    = 0x024AAB30u; // média (resolvido via RIP do GetWorkerCount)
+constexpr uint32_t kRvaGWorld            = 0x0254E628u; // alta (resolvido via RIP em UpdateEntities+0xB0)
+// --- RE-0c (11/12/2026): resolvidos por xref/decompilacao Ghidra a partir das ancoras acima ---
+constexpr uint32_t kRvaCSimDoWork        = 0x0139D8C0u; // alta (xref: corpo do job cSim; prólogo exato; sem callers E8 = job proc)
+constexpr uint32_t kRvaEhItemEvaluate    = 0x004D5560u; // alta-média (TriggerMissionEH -> 0x17D8D0 -> esta; item+8/+0x18, flag+0x10)
+constexpr uint32_t kRvaPostSimEntities   = 0x013EAB70u; // alta (assinatura 16B hit unico na 154245, verificada 12/12/2026)
+constexpr uint32_t kRvaSimEntParallel    = 0x013E6E10u; // alta-média (prólogo exato único na região; contém call GetWorkerCount)
+constexpr uint32_t kRvaSceneDraw         = 0x013CC1B0u; // alta (prólogo exato 16B; chama PrepareRenderCell)
+constexpr uint32_t kRvaJobManagerWait    = 0x0040A320u; // média-alta (loop wait/help do manager; 46 callers; assinatura (mgr, job))
+constexpr uint32_t kRvaWorkerCtxInit     = 0x004076D0u; // alta (prólogo exato; chamado pelos 3 slots no init de workers)
+constexpr uint32_t kRvaWorkerThreadSpawn = 0x00409970u; // alta-média (spawner genérico: loops short/long; callers no init 0x409C8D/0x409E58)
+constexpr uint32_t kRvaQpcElapsedSec     = 0x003E36E0u; // alta (semântica exata: (now-start)*escala em float; uso em WorldUpdateSens)
+constexpr uint32_t kRvaCheckPauseA       = 0x01AB1FB0u; // alta-média (par bool idêntico no gate do UpdateEntities; delta pareado +0x1DAF0)
+constexpr uint32_t kRvaCheckPauseB       = 0x01AB1EE0u; // alta-média (idem)
+constexpr uint32_t kRvaGSoundScene       = 0x024E0BF0u; // alta (ptr c/ vtable+0x48 = VfnSoundListener48 no UpdateEntities)
+constexpr uint32_t kRvaSoundGate         = 0x025581A0u; // alta (segundo global != 0 no mesmo gate)
+constexpr uint32_t kRvaPauseFlag         = 0x0258E1CDu; // alta (byte global no gate: FUN_A==0 && FUN_B==0 && flag==0)
+// --- EXP-1 (RE-1): API de submit do GJobManager usada pelo SimEntParallel ---
+constexpr uint32_t kRvaJobDescInit       = 0x00407600u; // desc init (proc por tipo; tipo3 -> FUN_1404045F0)
+constexpr uint32_t kRvaJobEnqueue        = 0x00405DB0u; // enqueue do item-desc na lista do desc (heap do motor)
+constexpr uint32_t kRvaJobWake           = 0x004089F0u; // distribui desc p/ workers + wake (generation protocol)
+constexpr uint32_t kRvaSliceItemInit     = 0x01396E30u; // init item-slice 0x158 (range{ptr,count} + ctx)
+constexpr uint32_t kRvaSliceThunk        = 0x0015BD80u; // thunk vtable+8 -> tail-call vtable+0x10(item, wid)
+constexpr uint32_t kRvaSensorInsertA     = 0x007CDFA0u; // insert alvo sensor (serializar no EXP-1)
+constexpr uint32_t kRvaSensorInsertB     = 0x007C74B0u; // insert/rebuild lista sensor (serializar no EXP-1)
+} // namespace rv4_v245
+
+enum class Rv4BuildId : uint32_t {
+    Unknown     = 0,
+    V222_154220 = 154220,
+    V222_154245 = 154245,
+};
+
 struct Rv4SignatureReport {
     bool prepare_render_ok = false;
     bool update_entities_ok = false;
@@ -90,7 +142,10 @@ struct Rv4SignatureReport {
     bool probe_job_wait_ok = false;
     bool probe_sensor_main_ok = false;
     bool probe_scene_draw_ok = false;
+    bool usens_cb_ok = false;
+    bool usens_world_ok = false;
     bool usens_bridge_ok = false;
+    bool usens_transplant_ok = false; // EXP-1: API completa de submit (154245)
     bool jobmgr_unlock_ok = false;
     bool post_sim_entities_ok = false;
     uint32_t resolved_gworld_rva = 0;
@@ -98,6 +153,13 @@ struct Rv4SignatureReport {
 
 // Verifies exact prolog bytes and RIP-relative GWorld offset before allowing any hook installation.
 Rv4SignatureReport verify_rv4_v222_image(const uint8_t* image_base, size_t image_size) noexcept;
+
+// Identifica a build pelo par (prólogo de UpdateEntities, GWorld via RIP). Unknown se nenhuma tabela casar.
+Rv4BuildId detect_rv4_build(const uint8_t* image_base, size_t image_size) noexcept;
+
+// Verificação parcial 154245: só funções de confiança alta/média de rv4_v245.
+// Campos não resolvidos (csim/eh/parsim/jobwait/scenedraw/qpc/ctxinit/spawn) permanecem false de propósito.
+Rv4SignatureReport verify_rv4_v245_image(const uint8_t* image_base, size_t image_size) noexcept;
 
 // Smooth, slew-rate-limited adaptive visual culling & entity update LOD controller targeting 60 FPS.
 class AdaptiveRv4Controller {

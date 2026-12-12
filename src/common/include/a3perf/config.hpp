@@ -85,8 +85,11 @@ struct SharedConfigPod {
     uint8_t thread_affinity_tuning = 0;     // 0 = Windows native 12T scheduling + HIGH priority + 0.5ms timer
     uint8_t jobmgr_unlock_enabled = 1;      // Unlock GJobManager enfWorkShort pool (11 workers on 12T!)
     uint8_t work_stealing_chunks_enabled = 1; // Split cSim into 24 fine-grained work-stealing micro-chunks
-    float usens_budget_ms = 2.2f;           // Real wall-clock parallel uSens hard cap across 11 workers (~24ms aggregate CPU/f)
+    float usens_budget_ms = 2.2f;           // v0.9.4: real wall-clock parallel uSens hard cap across 11 workers
     float ai_plan_budget_ms = 1.2f;         // Sequential Thread 0 GWorld+0x2C88 AI subgroup planning cap when below target_fps
+    float visual_clear_floor_m = 2000.0f;   // Piso de visao clara: o culling visual adaptativo nunca corta abaixo disto (0 = sem piso extra)
+    uint8_t usens_transplant_enabled = 0;   // EXP-1: default OFF (pool próprio crashou o motor em 12/12/2026 — ver mestre); religar só via fila do motor (RE-1f)
+    uint8_t pad7[3]{};
 };
 
 struct A3PerfConfig {

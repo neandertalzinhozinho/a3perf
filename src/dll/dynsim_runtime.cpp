@@ -7,6 +7,8 @@
 #include <memory>
 #include <unordered_map>
 #include <vector>
+#include <cstdio>
+#include "a3perf/logger.hpp"
 
 namespace a3perf {
 
@@ -16,6 +18,8 @@ void DynSimRuntime::reset() {
     dynsim_in_flight_.store(false, std::memory_order_release);
     simulated_.store(0, std::memory_order_relaxed);
     suspended_.store(0, std::memory_order_relaxed);
+    eval_count_.store(0, std::memory_order_relaxed);
+    last_eval_ms_.store(0.0f, std::memory_order_relaxed);
     current_vd_.store(1600.0f, std::memory_order_relaxed);
     current_obj_vd_.store(1200.0f, std::memory_order_relaxed);
     last_dynsim_tp_ = {};
@@ -157,9 +161,13 @@ void DynSimRuntime::tick_dynsim(
 
     workers.enqueue([this, &workers, viewers = std::move(viewers), entities = std::move(entities),
                      params, group_map, &apply_queue]() {
+        const auto t0 = std::chrono::steady_clock::now();
         const auto res = dynsim_.evaluate_parallel(workers, viewers, entities, params);
+        const float eval_ms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count();
         simulated_.store(res.simulated_count, std::memory_order_relaxed);
         suspended_.store(res.suspended_count, std::memory_order_relaxed);
+        last_eval_ms_.store(eval_ms, std::memory_order_relaxed);
+        eval_count_.fetch_add(1, std::memory_order_relaxed);
 
         if (!res.diffs.empty()) {
             std::vector<std::function<void()>> cmds;
@@ -183,6 +191,18 @@ void DynSimRuntime::tick_dynsim(
                 });
             }
             apply_queue.push_batch(cmds);
+        }
+        static std::atomic<uint64_t> s_last_log_ms{0};
+        const uint64_t now_ms = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+        uint64_t prev = s_last_log_ms.load(std::memory_order_relaxed);
+        if (now_ms - prev >= 30000 && s_last_log_ms.compare_exchange_strong(prev, now_ms)) {
+            char buf[256];
+            std::snprintf(buf, sizeof(buf),
+                "[DynSim] groups_in=%zu sim=%u susp=%u diffs=%zu eval=%.2fms workers=%u",
+                entities.size(), res.simulated_count, res.suspended_count,
+                res.diffs.size(), static_cast<double>(eval_ms), workers.thread_count());
+            Logger::instance().info("DynSim", buf);
         }
 
         dynsim_in_flight_.store(false, std::memory_order_release);

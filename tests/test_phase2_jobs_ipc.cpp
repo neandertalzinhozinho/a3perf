@@ -112,6 +112,36 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < N; ++i) {
             if (out[i] != i * 3ULL + 7ULL) return fail("parallel_for produced wrong result");
         }
+
+        // P0 regression: parallel_for chamado DE worker (caminho real culling/dynsim)
+        // + stress com flush da fila (cópias tardias não podem tocar stack morta).
+        {
+            constexpr size_t M = 4096;
+            std::vector<uint64_t> out2(M, 0);
+            std::atomic<int> worker_pf_errors{0};
+            for (int iter = 0; iter < 30; ++iter) {
+                auto fut = pool.submit([&]() {
+                    try {
+                        pool.parallel_for(M, 64, [&](size_t b, size_t e) {
+                            for (size_t i = b; i < e; ++i) out2[i] = i + 1000ULL;
+                            std::this_thread::sleep_for(std::chrono::microseconds(50));
+                        });
+                    } catch (...) {
+                        worker_pf_errors.fetch_add(1, std::memory_order_relaxed);
+                    }
+                });
+                fut.get();
+                // Flush: tarefas extras forçam qualquer cópia tardia a executar já.
+                std::vector<std::future<void>> flush;
+                for (int k = 0; k < 8; ++k) flush.push_back(pool.submit([]() {}));
+                for (auto& f2 : flush) f2.get();
+                for (size_t i = 0; i < M; ++i) {
+                    if (out2[i] != i + 1000ULL) return fail("parallel_for from worker produced wrong result");
+                }
+            }
+            if (worker_pf_errors.load() != 0) return fail("parallel_for from worker threw");
+                std::printf("[INFO] parallel_for from worker + stress OK (30 iters)\n");
+        }
         pool.stop();
     }
 

@@ -6,7 +6,10 @@
 #include <Windows.h>
 
 #include <algorithm>
+#include <atomic>
+#include <exception>
 #include <latch>
+#include <memory>
 
 namespace a3perf {
 
@@ -121,39 +124,88 @@ void WorkerPool::parallel_for(size_t count, size_t min_grain, const std::functio
     if (min_grain == 0) min_grain = 1;
 
     const size_t num_workers = workers_.size();
-    if (!running_.load(std::memory_order_acquire) || num_workers <= 1 || count <= min_grain) {
+    if (!running_.load(std::memory_order_acquire) || num_workers == 0 || count <= min_grain) {
         fn(0, count);
         return;
     }
 
-    const size_t max_chunks = std::min(num_workers, (count + min_grain - 1) / min_grain);
+    // Work-helping with HEAP-shared state (P0 fix): the previous version captured
+    // stack locals by reference in every enqueued copy and required ALL copies to run
+    // (participants == num_workers+1). When called FROM a pool worker (the real
+    // culling/dynsim path) or nested, a leftover copy could execute after return on
+    // destroyed stack frames (reproduced crash 0xC0000409). Now: state lives in a
+    // shared_ptr captured BY VALUE, completion is counted by CHUNKS (not copies),
+    // and a late copy that starts after completion just sees index >= num_chunks
+    // and exits harmlessly on heap state.
+    const size_t participants = num_workers + 1;
+    const size_t max_chunks_by_grain = (count + min_grain - 1) / min_grain;
+    const size_t max_chunks = std::max<size_t>(1, std::min(participants, max_chunks_by_grain));
     const size_t chunk_size = (count + max_chunks - 1) / max_chunks;
-
-    std::atomic<size_t> remaining{max_chunks};
-    std::mutex done_mtx;
-    std::condition_variable done_cv;
-
-    for (size_t c = 0; c < max_chunks; ++c) {
-        const size_t begin = c * chunk_size;
-        const size_t end = std::min(count, begin + chunk_size);
-        if (begin >= end) {
-            if (remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                std::lock_guard<std::mutex> lk(done_mtx);
-                done_cv.notify_one();
-            }
-            continue;
-        }
-        enqueue([begin, end, &fn, &remaining, &done_mtx, &done_cv]() {
-            fn(begin, end);
-            if (remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                std::lock_guard<std::mutex> lk(done_mtx);
-                done_cv.notify_one();
-            }
-        });
+    const size_t num_chunks = (count + chunk_size - 1) / chunk_size;
+    if (num_chunks <= 1) {
+        fn(0, count);
+        return;
     }
 
-    std::unique_lock<std::mutex> lk(done_mtx);
-    done_cv.wait(lk, [&]() { return remaining.load(std::memory_order_acquire) == 0; });
+    struct PfState {
+        std::atomic<size_t> next{0};
+        std::atomic<int64_t> remaining_chunks{0};
+        std::function<void(size_t, size_t)> fn;
+        size_t count = 0;
+        size_t chunk_size = 1;
+        size_t num_chunks = 0;
+        std::exception_ptr eptr;
+        std::mutex mu;
+        std::condition_variable cv;
+    };
+    auto st = std::make_shared<PfState>();
+    st->fn = fn;
+    st->count = count;
+    st->chunk_size = chunk_size;
+    st->num_chunks = num_chunks;
+    st->remaining_chunks.store(static_cast<int64_t>(num_chunks), std::memory_order_relaxed);
+
+    auto work_loop = [st]() {
+        for (;;) {
+            const size_t index = st->next.fetch_add(1, std::memory_order_relaxed);
+            if (index >= st->num_chunks) break;
+            const size_t begin = index * st->chunk_size;
+            const size_t end = std::min(st->count, begin + st->chunk_size);
+            try {
+                st->fn(begin, end);
+            } catch (...) {
+                std::lock_guard<std::mutex> lk(st->mu);
+                if (!st->eptr) st->eptr = std::current_exception();
+            }
+            if (st->remaining_chunks.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                std::lock_guard<std::mutex> lk(st->mu);
+                st->cv.notify_all();
+            }
+        }
+    };
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (size_t i = 0; i < num_workers; ++i) {
+            tasks_.emplace_back([work_loop]() { work_loop(); });
+        }
+    }
+    cv_.notify_all();
+
+    // Caller participates (was idle before).
+    work_loop();
+
+    {
+        std::unique_lock<std::mutex> lk(st->mu);
+        st->cv.wait(lk, [&]() { return st->remaining_chunks.load(std::memory_order_acquire) <= 0; });
+    }
+
+    std::exception_ptr to_rethrow;
+    {
+        std::lock_guard<std::mutex> lk(st->mu);
+        to_rethrow = st->eptr;
+    }
+    if (to_rethrow) std::rethrow_exception(to_rethrow);
 }
 
 void WorkerPool::worker_loop(uint32_t worker_idx, uint64_t affinity_mask) {

@@ -1,0 +1,29 @@
+#include <windows.h>
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION @A3PERF_VERSION_MAJOR@,@A3PERF_VERSION_MINOR@,@A3PERF_VERSION_PATCH@,0
+PRODUCTVERSION @A3PERF_VERSION_MAJOR@,@A3PERF_VERSION_MINOR@,@A3PERF_VERSION_PATCH@,0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS 0x40004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "A3Perf"
+            VALUE "FileDescription", "A3Perf Launcher - Arma 3 Multi-Core Control"
+            VALUE "FileVersion", "@A3PERF_VERSION@"
+            VALUE "InternalName", "a3perf_launcher"
+            VALUE "OriginalFilename", "a3perf_launcher.exe"
+            VALUE "ProductName", "A3Perf"
+            VALUE "ProductVersion", "@A3PERF_VERSION@"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

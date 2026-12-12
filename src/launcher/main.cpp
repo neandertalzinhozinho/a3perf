@@ -3,6 +3,7 @@
 #include "a3perf/injector.hpp"
 #include "a3perf/logger.hpp"
 #include "a3perf/process_manager.hpp"
+#include "a3perf/version.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -242,18 +243,40 @@ void sync_official_arma3_launcher_multicore() {
 
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     bool smoke_test = false;
+    std::wstring inject_target, inject_dll_path;
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     for (int i = 1; i < argc; ++i) {
         if (wcscmp(argv[i], L"--smoke-test") == 0) {
             smoke_test = true;
+        } else if (wcscmp(argv[i], L"--inject") == 0 && i + 2 < argc) {
+            inject_target = argv[i + 1];
+            inject_dll_path = argv[i + 2];
         }
     }
     if (argv) LocalFree(argv);
 
     const auto exe_dir = get_exe_dir();
     a3perf::Logger::instance().init(exe_dir / "logs" / "a3perf_launcher.log", a3perf::LogLevel::Info);
-    a3perf::Logger::instance().info("Launcher", smoke_test ? "Starting in smoke-test mode" : "Starting A3Perf Launcher v0.9.4");
+    a3perf::Logger::instance().info("Launcher",
+        smoke_test ? std::string("Starting in smoke-test mode")
+                   : std::string("Starting A3Perf Launcher ") + a3perf::kVersionDisplay);
+    if (!inject_target.empty()) {
+        uint32_t pid = 0;
+        try { pid = static_cast<uint32_t>(std::stoul(inject_target)); } catch (...) { pid = 0; }
+        if (pid == 0) {
+            const auto pids = a3perf::Injector::find_processes_by_name(L"arma3_x64.exe");
+            if (!pids.empty()) pid = pids.front();
+        }
+        if (pid == 0) {
+            a3perf::Logger::instance().error("Launcher", "--inject: arma3_x64.exe nao encontrado");
+            return 2;
+        }
+        const auto res = a3perf::Injector::inject_dll(pid, std::filesystem::path(inject_dll_path));
+        a3perf::Logger::instance().info("Launcher", res.message);
+        return res.ok ? 0 : 3;
+    }
+
     if (!smoke_test) {
         sync_official_arma3_launcher_multicore();
     }

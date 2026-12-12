@@ -1,0 +1,16 @@
+#pragma once
+
+#include <cstdint>
+
+// Gerado pelo CMake a partir de project(VERSION ...) — fonte única da versão do produto.
+// Não editar o gerado em build/generated/; alterar a versão no CMakeLists.txt.
+namespace a3perf {
+
+inline constexpr uint32_t kVersionMajor = @A3PERF_VERSION_MAJOR@;
+inline constexpr uint32_t kVersionMinor = @A3PERF_VERSION_MINOR@;
+inline constexpr uint32_t kVersionPatch = @A3PERF_VERSION_PATCH@;
+
+inline constexpr const char* kVersionString = "@A3PERF_VERSION@";
+inline constexpr const char* kVersionDisplay = "v@A3PERF_VERSION@";
+
+} // namespace a3perf

@@ -1,0 +1,62 @@
+version=53;
+binarized=0;
+class EditorData
+{
+	class Camera
+	{
+	};
+};
+randomSeed=123456;
+class Mission
+{
+	addons[]={"a3_map_altis"};
+	class Intel
+	{
+		briefingName="A3Perf Autotest";
+	};
+	class Entities
+	{
+		items=1;
+		class Item0
+		{
+			dataType="Group";
+			side="West";
+			class Entities
+			{
+				items=1;
+				class Item0
+				{
+					dataType="Object";
+					class PositionInfo
+					{
+						position[]={13500,80,18000};
+					};
+					side="West";
+					flags=6;
+					class Attributes
+					{
+						isPlayer=1;
+						isPlayable=1;
+					};
+					id=1;
+					type="B_Soldier_F";
+				};
+			};
+			class Attributes
+			{
+			};
+			id=0;
+		};
+	};
+	class Connections
+	{
+		class LinkIDProvider
+		{
+			nextID=1;
+		};
+		class Links
+		{
+			items=0;
+		};
+	};
+};

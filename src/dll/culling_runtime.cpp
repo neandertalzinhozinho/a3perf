@@ -1,8 +1,13 @@
 #include "culling_runtime.hpp"
 
+#include "a3perf/logger.hpp"
+
 #include <intercept.hpp>
 
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <memory>
 #include <unordered_map>
 #include <vector>
@@ -14,7 +19,11 @@ void CullingRuntime::reset() {
     eval_in_flight_.store(false, std::memory_order_release);
     last_tracked_.store(0, std::memory_order_relaxed);
     last_culled_.store(0, std::memory_order_relaxed);
+    last_diffs_.store(0, std::memory_order_relaxed);
+    last_eval_ms_.store(0.0f, std::memory_order_relaxed);
+    eval_count_.store(0, std::memory_order_relaxed);
     last_eval_tp_ = {};
+    last_log_tp_ = {};
     last_occluder_cam_pos_ = {1e9f, 1e9f, 0.0f};
     was_enabled_ = false;
 }
@@ -162,9 +171,15 @@ void CullingRuntime::tick(
     params.ray_step_m = cfg.culling_ray_step_m;
 
     workers.enqueue([this, &workers, cam, inputs = std::move(inputs), params, unit_handles, &apply_queue]() {
+        const auto t0 = std::chrono::steady_clock::now();
         const auto res = engine_.evaluate_parallel(workers, cam, inputs, params);
+        const float eval_ms = std::chrono::duration<float, std::milli>(
+            std::chrono::steady_clock::now() - t0).count();
+        last_eval_ms_.store(eval_ms, std::memory_order_relaxed);
         last_tracked_.store(res.total_tracked, std::memory_order_relaxed);
         last_culled_.store(res.total_hidden, std::memory_order_relaxed);
+        last_diffs_.store(static_cast<uint32_t>(res.diffs.size()), std::memory_order_relaxed);
+        eval_count_.fetch_add(1, std::memory_order_relaxed);
 
         if (!res.diffs.empty()) {
             std::vector<std::function<void()>> cmds;
@@ -181,6 +196,21 @@ void CullingRuntime::tick(
                 });
             }
             apply_queue.push_batch(cmds);
+        }
+        const auto now = std::chrono::steady_clock::now();
+        // periodic log (30s) to prove offload is active without spam
+        static std::atomic<uint64_t> s_last_log_ms{0};
+        const uint64_t now_ms = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count());
+        uint64_t prev = s_last_log_ms.load(std::memory_order_relaxed);
+        if (now_ms - prev >= 30000 && s_last_log_ms.compare_exchange_strong(prev, now_ms)) {
+            char msg[256];
+            std::snprintf(msg, sizeof(msg),
+                "Culling offload: tracked=%u hidden=%u diffs=%zu eval=%.2fms pool=%u apply_pending=%zu evals=%llu",
+                res.total_tracked, res.total_hidden, res.diffs.size(), eval_ms,
+                workers.thread_count(), apply_queue.pending_count(),
+                static_cast<unsigned long long>(eval_count_.load(std::memory_order_relaxed)));
+            Logger::instance().info("CullingRT", msg);
         }
         eval_in_flight_.store(false, std::memory_order_release);
     });

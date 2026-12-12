@@ -1,5 +1,6 @@
 # Build outputs
 build/
+build_*/
 builds/
 build_intercept/
 dist/

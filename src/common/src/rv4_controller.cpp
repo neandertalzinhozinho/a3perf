@@ -340,6 +340,62 @@ Rv4SignatureReport verify_rv4_v245_image(const uint8_t* image_base, size_t image
         image_base, image_size, rv4_v245::kRvaSceneDraw, kSigSceneDraw, sizeof(kSigSceneDraw));
     rep.post_sim_entities_ok = match_bytes(
         image_base, image_size, rv4_v245::kRvaPostSimEntities, kSigPostSimEntities, sizeof(kSigPostSimEntities));
+    static constexpr uint8_t kSigJobVisParSubmit245[16] = {
+        0x44, 0x89, 0x4C, 0x24, 0x20, 0x4C, 0x89, 0x44,
+        0x24, 0x18, 0x48, 0x89, 0x54, 0x24, 0x10, 0x48
+    };
+    static constexpr uint8_t kSigJobVisParItem245[16] = {
+        0x48, 0x89, 0x5C, 0x24, 0x18, 0x48, 0x89, 0x74,
+        0x24, 0x20, 0x57, 0x48, 0x83, 0xEC, 0x30, 0x48
+    };
+    rep.job_vis_par_ok =
+        match_bytes(image_base, image_size, rv4_v245::kRvaJobVisParSubmit, kSigJobVisParSubmit245, sizeof(kSigJobVisParSubmit245)) &&
+        match_bytes(image_base, image_size, rv4_v245::kRvaJobVisParItem, kSigJobVisParItem245, sizeof(kSigJobVisParItem245));
+    static constexpr uint8_t kSigSubstepPos245[8] = {
+        0xF3, 0x0F, 0x10, 0x35, 0xE0, 0x02, 0x9D, 0x00
+    };
+    static constexpr uint8_t kSigSubstepNeg245[9] = {
+        0xF3, 0x44, 0x0F, 0x10, 0x15, 0x5E, 0x05, 0xAA, 0x00
+    };
+    rep.sim_substep_ok =
+        match_bytes(image_base, image_size, rv4_v245::kRvaSimSubstepPosInsn, kSigSubstepPos245, sizeof(kSigSubstepPos245)) &&
+        match_bytes(image_base, image_size, rv4_v245::kRvaSimSubstepNegInsn, kSigSubstepNeg245, sizeof(kSigSubstepNeg245));
+    static constexpr uint8_t kSigNativeParallelFor245[16] = {
+        0x48, 0x89, 0x54, 0x24, 0x10, 0x55, 0x53, 0x56,
+        0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41
+    };
+    rep.native_parallel_for_ok = match_bytes(
+        image_base, image_size, rv4_v245::kRvaNativeParallelFor, kSigNativeParallelFor245, sizeof(kSigNativeParallelFor245));
+    static constexpr uint8_t kSigSimEntTierLoop245[16] = {
+        0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x6C,
+        0x24, 0x18, 0x56, 0x48, 0x83, 0xEC, 0x20, 0x33
+    };
+    static constexpr uint8_t kSigSimEntTierItem245[16] = {
+        0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83,
+        0xEC, 0x30, 0xF6, 0x81, 0xCD, 0x01, 0x00, 0x00
+    };
+    rep.sim_ent_12t_ok =
+        rep.native_parallel_for_ok &&
+        match_bytes(image_base, image_size, rv4_v245::kRvaSimEntTierLoop, kSigSimEntTierLoop245, sizeof(kSigSimEntTierLoop245)) &&
+        match_bytes(image_base, image_size, rv4_v245::kRvaSimEntTierItem, kSigSimEntTierItem245, sizeof(kSigSimEntTierItem245));
+    static constexpr uint8_t kSigSensorVisQuery245[16] = {
+        0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x18, 0x48,
+        0x89, 0x70, 0x20, 0x55, 0x57, 0x41, 0x54, 0x41
+    };
+    rep.sensor_vis_query_ok = match_bytes(
+        image_base, image_size, rv4_v245::kRvaSensorVisQuery, kSigSensorVisQuery245, sizeof(kSigSensorVisQuery245));
+    static constexpr uint8_t kSigAiTargetSideUpdate245[16] = {
+        0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x56, 0x41,
+        0x57, 0x48, 0x8D, 0x6C, 0x24, 0xD1, 0x48, 0x81
+    };
+    rep.ai_target_side_update_ok = match_bytes(
+        image_base, image_size, rv4_v245::kRvaAiTargetSideUpdate, kSigAiTargetSideUpdate245, sizeof(kSigAiTargetSideUpdate245));
+    static constexpr uint8_t kSigEntitySimStep245[16] = {
+        0x48, 0x89, 0x5C, 0x24, 0x10, 0x57, 0x48, 0x83,
+        0xEC, 0x50, 0xF6, 0x81, 0xCD, 0x01, 0x00, 0x00
+    };
+    rep.entity_sim_step_ok = match_bytes(
+        image_base, image_size, rv4_v245::kRvaEntitySimStep, kSigEntitySimStep245, sizeof(kSigEntitySimStep245));
 
     // rel32 do call interno mudou na 154245: casar só os 13 bytes do prólogo.
     const bool usens_cb = match_bytes(
@@ -405,6 +461,33 @@ Rv4SignatureReport verify_rv4_v245_image(const uint8_t* image_base, size_t image
     return rep;
 }
 
+float compute_entity_sim_min_step_sec(float dist_sq,
+                                      float near_m,
+                                      float avg_frame_ms,
+                                      float target_ms) noexcept {
+    if (!std::isfinite(dist_sq) || dist_sq < 0.0f ||
+        !std::isfinite(avg_frame_ms) || !std::isfinite(target_ms) || target_ms <= 1.0f) {
+        return 0.0f;
+    }
+    // Sem sobrecarga: mantem 100% da taxa nativa da engine em todas as distancias.
+    if (avg_frame_ms <= target_ms * 1.04f) {
+        return 0.0f;
+    }
+    const float safe_near = std::clamp(near_m, 250.0f, 800.0f);
+    const float near_sq = safe_near * safe_near;
+    if (dist_sq <= near_sq) {
+        return 0.0f; // Combate proximo / player / veiculo do player: 60 Hz intacto.
+    }
+    const bool heavy_load = (avg_frame_ms > target_ms * 1.35f);
+    if (dist_sq <= 650.0f * 650.0f) {
+        return heavy_load ? 0.066f : 0.050f; // 15 Hz / 20 Hz
+    }
+    if (dist_sq <= 1200.0f * 1200.0f) {
+        return heavy_load ? 0.125f : 0.100f; // 8 Hz / 10 Hz
+    }
+    return heavy_load ? 0.250f : 0.166f; // 4 Hz / 6 Hz (> 1200 m)
+}
+
 AdaptiveRv4Controller::AdaptiveRv4Controller() noexcept = default;
 
 void AdaptiveRv4Controller::reset(const SharedConfigPod& cfg) noexcept {
@@ -450,28 +533,27 @@ void AdaptiveRv4Controller::update_frame_budget(
     const float target_fps = std::clamp(cfg.target_fps, 30.0f, 144.0f);
     const float target_ms = 1000.0f / target_fps;
 
-    // v0.5.1: If we are in No-Gain Rollback cooldown, smoothly restore visual distance & 1x stride
+    // v0.5.1 / v0.9.16: Visual No-Gain Rollback cooldown restores ONLY visual draw distance,
+    // NEVER resetting active_sim_stride_ (entity simulation LOD must remain stable).
     if (no_gain_rollback_) {
         rollback_cooldown_sec_ -= clamped_dt;
         adaptive_obj_dist_m_ = std::min(max_obj, adaptive_obj_dist_m_ + 140.0f * clamped_dt);
         adaptive_shadow_dist_m_ = std::min(max_shd, adaptive_shadow_dist_m_ + 60.0f * clamped_dt);
-        active_sim_stride_ = 1;
         if (rollback_cooldown_sec_ <= 0.0f) {
             no_gain_rollback_ = false;
             cut_eval_active_ = false;
             cut_eval_timer_sec_ = 0.0f;
         }
-        return;
-    }
-
-    // 1. Slew-rate-limited adaptive object render cutoff (max 90 m/s shrink, 55 m/s recovery -> zero pop-in)
-    if (avg_frame_ms > target_ms * 1.06f) {
-        const float overload_ratio = std::min(2.0f, (avg_frame_ms - target_ms) / target_ms);
-        adaptive_obj_dist_m_ -= (35.0f + 55.0f * overload_ratio) * clamped_dt;
-        adaptive_shadow_dist_m_ -= (25.0f + 35.0f * overload_ratio) * clamped_dt;
-    } else if (avg_frame_ms < target_ms * 0.90f) {
-        adaptive_obj_dist_m_ += 55.0f * clamped_dt;
-        adaptive_shadow_dist_m_ += 30.0f * clamped_dt;
+    } else {
+        // 1. Slew-rate-limited adaptive object render cutoff (max 90 m/s shrink, 55 m/s recovery -> zero pop-in)
+        if (avg_frame_ms > target_ms * 1.06f) {
+            const float overload_ratio = std::min(2.0f, (avg_frame_ms - target_ms) / target_ms);
+            adaptive_obj_dist_m_ -= (35.0f + 55.0f * overload_ratio) * clamped_dt;
+            adaptive_shadow_dist_m_ -= (25.0f + 35.0f * overload_ratio) * clamped_dt;
+        } else if (avg_frame_ms < target_ms * 0.90f) {
+            adaptive_obj_dist_m_ += 55.0f * clamped_dt;
+            adaptive_shadow_dist_m_ += 30.0f * clamped_dt;
+        }
     }
 
     adaptive_obj_dist_m_ = std::clamp(adaptive_obj_dist_m_, min_obj, max_obj);
@@ -492,11 +574,11 @@ void AdaptiveRv4Controller::update_frame_budget(
         }
     }
 
-    // 3. Visual No-Gain Rollback detector (ONLY when visual culling is enabled!):
+    // 3. Visual No-Gain Rollback detector (ONLY when visual culling is actually cutting draw distance!):
     //    If shrinking draw distance aggressively for 5s yielded < 1.0ms gain, rendering is not the bottleneck ->
-    //    restore visual draw distance cleanly, while NEVER disabling entity simulation LOD when culling is OFF!
-    const bool cutting_aggressively = (cfg.engine_culling_enabled != 0) &&
-        ((adaptive_obj_dist_m_ < max_obj * 0.80f) || (active_sim_stride_ >= 2));
+    //    restore visual draw distance cleanly, while NEVER disabling entity simulation LOD!
+    const bool cutting_aggressively = (!no_gain_rollback_) && (cfg.engine_culling_enabled != 0) &&
+        (adaptive_obj_dist_m_ < max_obj * 0.80f);
     if (cutting_aggressively) {
         if (!cut_eval_active_) {
             cut_eval_active_ = true;
@@ -509,7 +591,6 @@ void AdaptiveRv4Controller::update_frame_budget(
                 if (gain_ms < 1.0f && avg_frame_ms > target_ms * 1.08f) {
                     no_gain_rollback_ = true;
                     rollback_cooldown_sec_ = 15.0f;
-                    active_sim_stride_ = 1;
                 } else {
                     // Cutting is helping! Keep evaluating on a fresh 5s window.
                     cut_eval_timer_sec_ = 0.0f;
@@ -517,7 +598,7 @@ void AdaptiveRv4Controller::update_frame_budget(
                 }
             }
         }
-    } else {
+    } else if (!no_gain_rollback_) {
         cut_eval_active_ = false;
         cut_eval_timer_sec_ = 0.0f;
     }

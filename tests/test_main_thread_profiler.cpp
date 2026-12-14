@@ -1,4 +1,5 @@
 #include "a3perf/main_thread_profiler.hpp"
+#include "a3perf/present_wait_timer.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -18,6 +19,25 @@ static int fail(const char* msg) {
 
 int main() {
     using namespace a3perf;
+    {
+        PresentWaitTimer timer;
+        using Scope = PresentWaitTimer::Scope;
+        Scope(timer, 0, 7).finish(1, 100);
+        Scope(timer, 7, 8).finish(1, 100);
+        if (timer.drain()) return fail("unknown or worker wait counted");
+        {
+            Scope outer(timer, 7, 7);
+            Scope nested(timer, 7, 7);
+            if (!outer || nested) return fail("nested wait acquired timing");
+            nested.finish(15, 25);
+            outer.finish(10, 40);
+            outer.finish(10, 40);
+        }
+        { Scope interrupted(timer, 7, 7); }
+        Scope(timer, 7, 7).finish(50, 40);
+        Scope(timer, 7, 7).finish(50, 55);
+        if (timer.drain() != 35 || timer.drain()) return fail("wait intervals double counted or lost");
+    }
 
     std::atomic<uint32_t> target_tid{0};
     std::atomic<bool> stop_worker{false};

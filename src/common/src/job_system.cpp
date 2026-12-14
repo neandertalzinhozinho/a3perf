@@ -97,8 +97,11 @@ void WorkerPool::start(uint32_t thread_count, uint64_t affinity_mask) {
 }
 
 void WorkerPool::stop() {
-    if (!running_.exchange(false, std::memory_order_acq_rel)) {
-        return;
+    {
+        // Synchronize the predicate change with worker_loop's check-and-wait.
+        // Release before notifying and joining so workers can drain the queue.
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!running_.exchange(false, std::memory_order_acq_rel)) return;
     }
     cv_.notify_all();
     for (auto& t : workers_) {

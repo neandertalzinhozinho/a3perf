@@ -1,9 +1,27 @@
 ﻿cmake_minimum_required(VERSION 3.20)
-project(a3perf VERSION 0.9.6 LANGUAGES C CXX)
+project(a3perf VERSION 0.9.16 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+
+# Localized MSVC can report zero Ninja include dependencies.
+# Keep all translation units sharing the scheduler layout in sync.
+if(MSVC AND CMAKE_GENERATOR MATCHES "Ninja")
+    set_property(SOURCE src/dll/plugin_entry.cpp src/dll/dynsim_runtime.cpp
+                 src/dll/culling_runtime.cpp tests/test_phase6_dynsim_autovd.cpp
+                 APPEND PROPERTY OBJECT_DEPENDS
+                 "${CMAKE_CURRENT_SOURCE_DIR}/src/common/include/a3perf/owner_evaluation.hpp")
+    set_property(SOURCE src/common/src/usens_schedule.cpp src/dll/rv4_engine_hooks.cpp
+                 tests/test_rv4_hooks.cpp APPEND PROPERTY OBJECT_DEPENDS
+                 "${CMAKE_CURRENT_SOURCE_DIR}/src/common/include/a3perf/usens_schedule.hpp")
+    set_property(SOURCE src/dll/rv4_engine_hooks.cpp tests/test_rv4_hooks.cpp
+                 APPEND PROPERTY OBJECT_DEPENDS
+                 "${CMAKE_CURRENT_SOURCE_DIR}/src/common/include/a3perf/vis_batch.hpp")
+    set_property(SOURCE src/dll/rv4_engine_hooks.cpp tests/test_main_thread_profiler.cpp
+                 APPEND PROPERTY OBJECT_DEPENDS
+                 "${CMAKE_CURRENT_SOURCE_DIR}/src/common/include/a3perf/present_wait_timer.hpp")
+endif()
 
 # Match Intercept static CRT (/MT in Release, /MTd in Debug) so DLL/EXE have zero VC++ redist dependency
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
@@ -86,6 +104,7 @@ add_library(a3perf_common STATIC
     src/common/src/injector.cpp
     src/common/src/main_thread_profiler.cpp
     src/common/src/rv4_controller.cpp
+    src/common/src/usens_schedule.cpp
 )
 target_include_directories(a3perf_common PUBLIC
     "${CMAKE_SOURCE_DIR}/src/common/include"

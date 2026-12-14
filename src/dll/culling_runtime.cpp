@@ -15,8 +15,7 @@
 namespace a3perf {
 
 void CullingRuntime::reset() {
-    engine_.reset();
-    eval_in_flight_.store(false, std::memory_order_release);
+    evaluation_.reset();
     last_tracked_.store(0, std::memory_order_relaxed);
     last_culled_.store(0, std::memory_order_relaxed);
     last_diffs_.store(0, std::memory_order_relaxed);
@@ -30,7 +29,7 @@ void CullingRuntime::reset() {
 
 void CullingRuntime::stream_terrain_and_occluders(const Vec3& cam_pos) {
     // 1. Lazily stream up to 16 uncached heightmap grid points around camera each tick
-    auto& hm = engine_.heightmap();
+    auto& hm = evaluation_.engine().heightmap();
     const float cs = hm.cell_size();
     const int32_t cx0 = static_cast<int32_t>(std::floor(cam_pos.x / cs));
     const int32_t cy0 = static_cast<int32_t>(std::floor(cam_pos.y / cs));
@@ -81,7 +80,7 @@ void CullingRuntime::stream_terrain_and_occluders(const Vec3& cam_pos) {
             box.max = {pos.x + half_xy, pos.y + half_xy, pos.z + bb.max.z};
             boxes.push_back(box);
         }
-        engine_.occluders().rebuild(std::move(boxes));
+        evaluation_.engine().occluders().rebuild(std::move(boxes));
     }
 }
 
@@ -108,20 +107,27 @@ void CullingRuntime::tick(
                 }
             } catch (...) {
             }
-            engine_.unhide_all();
+            evaluation_.reset();
+            last_occluder_cam_pos_ = {1e9f, 1e9f, 0.0f};
             last_culled_.store(0, std::memory_order_relaxed);
         }
         return;
     }
     was_enabled_ = true;
 
+    try {
+        evaluation_.poll();
+    } catch (...) {
+        evaluation_.reset();
+        last_occluder_cam_pos_ = {1e9f, 1e9f, 0.0f};
+        Logger::instance().warn("culling", "Evaluation discarded after exception");
+        return;
+    }
+    if (evaluation_.pending()) return;
     // Evaluate at ~10 Hz (every 100 ms) so main thread snapshot overhead stays tiny
     const auto now = std::chrono::steady_clock::now();
     if (last_eval_tp_.time_since_epoch().count() != 0 &&
         std::chrono::duration_cast<std::chrono::milliseconds>(now - last_eval_tp_).count() < 100) {
-        return;
-    }
-    if (eval_in_flight_.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
     last_eval_tp_ = now;
@@ -160,7 +166,6 @@ void CullingRuntime::tick(
             inputs.push_back(in);
         }
     } catch (...) {
-        eval_in_flight_.store(false, std::memory_order_release);
         return;
     }
 
@@ -170,11 +175,11 @@ void CullingRuntime::tick(
     params.hysteresis_frames = cfg.culling_hysteresis_frames;
     params.ray_step_m = cfg.culling_ray_step_m;
 
-    workers.enqueue([this, &workers, cam, inputs = std::move(inputs), params, unit_handles, &apply_queue]() {
-        const auto t0 = std::chrono::steady_clock::now();
-        const auto res = engine_.evaluate_parallel(workers, cam, inputs, params);
-        const float eval_ms = std::chrono::duration<float, std::milli>(
-            std::chrono::steady_clock::now() - t0).count();
+    evaluation_.start(workers, [&workers, cam, inputs = std::move(inputs), params](CullingEngine& engine) {
+        return engine.evaluate_parallel(workers, cam, inputs, params);
+    }, [this, &workers, &apply_queue, unit_handles](CullEvalResult res) {
+        const float eval_ms = res.worker_elapsed_ms;
+        const auto epoch = evaluation_.epoch();
         last_eval_ms_.store(eval_ms, std::memory_order_relaxed);
         last_tracked_.store(res.total_tracked, std::memory_order_relaxed);
         last_culled_.store(res.total_hidden, std::memory_order_relaxed);
@@ -185,7 +190,8 @@ void CullingRuntime::tick(
             std::vector<std::function<void()>> cmds;
             cmds.reserve(res.diffs.size());
             for (const auto& d : res.diffs) {
-                cmds.push_back([d, unit_handles]() {
+                cmds.push_back([d, unit_handles, epoch]() {
+                    if (epoch.expired()) return;
                     const auto it = unit_handles->find(d.id);
                     if (it != unit_handles->end() && !it->second.is_null()) {
                         try {
@@ -212,7 +218,6 @@ void CullingRuntime::tick(
                 static_cast<unsigned long long>(eval_count_.load(std::memory_order_relaxed)));
             Logger::instance().info("CullingRT", msg);
         }
-        eval_in_flight_.store(false, std::memory_order_release);
     });
 }
 

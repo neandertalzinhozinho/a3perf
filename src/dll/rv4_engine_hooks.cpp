@@ -1,13 +1,16 @@
 #include "rv4_engine_hooks.hpp"
 
 #include "a3perf/job_system.hpp"
+#include "a3perf/present_wait_timer.hpp"
 #include "a3perf/logger.hpp"
+#include "a3perf/usens_schedule.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <Windows.h>
 #include <Psapi.h>
+#include <intrin.h>
 
 #include <MinHook.h>
 
@@ -21,6 +24,8 @@
 #include <cstdlib>
 #include <deque>
 #include <mutex>
+#include <shared_mutex>
+#include "a3perf/vis_batch.hpp"
 #include <thread>
 #include <vector>
 
@@ -33,7 +38,7 @@ using FnUpdateEntities    = void(__fastcall*)(void* world, void* focus_entity, f
 using FnSqfVmExecute      = bool(__fastcall*)(void* a1, void* a2, uint32_t a3, void* a4, void* a5);
 using FnScriptVmSimulate  = bool(__fastcall*)(void* script_vm, float delta_t, float time_budget_sec);
 using FnCSimDoWork        = void(__fastcall*)(void* job);
-using FnTriggerMissionEH  = int64_t(__fastcall*)(void* world, uint32_t event_id);
+using FnTriggerMissionEH  = int64_t(__fastcall*)(void* world, uint32_t event_id, void* a3, void* a4);
 using FnEhItemEvaluate    = void*(__fastcall*)(void* eh_code, void* out_ret, void* game_state);
 using FnSimulateScripts   = void(__fastcall*)(void* world, float dt, float dt2);
 using FnSimulateAI        = void(__fastcall*)(void* world, float dt);
@@ -44,13 +49,14 @@ using FnSceneDraw         = int64_t(__fastcall*)(void* world, void* a2, void* a3
 using FnUsensUnitCallback = void(__fastcall*)(void* job_item);
 using FnWorldUpdateSens   = void(__fastcall*)(void* world, float dt);
 using FnQpcElapsedSec     = float(__fastcall*)(int64_t start_tick);
-using FnAiBrainUpdSens    = void(__fastcall*)(void* ai_brain);
+using FnAiBrainUpdSens    = char(__fastcall*)(void* ai_brain, float budget_sec);
 using FnJobDescInit       = void(__fastcall*)(void* desc, void* vtbl, int32_t type, int32_t flags);
 using FnJobEnqueue        = void(__fastcall*)(void* item_desc, void* desc);
 using FnJobWake           = void(__fastcall*)(void* job_mgr, void* wake_list); // {void** begin; uint64 count}
 using FnSliceItemInit     = void(__fastcall*)(void* item, void* range_pair, uint32_t ctx);
 using FnSensorInsertA     = void*(__fastcall*)(void* a, void* b, void* c);
 using FnSensorInsertB     = void(__fastcall*)(void* a, void* b);
+using FnSensorVisQuery    = float(__fastcall*)(void* sensor_list, void* from, void* to, float param3);
 using FnWorkerCtxInit     = int64_t(__fastcall*)(void* ctx_ptr, int32_t ctx_id, uint32_t queue_cap);
 using FnWorkerThreadSpawn = uint8_t(__fastcall*)(void* thr_ptr, const char* name, void* ctx_ptr, void* loop_fn, uint32_t core_hint);
 using FnGetWorkerCount    = uint32_t(__fastcall*)(void* unused);
@@ -62,6 +68,22 @@ struct alignas(16) Rv4Pmf16 {
 };
 static_assert(sizeof(Rv4Pmf16) == 16, "Rv4Pmf16 must match 16-byte movups in sub_1413D5930");
 using FnPostSimEntities   = void(__fastcall*)(void* world, float dt, const Rv4Pmf16* pmf);
+using FnJobVisParSubmit   = void(__fastcall*)(void* subdiv_buf, const char* name, void* parent_sync, int32_t begin, int32_t end, void* ctx_pair);
+using FnJobVisParItem     = int64_t(__fastcall*)(uint64_t* ctx_pair, uint64_t worker_id, uint32_t item_idx);
+struct Rv4PtrSpan {
+    void**   data;
+    uint64_t count;
+};
+struct Rv4FunctorVtbl {
+    void (__fastcall *invoke)(void* self, void** elem_ptr, int32_t* worker_idx);
+    void* pad8;
+    void (__fastcall *destroy)(void* self);
+};
+using FnNativeParallelFor = uint64_t(__fastcall*)(Rv4PtrSpan* span, void* functor);
+using FnSimEntTierLoop    = uint8_t(__fastcall*)(void* list_ptr, void* ctx_ptr);
+using FnSimEntTierItem    = void(__fastcall*)(void* ent, float dt, uint32_t tier);
+using FnEntitySimStep     = void(__fastcall*)(void* ent, float dt, uint32_t tier);
+using FnAiTargetSideUpd   = void(__fastcall*)(void* owner, void* target_info);
 using FnWriteFile         = BOOL(WINAPI*)(HANDLE, LPCVOID, DWORD, LPDWORD, LPOVERLAPPED);
 using FnFlushFileBuffers  = BOOL(WINAPI*)(HANDLE);
 using FnCheckPause        = bool(__fastcall*)();
@@ -95,16 +117,216 @@ FnJobWake           g_fn_job_wake = nullptr;
 FnSliceItemInit     g_fn_slice_init = nullptr;
 FnSensorInsertA     g_orig_insert_a = nullptr;
 FnSensorInsertB     g_orig_insert_b = nullptr;
+FnSensorVisQuery    g_orig_sensor_vis_query = nullptr;
+void*               g_target_sensor_vis_query = nullptr;
+std::shared_mutex   g_sensor_vis_matrix_rwlock;
+FnAiTargetSideUpd   g_orig_ai_target_side_update = nullptr;
+void*               g_target_ai_target_side_update = nullptr;
+struct alignas(64) AiTargetSideShard {
+    std::recursive_mutex mu;
+};
+AiTargetSideShard   g_ai_target_side_shards[64]{};
+std::atomic<bool>   g_usens_in_flight{false};
 bool                g_transplant_api_ready = false;
 std::atomic<bool>   g_transplant_active{false};
-std::mutex          g_sensor_insert_mu;
-thread_local bool   tl_usens_capture = false;
-std::vector<void*>  g_usens_capture_queue;
+constexpr size_t kSensorInsertShards = 64;
+struct alignas(64) SensorInsertShard {
+    std::mutex mu;
+};
+SensorInsertShard   g_sensor_insert_shards[kSensorInsertShards]{};
+inline std::mutex& sensor_insert_mutex_for(void* target_list) noexcept {
+    const size_t h = (reinterpret_cast<uintptr_t>(target_list) >> 6) & (kSensorInsertShards - 1u);
+    return g_sensor_insert_shards[h].mu;
+}
+std::atomic<uint64_t> g_acc_usens_serial_ticks{0};
+std::atomic<uint64_t> g_acc_usens_par12t_ticks{0};
+std::atomic<uint64_t> g_acc_usens_split_calls{0};
+UsensSchedule       g_usens_schedule;
 FnWorkerCtxInit     g_fn_worker_ctx_init = nullptr;
 FnWorkerThreadSpawn g_fn_worker_thread_spawn = nullptr;
 void*               g_addr_enfworkshort_loop = nullptr;
 FnGetWorkerCount    g_orig_get_worker_count = nullptr;
 FnPostSimEntities   g_orig_post_sim_entities = nullptr;
+FnJobVisParSubmit   g_orig_vis_par_submit = nullptr;
+FnJobVisParItem     g_orig_vis_par_item = nullptr;
+FnNativeParallelFor g_fn_native_parallel_for = nullptr;
+FnSimEntTierLoop    g_orig_sim_ent_tier_loop = nullptr;
+FnSimEntTierItem    g_fn_sim_ent_tier_item = nullptr;
+void*               g_target_sim_ent_tier_loop = nullptr;
+std::atomic<bool>   g_entsim_tripped{false};
+std::atomic<uint64_t> g_entsim_fault_addr{0};
+thread_local bool   tl_in_entsim_12t = false;
+std::once_flag      g_native_veh_once;
+void*               g_target_vis_par_submit = nullptr;
+void*               g_target_vis_par_item = nullptr;
+FnEntitySimStep     g_orig_entity_sim_step = nullptr;
+void*               g_target_entity_sim_step = nullptr;
+std::atomic<uint64_t> g_acc_entsim_lod_run{0};
+std::atomic<uint64_t> g_acc_entsim_lod_skip{0};
+std::atomic<bool>   g_cached_cam_valid{false};
+Vec3                g_cached_cam_pos{}; // Escrito apenas na Main Thread em on_present_frame
+
+// v0.9.16: Breakdown lock-free de JobManager::Wait (0x40A320) por RVA do caller (_ReturnAddress)
+constexpr size_t kJobWaitBuckets = 8;
+constexpr const char* kJobWaitBucketNames[kJobWaitBuckets] = {
+    "uSens", "mtVehS", "snd", "jobVisPar", "aiTLiG", "sAAL_sligt", "CLPrep", "other"
+};
+std::atomic<uint64_t> g_acc_jobwait_buckets[kJobWaitBuckets]{};
+float g_jobwait_log_timer_sec = 0.0f;
+
+inline size_t classify_job_wait_caller_245(uintptr_t ret_rva) noexcept {
+    if (ret_rva >= 0x13E3F00u && ret_rva <= 0x13E4050u) return 0; // uSens (0x13E2F10)
+    if (ret_rva >= 0x13E5D80u && ret_rva <= 0x13E5EA0u) return 1; // mtVehS (0x13E5AF0)
+    if (ret_rva >= 0x13E7450u && ret_rva <= 0x13E7560u) return 2; // snd (0x13E6E10)
+    if (ret_rva >= 0x0163100u && ret_rva <= 0x0163220u) return 3; // jobVisPar (0x0162F70)
+    if (ret_rva >= 0x07C6D00u && ret_rva <= 0x07C6E50u) return 4; // aiTLiGMng_task (0x07C65F0)
+    if (ret_rva >= 0x154C800u && ret_rva <= 0x154DF00u) return 5; // sAAL / sligt (0x154C360/CDC0/DA50)
+    if (ret_rva >= 0x184A300u && ret_rva <= 0x184A450u) return 6; // CLPrep (0x1849F30)
+    return 7; // other
+}
+
+struct VisParChunkState {
+    VisBatchWindow window;
+    std::atomic<bool> overlap_reported{false};
+    std::atomic<uint64_t> bounds{0};
+    std::atomic<uint64_t> active_owner{0};
+    std::atomic<uint64_t> active_deadline{0};
+    std::atomic<uint32_t> active_chunks{0};
+    std::atomic<uint64_t> acc_orig_items{0};
+    std::atomic<uint64_t> acc_chunks_sent{0};
+    std::atomic<uint64_t> acc_items_run{0};
+    std::atomic<uint64_t> acc_early_breaks{0};
+    std::atomic<uint64_t> acc_submits{0};
+};
+VisParChunkState    g_vis_par_state{};
+
+// v0.9.8: redirecionamento RIP-relative das constantes +/-0.025f em World::SimulateEntities (0x13E5AF0)
+// Quebra a espiral de sub-passos (4x-10x/frame sob carga pesada) preservando 100% da velocidade real do tempo.
+struct SimSubstepPage {
+    volatile float pos;
+    volatile float neg;
+};
+struct SimSubstepPatchState {
+    SimSubstepPage* page = nullptr;
+    uint8_t* pos_disp_addr = nullptr;
+    uint8_t* neg_disp_addr = nullptr;
+    int32_t orig_pos_disp = 0;
+    int32_t orig_neg_disp = 0;
+    bool patched = false;
+    float last_step = 0.025f;
+};
+SimSubstepPatchState g_substep_patch{};
+
+void* alloc_near_exe(const uint8_t* exe_base, size_t exe_size) noexcept {
+    const uintptr_t base_addr = reinterpret_cast<uintptr_t>(exe_base);
+    const uintptr_t gran = 0x10000u; // 64 KB
+    // Tenta logo apos a imagem do exe (ate +1.5 GB)
+    const uintptr_t start_hi = (base_addr + exe_size + gran) & ~(gran - 1u);
+    for (uintptr_t off = 0; off < 0x60000000ull; off += gran) {
+        void* p = VirtualAlloc(reinterpret_cast<void*>(start_hi + off), 4096,
+                               MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (p) return p;
+    }
+    // Fallback: antes da imagem do exe (ate -1.5 GB)
+    const uintptr_t start_lo = (base_addr > gran) ? ((base_addr - gran) & ~(gran - 1u)) : 0;
+    for (uintptr_t off = 0; off < 0x60000000ull && start_lo > off + gran; off += gran) {
+        void* p = VirtualAlloc(reinterpret_cast<void*>(start_lo - off), 4096,
+                               MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (p) return p;
+    }
+    return nullptr;
+}
+
+bool write_rip_disp32(uint8_t* disp_addr, int32_t new_disp) noexcept {
+    DWORD old_prot = 0;
+    if (!VirtualProtect(disp_addr, sizeof(int32_t), PAGE_EXECUTE_READWRITE, &old_prot)) {
+        return false;
+    }
+    std::memcpy(disp_addr, &new_disp, sizeof(int32_t));
+    FlushInstructionCache(GetCurrentProcess(), disp_addr, sizeof(int32_t));
+    DWORD dummy = 0;
+    VirtualProtect(disp_addr, sizeof(int32_t), old_prot, &dummy);
+    return true;
+}
+
+void install_sim_substep_patch(bool sig_ok, Rv4BuildId build_id, const uint8_t* exe_base, size_t exe_size) noexcept {
+    if (!sig_ok || build_id != Rv4BuildId::V222_154245 || g_substep_patch.patched || !exe_base) return;
+    void* mem = alloc_near_exe(exe_base, exe_size);
+    if (!mem) {
+        Logger::instance().warn("RV4Hooks", "v0.9.8: falha ao alocar pagina near-exe para SimSubstep");
+        return;
+    }
+    auto* page = reinterpret_cast<SimSubstepPage*>(mem);
+    page->pos = 0.025f;
+    page->neg = -0.025f;
+
+    uint8_t* pos_insn = const_cast<uint8_t*>(exe_base + rv4_v245::kRvaSimSubstepPosInsn);
+    uint8_t* neg_insn = const_cast<uint8_t*>(exe_base + rv4_v245::kRvaSimSubstepNegInsn);
+    // movss xmm6, [rip+disp32] = 8 bytes (disp em +4, next_rip em +8)
+    // movss xmm10, [rip+disp32] = 9 bytes (disp em +5, next_rip em +9)
+    const int64_t d_pos = reinterpret_cast<intptr_t>(&page->pos) - reinterpret_cast<intptr_t>(pos_insn + 8);
+    const int64_t d_neg = reinterpret_cast<intptr_t>(&page->neg) - reinterpret_cast<intptr_t>(neg_insn + 9);
+    if (d_pos < INT32_MIN || d_pos > INT32_MAX || d_neg < INT32_MIN || d_neg > INT32_MAX) {
+        VirtualFree(mem, 0, MEM_RELEASE);
+        Logger::instance().warn("RV4Hooks", "v0.9.8: pagina fora do alcance RIP +/-2GB");
+        return;
+    }
+    int32_t orig_pos = 0, orig_neg = 0;
+    std::memcpy(&orig_pos, pos_insn + 4, sizeof(int32_t));
+    std::memcpy(&orig_neg, neg_insn + 5, sizeof(int32_t));
+    if (!write_rip_disp32(pos_insn + 4, static_cast<int32_t>(d_pos))) {
+        VirtualFree(mem, 0, MEM_RELEASE);
+        return;
+    }
+    if (!write_rip_disp32(neg_insn + 5, static_cast<int32_t>(d_neg))) {
+        write_rip_disp32(pos_insn + 4, orig_pos);
+        VirtualFree(mem, 0, MEM_RELEASE);
+        return;
+    }
+    g_substep_patch.page = page;
+    g_substep_patch.pos_disp_addr = pos_insn + 4;
+    g_substep_patch.neg_disp_addr = neg_insn + 5;
+    g_substep_patch.orig_pos_disp = orig_pos;
+    g_substep_patch.orig_neg_disp = orig_neg;
+    g_substep_patch.patched = true;
+    g_substep_patch.last_step = 0.025f;
+    Logger::instance().info("RV4Hooks",
+        "v0.9.8 Patch SimSubstep Adaptativo instalado em 13E5AF0 (+0x13E5E28 / +0x13E5E45): quebra espiral dt>0.025s sem slow-motion");
+}
+
+void uninstall_sim_substep_patch() noexcept {
+    if (!g_substep_patch.patched) return;
+    write_rip_disp32(g_substep_patch.pos_disp_addr, g_substep_patch.orig_pos_disp);
+    write_rip_disp32(g_substep_patch.neg_disp_addr, g_substep_patch.orig_neg_disp);
+    if (g_substep_patch.page) {
+        VirtualFree(g_substep_patch.page, 0, MEM_RELEASE);
+    }
+    g_substep_patch = {};
+}
+
+void update_sim_substep_adaptive(const SharedConfigPod& cfg, bool bypass, float avg_frame_ms) noexcept {
+    if (!g_substep_patch.patched || !g_substep_patch.page) return;
+    float desired = 0.025f;
+    if (cfg.enabled != 0 && !bypass) {
+        if (avg_frame_ms > 55.0f) {
+            desired = 0.075f; // <18 FPS: max ~1.3x sub-steps em vez de 4x-10x
+        } else if (avg_frame_ms > 28.0f) {
+            desired = 0.050f; // 18-35 FPS: 20 Hz sub-steps em vez de 40 Hz (corta 13EBE20 pela metade)
+        } else if (g_substep_patch.last_step > 0.025f && avg_frame_ms > 23.0f) {
+            desired = 0.050f; // histerese para evitar oscilacao em ~38-42 FPS
+        }
+    }
+    if (std::fabs(desired - g_substep_patch.last_step) > 0.001f) {
+        g_substep_patch.page->pos = desired;
+        g_substep_patch.page->neg = -desired;
+        g_substep_patch.last_step = desired;
+        char sbuf[128];
+        std::snprintf(sbuf, sizeof(sbuf),
+            "SimSubstep adaptativo -> %.3fs (%.1f Hz) | avg_frame=%.1fms",
+            desired, 1.0f / desired, avg_frame_ms);
+        Logger::instance().info("SimSubstep", sbuf);
+    }
+}
 FnWriteFile         g_orig_write_file = nullptr;
 FnFlushFileBuffers  g_orig_flush_file_buffers = nullptr;
 void*               g_target_prepare_render = nullptr;
@@ -142,6 +364,8 @@ struct ActiveRv4Table {
     uint32_t gworld = 0, gjobmanager_ptr = 0, sound_scene = 0, sound_gate = 0, pause_flag = 0, nil_vtbl = 0;
     uint32_t post_sim = 0;
     uint32_t desc_init = 0, job_enqueue = 0, job_wake = 0, slice_init = 0, slice_thunk = 0, insert_a = 0, insert_b = 0;
+    uint32_t vis_par_submit = 0, vis_par_item = 0;
+    uint32_t entity_sim_step = 0;
 };
 ActiveRv4Table g_active{};
 
@@ -222,6 +446,10 @@ ActiveRv4Table make_active_table(Rv4BuildId build) noexcept {
         t.slice_thunk = rv4_v245::kRvaSliceThunk;
         t.insert_a = rv4_v245::kRvaSensorInsertA;
         t.insert_b = rv4_v245::kRvaSensorInsertB;
+        t.vis_par_submit = rv4_v245::kRvaJobVisParSubmit;
+        t.vis_par_item = rv4_v245::kRvaJobVisParItem;
+        t.entity_sim_step = rv4_v245::kRvaEntitySimStep;
+        t.nil_vtbl = rv4_v245::kRvaGameValueNilVtbl;
     }
     return t;
 }
@@ -272,7 +500,7 @@ std::atomic<uint32_t> g_acc_eachframe_skipped{0};
 std::atomic<uint64_t> g_acc_probe_scripts{0};
 std::atomic<uint64_t> g_acc_probe_sim_ai{0};
 std::atomic<uint64_t> g_acc_probe_par_sim{0};
-std::atomic<uint64_t> g_acc_probe_job_wait{0};
+thread_local PresentWaitTimer tl_job_wait;
 std::atomic<uint64_t> g_acc_probe_sensor_main{0};
 std::atomic<uint64_t> g_acc_probe_scene_draw{0};
 std::atomic<uint64_t> g_acc_usens_wall_ticks{0};
@@ -834,11 +1062,7 @@ uint32_t __fastcall hooked_get_worker_count(void* unused) {
         const uint32_t init_cnt = g_jobmgr_workers_initial.load(std::memory_order_relaxed);
         return (init_cnt > 0u) ? init_cnt : real_cnt;
     }
-    const SharedConfigPod cfg = read_cfg_lockfree();
-    if (tl_in_par_sim && cfg.enabled != 0 && cfg.work_stealing_chunks_enabled != 0) {
-        // Split cSim into 24 fine-grained work-stealing micro-chunks (23 + 1) to keep all 11 enfWorkShort workers saturated
-        return std::max<uint32_t>(real_cnt, 23u);
-    }
+    // Never inflate beyond real boot worker count: RV4 consumers size (cnt + 1) arrays from GetWorkerCount.
     return real_cnt;
 }
 
@@ -887,8 +1111,10 @@ JobMgrUnlockResult seh_unlock_gjobmanager(const uint8_t* exe_base, uint32_t logi
 }
 
 void try_unlock_gjobmanager_once() noexcept {
-    if (!g_jobmgr_unlock_capable.load(std::memory_order_acquire) ||
-        g_jobmgr_unlock_done.load(std::memory_order_acquire)) {
+    if (g_jobmgr_unlock_done.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (!g_jobmgr_unlock_capable.load(std::memory_order_acquire) && g_active.gjobmanager_ptr == 0) {
         return;
     }
     const SharedConfigPod cfg = read_cfg_lockfree();
@@ -922,15 +1148,22 @@ void try_unlock_gjobmanager_once() noexcept {
 
 int64_t __fastcall hooked_probe_job_wait(void* job_mgr, void* barrier) {
     const uint32_t main_tid = g_main_tid.load(std::memory_order_relaxed);
-    if (main_tid != 0 && GetCurrentThreadId() != main_tid) {
+    PresentWaitTimer::Scope scope(tl_job_wait, main_tid, GetCurrentThreadId());
+    if (!scope) {
         return g_orig_job_wait(job_mgr, barrier);
     }
     LARGE_INTEGER t0{}, t1{};
     QueryPerformanceCounter(&t0);
     const int64_t ret = g_orig_job_wait(job_mgr, barrier);
     QueryPerformanceCounter(&t1);
-    if (t1.QuadPart > t0.QuadPart) {
-        g_acc_probe_job_wait.fetch_add(static_cast<uint64_t>(t1.QuadPart - t0.QuadPart), std::memory_order_relaxed);
+    scope.finish(t0.QuadPart, t1.QuadPart);
+    if (t1.QuadPart > t0.QuadPart && g_exe_base != nullptr && g_active.build == Rv4BuildId::V222_154245) {
+        const uintptr_t ret_addr = reinterpret_cast<uintptr_t>(_ReturnAddress());
+        const uintptr_t base_addr = reinterpret_cast<uintptr_t>(g_exe_base);
+        if (ret_addr > base_addr && (ret_addr - base_addr) < g_exe_size) {
+            const size_t b = classify_job_wait_caller_245(ret_addr - base_addr);
+            g_acc_jobwait_buckets[b].fetch_add(static_cast<uint64_t>(t1.QuadPart - t0.QuadPart), std::memory_order_relaxed);
+        }
     }
     return ret;
 }
@@ -985,59 +1218,44 @@ void __fastcall hooked_usens_unit_callback(void* job_item) {
     const float priority = *reinterpret_cast<const float*>(p + 0x18u);
     const float elapsed = g_fn_qpc_elapsed_sec(start_tick);
     const uint32_t order = g_frame_usens_dispatched.fetch_add(1u, std::memory_order_relaxed);
-    // v0.9.4 fix: Bohemia's stock `(1.0f - priority) * elapsed` multiplies elapsed by 0.0 when priority==1.0,
-    // allowing uSens to explode to 6.97ms in heavy combat! Enforce BOTH a real wall-clock hard cap
-    // (`elapsed < budget_sec`) AND damped priority curve, while guaranteeing the top 8 units always run!
-    const float clamped_prio = std::clamp(priority, 0.0f, 1.0f);
-    const bool within_hard_cap = (elapsed < budget_sec);
-    const bool within_prio_curve = ((budget_sec - (1.0f - clamped_prio * 0.70f) * elapsed) > 0.0f);
-    if (order < 8u || (within_hard_cap && within_prio_curve)) {
+    // v0.9.15 fix: pass exact remaining budget in XMM1 (`float budget_sec`) to sub_1415B24E0(unit, budget_sec)
+    // so internal LOS scan hysteresis `(2*dt + rem*200 > 1.0)` works properly without straggler explosion.
+    const bool capturing = UsensCaptureScope::active();
+    float unit_budget_sec = 0.0f;
+    if (capturing) {
+        g_fn_aibrain_update_sensors(unit, budget_sec);
+    } else if (compute_usens_unit_budget_sec(budget_sec, priority, elapsed, order, &unit_budget_sec)) {
         g_acc_usens_run.fetch_add(1, std::memory_order_relaxed);
-        g_fn_aibrain_update_sensors(unit);
+        g_fn_aibrain_update_sensors(unit, unit_budget_sec);
     } else {
         g_acc_usens_skipped.fetch_add(1, std::memory_order_relaxed);
     }
 }
 
-// ===== EXP-1 v2 (RE-1e pivô): transplante de sensores via WorkerPool próprio (154245, default ON automático) =====
-// Decisão do usuário (11/12/2026): nasce ligado; circuit-breaker desliga na sessão ao 1º fault de worker.
-// A v1 (fila do motor) crashou: o desc é singleton persistente (0x14254EA80) com protocolo
-// wake/geração não replicável por transliteração. A v2 usa o WorkerPool corrigido:
-// o AiBrainUpdSens e suas callees exportadas não usam TLS (grep GS_OFFSET só no job-system),
-// e os inserts em listas da unidade (FUN_1407CDFA0/FUN_1407C74B0) são serializados por mutex.
-WorkerPool g_transplant_pool;
-std::once_flag g_transplant_pool_once;
+// EXP-1 permanece em quarentena. O pool histórico não autoriza o despacho.
 std::atomic<bool> g_transplant_tripped{false}; // breaker: fault em worker -> desliga na sessão
 std::atomic<uint64_t> g_fault_addr{0};
 thread_local bool tl_in_transplant_aibrain = false;
 // VEH diagnostico: grava endereco do fault apenas no contexto AiBrain transplantado (x64 nao tem _exception_info).
 LONG WINAPI transplant_fault_veh(EXCEPTION_POINTERS* info) noexcept {
-    if (tl_in_transplant_aibrain && info && info->ExceptionRecord &&
+    if ((tl_in_transplant_aibrain || tl_in_entsim_12t) && info && info->ExceptionRecord &&
         info->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
-        g_fault_addr.store(reinterpret_cast<uint64_t>(info->ExceptionRecord->ExceptionAddress), std::memory_order_relaxed);
+        const uint64_t addr = reinterpret_cast<uint64_t>(info->ExceptionRecord->ExceptionAddress);
+        if (tl_in_transplant_aibrain) g_fault_addr.store(addr, std::memory_order_relaxed);
+        if (tl_in_entsim_12t) g_entsim_fault_addr.store(addr, std::memory_order_relaxed);
     }
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
-bool ensure_transplant_pool() {
-    std::call_once(g_transplant_pool_once, []() {
-        AddVectoredExceptionHandler(1, &transplant_fault_veh);
-        g_transplant_pool.start(4, 0);
-    });
-    return g_transplant_pool.thread_count() > 0;
-}
 
-void __fastcall hooked_aibrain(void* unit) {
-    if (tl_usens_capture) {
-        if (unit) g_usens_capture_queue.push_back(unit);
-        return;
-    }
-    g_orig_aibrain_hook(unit);
+char __fastcall hooked_aibrain(void* unit, float budget_sec) {
+    if (UsensCaptureScope::capture(unit)) return 0;
+    return g_orig_aibrain_hook(unit, budget_sec);
 }
 
 void* __fastcall hooked_sensor_insert_a(void* a, void* b, void* c) {
     if (g_transplant_active.load(std::memory_order_relaxed)) {
-        std::lock_guard<std::mutex> lk(g_sensor_insert_mu);
+        std::lock_guard<std::mutex> lk(sensor_insert_mutex_for(a));
         return g_orig_insert_a(a, b, c);
     }
     return g_orig_insert_a(a, b, c);
@@ -1045,18 +1263,51 @@ void* __fastcall hooked_sensor_insert_a(void* a, void* b, void* c) {
 
 void __fastcall hooked_sensor_insert_b(void* a, void* b) {
     if (g_transplant_active.load(std::memory_order_relaxed)) {
-        std::lock_guard<std::mutex> lk(g_sensor_insert_mu);
+        std::lock_guard<std::mutex> lk(sensor_insert_mutex_for(a));
         g_orig_insert_b(a, b);
         return;
     }
     g_orig_insert_b(a, b);
 }
 
+bool sensor_vis_needs_write_seh(const void* from, const void* to) noexcept {
+    if (!from || !to) return true;
+    __try {
+        const int32_t row_id = *reinterpret_cast<const int32_t*>(reinterpret_cast<uintptr_t>(from) + 0xC40u);
+        const int32_t col_id = *reinterpret_cast<const int32_t*>(reinterpret_cast<uintptr_t>(to) + 0x670u);
+        return (row_id < 0) || (col_id < 0);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return true;
+    }
+}
+
+float __fastcall hooked_sensor_vis_query(void* sensor_list, void* from, void* to, float param3) {
+    if (!g_transplant_active.load(std::memory_order_relaxed)) {
+        return g_orig_sensor_vis_query(sensor_list, from, to, param3);
+    }
+    if (sensor_vis_needs_write_seh(from, to)) {
+        std::unique_lock<std::shared_mutex> lk(g_sensor_vis_matrix_rwlock);
+        return g_orig_sensor_vis_query(sensor_list, from, to, param3);
+    }
+    std::shared_lock<std::shared_mutex> lk(g_sensor_vis_matrix_rwlock);
+    return g_orig_sensor_vis_query(sensor_list, from, to, param3);
+}
+
+void __fastcall hooked_ai_target_side_update(void* owner, void* target_info) {
+    if (!g_transplant_active.load(std::memory_order_relaxed)) {
+        g_orig_ai_target_side_update(owner, target_info);
+        return;
+    }
+    const size_t shard = (reinterpret_cast<uintptr_t>(owner) >> 6) & 63u;
+    std::lock_guard<std::recursive_mutex> lk(g_ai_target_side_shards[shard].mu);
+    g_orig_ai_target_side_update(owner, target_info);
+}
+
 // Helper SEH isolado (sem C++ EH/objetos na mesma função — MSVC C2712/C2713).
-bool call_aibrain_seh(void* unit, uint32_t* out_code = nullptr, uint64_t* out_addr = nullptr) noexcept {
+bool call_aibrain_seh(void* unit, float budget_sec, uint32_t* out_code = nullptr, uint64_t* out_addr = nullptr) noexcept {
     tl_in_transplant_aibrain = true;
     __try {
-        g_orig_aibrain_hook(unit);
+        g_orig_aibrain_hook(unit, budget_sec);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         tl_in_transplant_aibrain = false;
         if (out_code) *out_code = static_cast<uint32_t>(_exception_code());
@@ -1068,44 +1319,240 @@ bool call_aibrain_seh(void* unit, uint32_t* out_code = nullptr, uint64_t* out_ad
 }
 
 // Retorna: 0 = não submetido (fallback sequencial), 1 = processado.
-// v3 (race intermitente entre unidades em paralelo, 12/12/2026): fault de UMA
-// unidade pula só ela (sensor dela atrasa 1 frame); breaker só após 30 faults
-// acumulados na sessão. Fallback apenas para unidades não tentadas.
-int try_submit_sensor_transplant(std::vector<void*>& units) noexcept {
+// Rejeitar o lote antes de rotacionar ou executar qualquer unidade. O retorno
+// de begin() escolhe a prioridade e não autoriza a execução concorrente.
+int try_submit_sensor_transplant(void* world, std::vector<void*>& units) noexcept {
     const size_t total = units.size();
-    if (total < 16 || !g_orig_aibrain_hook || !ensure_transplant_pool()) {
+    const bool use_native_12t = (g_fn_native_parallel_for != nullptr);
+    if (total < 16 || !g_orig_aibrain_hook || !use_native_12t ||
+        !UsensSchedule::distinct_capture(units)) {
+        g_usens_schedule.reset();
         return 0;
     }
-    std::vector<uint8_t> done(total, 0); // 0=pendente 1=ok 2=fault-skip (indices disjuntos por worker)
+    std::vector<UsensUnitState> done(total);
+    std::atomic<uint32_t> rejected{0};
     std::atomic<uint32_t> faults{0};
     std::atomic<uint32_t> fault_code{0};
     std::atomic<uint64_t> fault_addr{0};
     std::atomic<uint64_t> fault_unit{0};
     std::atomic<uint64_t> fault_index{UINT64_MAX};
-    try {
-        g_transplant_pool.parallel_for(total, 16, [&](size_t b, size_t e) {
-            for (size_t i = b; i < e; ++i) {
-                void* unit = units[i];
-                if (!unit) { done[i] = 1; continue; }
+    std::atomic<uint32_t> worker_mask{0};
+    {
+        std::call_once(g_native_veh_once, []() {
+            AddVectoredExceptionHandler(1, &transplant_fault_veh);
+        });
+        // v0.9.12: rotacao round-robin justa + deadline de parede nos 12 threads
+        // (evita processar 100% das 84 unidades sem teto = ~300 thread-ms/frame = 26ms parede).
+        static std::atomic<uint64_t> s_rr_cursor{0};
+        const size_t rr_off = static_cast<size_t>(s_rr_cursor.load(std::memory_order_relaxed) % total);
+        if (rr_off > 0 && rr_off < total) {
+            std::rotate(units.begin(), units.begin() + static_cast<std::ptrdiff_t>(rr_off), units.end());
+        }
+        const SharedConfigPod cfg_now = read_cfg_lockfree();
+        const float wall_budget_ms = std::clamp(cfg_now.usens_budget_ms * 1.6f, 2.0f, 7.0f);
+        const double ticks_per_ms = (g_qpc_to_ms > 0.0) ? (1.0 / g_qpc_to_ms) : 10000.0;
+        static std::vector<uint64_t> unit_ticks;
+        bool use_priority = false;
+        try {
+            unit_ticks.assign(total, 0);
+            use_priority = g_usens_schedule.begin(world, units, ticks_per_ms);
+        } catch (...) {
+            unit_ticks.clear();
+            g_usens_schedule.reset();
+        }
+        std::atomic<size_t> next_priority{0};
+        LARGE_INTEGER start_qpc{};
+        QueryPerformanceCounter(&start_qpc);
+        const int64_t deadline_qpc = start_qpc.QuadPart + static_cast<int64_t>(wall_budget_ms * ticks_per_ms);
+
+        std::atomic<uint32_t> ran_count{0};
+        std::atomic<uint32_t> skip_count{0};
+        std::atomic<uint64_t> max_unit_ticks{0};
+        struct UsensNativeFunctor {
+            const Rv4FunctorVtbl* vtbl;
+            void** base_ptr;
+            UsensUnitState* done_arr;
+            uint64_t* unit_ticks;
+            std::atomic<size_t>* next_priority;
+            size_t total;
+            int64_t deadline_qpc;
+            std::atomic<uint32_t>* ran_count;
+            std::atomic<uint32_t>* skip_count;
+            std::atomic<uint64_t>* max_unit_ticks;
+            std::atomic<uint32_t>* faults;
+            std::atomic<uint32_t>* fault_code;
+            std::atomic<uint64_t>* fault_addr;
+            std::atomic<uint64_t>* fault_unit;
+            std::atomic<uint64_t>* fault_index;
+            std::atomic<uint32_t>* worker_mask;
+            std::atomic<uint32_t>* rejected;
+        };
+        static const Rv4FunctorVtbl kVtbl = {
+            [](void* self_raw, void** elem_ptr, int32_t* worker_idx) {
+                auto* s = static_cast<UsensNativeFunctor*>(self_raw);
+                if (worker_idx) {
+                    s->worker_mask->fetch_or(1u << (static_cast<uint32_t>(*worker_idx) & 31u), std::memory_order_relaxed);
+                }
+                if (!elem_ptr) {
+                    s->rejected->fetch_add(1, std::memory_order_relaxed);
+                    return;
+                }
+                // The native worker's slice need not start at index zero. Claim a
+                // unique queue index in priority mode and use it for all outcomes.
+                const size_t idx = s->next_priority
+                    ? s->next_priority->fetch_add(1, std::memory_order_relaxed)
+                    : static_cast<size_t>(elem_ptr - s->base_ptr);
+                if (idx >= s->total || !s->done_arr[idx].claim()) {
+                    s->rejected->fetch_add(1, std::memory_order_relaxed);
+                    return;
+                }
+                void* unit = s->base_ptr[idx];
+                if (!unit) {
+                    s->done_arr[idx].finish(UsensUnitState::Skipped);
+                    return;
+                }
+                // Verifica deadline de parede antes de iniciar nova unidade.
+                LARGE_INTEGER now_qpc{};
+                QueryPerformanceCounter(&now_qpc);
+                if (now_qpc.QuadPart > s->deadline_qpc) {
+                    s->skip_count->fetch_add(1, std::memory_order_relaxed);
+                    s->done_arr[idx].finish(UsensUnitState::Skipped);
+                    return;
+                }
                 uint32_t code = 0;
                 uint64_t addr = 0;
-                if (!call_aibrain_seh(unit, &code, &addr)) {
+                const float rem_sec = std::clamp(
+                    static_cast<float>(s->deadline_qpc - now_qpc.QuadPart) * static_cast<float>(g_qpc_to_ms * 0.001),
+                    0.00025f, 0.0035f);
+                if (!call_aibrain_seh(unit, rem_sec, &code, &addr)) {
                     uint32_t expected = 0;
-                    if (fault_code.compare_exchange_strong(expected, code)) {
-                        fault_addr.store(addr, std::memory_order_relaxed);
-                        fault_unit.store(reinterpret_cast<uint64_t>(unit), std::memory_order_relaxed);
-                        fault_index.store(static_cast<uint64_t>(i), std::memory_order_relaxed);
+                    if (s->fault_code->compare_exchange_strong(expected, code)) {
+                        s->fault_addr->store(addr, std::memory_order_relaxed);
+                        s->fault_unit->store(reinterpret_cast<uint64_t>(unit), std::memory_order_relaxed);
+                        s->fault_index->store(static_cast<uint64_t>(idx), std::memory_order_relaxed);
                     }
-                    done[i] = 2;
-                    faults.fetch_add(1, std::memory_order_relaxed);
-                    continue;
+                    s->faults->fetch_add(1, std::memory_order_relaxed);
+                    s->done_arr[idx].finish(UsensUnitState::Fault);
+                    return;
                 }
-                done[i] = 1;
+                LARGE_INTEGER end_qpc{};
+                QueryPerformanceCounter(&end_qpc);
+                const uint64_t dt_u = (end_qpc.QuadPart > now_qpc.QuadPart)
+                                          ? static_cast<uint64_t>(end_qpc.QuadPart - now_qpc.QuadPart) : 0u;
+                if (s->unit_ticks) s->unit_ticks[idx] = std::max<uint64_t>(dt_u, 1u);
+                uint64_t prev_max = s->max_unit_ticks->load(std::memory_order_relaxed);
+                while (dt_u > prev_max &&
+                       !s->max_unit_ticks->compare_exchange_weak(prev_max, dt_u, std::memory_order_relaxed)) {}
+                s->ran_count->fetch_add(1, std::memory_order_relaxed);
                 g_acc_usens_run.fetch_add(1, std::memory_order_relaxed);
+                s->done_arr[idx].finish(UsensUnitState::Completed);
+            },
+            nullptr,
+            [](void*) {} // stack functor: no-op destroy
+        };
+        UsensNativeFunctor fn{
+            &kVtbl, units.data(), done.data(), unit_ticks.empty() ? nullptr : unit_ticks.data(),
+            use_priority ? &next_priority : nullptr, total, deadline_qpc,
+            &ran_count, &skip_count, &max_unit_ticks,
+            &faults, &fault_code, &fault_addr, &fault_unit, &fault_index, &worker_mask, &rejected
+        };
+        Rv4PtrSpan span{ units.data(), static_cast<uint64_t>(total) };
+        g_fn_native_parallel_for(&span, &fn);
+
+        // The native join owns callback lifetime. Validate before consuming timings.
+        const UsensBatchAudit audit(done);
+        const auto invalid = rejected.load(std::memory_order_relaxed);
+        const auto ran_now = ran_count.load(std::memory_order_relaxed);
+        const auto skip_now = skip_count.load(std::memory_order_relaxed);
+        const auto errors = faults.load(std::memory_order_relaxed);
+        const bool publish = audit.publishable(invalid, ran_now, skip_now, errors);
+        static UsensSchedule::Frame schedule_window{};
+        static uint32_t priority_submits = 0;
+        if (!publish) {
+            g_usens_schedule.reset();
+            schedule_window = {};
+            priority_submits = 0;
+            if (!errors) g_transplant_tripped.store(true, std::memory_order_release);
+            char message[192];
+            std::snprintf(message, sizeof(message),
+                          "EXP-1 batch discarded: rejected=%u pending=%u running=%u completed=%u/%u skipped=%u/%u faults=%u",
+                          invalid, audit.pending, audit.running, audit.completed, ran_now, audit.skipped, skip_now, errors);
+            Logger::instance().error("RV4Hooks", message);
+        } else if (!unit_ticks.empty()) {
+            const auto sample = g_usens_schedule.finish(units, unit_ticks);
+            schedule_window.eligible += sample.eligible;
+            schedule_window.predictable += sample.predictable;
+            schedule_window.completed += sample.completed;
+            schedule_window.expensive_promoted += sample.expensive_promoted;
+            schedule_window.overdue_promoted += sample.overdue_promoted;
+            schedule_window.interval_count += sample.interval_count;
+            schedule_window.interval_sum += sample.interval_sum;
+            schedule_window.interval_max = std::max(schedule_window.interval_max, sample.interval_max);
+            schedule_window.pending_max = std::max(schedule_window.pending_max, sample.pending_max);
+            for (size_t i = 0; i < sample.durations.size(); ++i) {
+                schedule_window.durations[i] += sample.durations[i];
             }
-        });
-    } catch (...) {
-        faults.fetch_add(1, std::memory_order_relaxed);
+            if (use_priority) ++priority_submits;
+        }
+
+        if (publish && skip_now > 0) {
+            s_rr_cursor.fetch_add(ran_now > 0 ? ran_now : 12u, std::memory_order_relaxed);
+        }
+
+        static std::atomic<uint64_t> s_native_calls{0};
+        static std::atomic<uint32_t> s_accum_wmask{0};
+        static std::atomic<uint64_t> s_accum_ran{0};
+        static std::atomic<uint64_t> s_accum_skip{0};
+        static std::atomic<uint64_t> s_accum_max_unit{0};
+        s_accum_wmask.fetch_or(worker_mask.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        s_accum_ran.fetch_add(ran_now, std::memory_order_relaxed);
+        s_accum_skip.fetch_add(skip_now, std::memory_order_relaxed);
+        {
+            const uint64_t mu = max_unit_ticks.load(std::memory_order_relaxed);
+            uint64_t pm = s_accum_max_unit.load(std::memory_order_relaxed);
+            while (mu > pm && !s_accum_max_unit.compare_exchange_weak(pm, mu, std::memory_order_relaxed)) {}
+        }
+        const uint64_t nc = s_native_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (nc == 1 || (nc % 40) == 0) {
+            const uint32_t wm = s_accum_wmask.exchange(0, std::memory_order_relaxed);
+            uint32_t wcnt = 0;
+            for (uint32_t b = wm; b; b &= (b - 1)) ++wcnt;
+            const uint64_t sc = g_acc_usens_split_calls.exchange(0, std::memory_order_relaxed);
+            const uint64_t st = g_acc_usens_serial_ticks.exchange(0, std::memory_order_relaxed);
+            const uint64_t pt = g_acc_usens_par12t_ticks.exchange(0, std::memory_order_relaxed);
+            const uint64_t ar = s_accum_ran.exchange(0, std::memory_order_relaxed);
+            const uint64_t as = s_accum_skip.exchange(0, std::memory_order_relaxed);
+            const uint64_t amu = s_accum_max_unit.exchange(0, std::memory_order_relaxed);
+            const uint64_t denom = (nc == 1) ? 1u : 40u;
+            const double inv = (sc > 0) ? (g_qpc_to_ms / static_cast<double>(sc)) : 0.0;
+            char nbuf[256];
+            std::snprintf(nbuf, sizeof(nbuf),
+                "v0.9.14 uSens Native 12T (deadline=%.1fms): calls=%llu ran=%llu/%zu skip=%llu workers=%u (mask=0x%04X) serial=%.2fms par12t=%.2fms max_u=%.2fms faults=%u",
+                wall_budget_ms, static_cast<unsigned long long>(nc),
+                static_cast<unsigned long long>(ar / denom), total,
+                static_cast<unsigned long long>(as / denom),
+                wcnt, wm,
+                static_cast<double>(st) * inv, static_cast<double>(pt) * inv,
+                static_cast<double>(amu) * g_qpc_to_ms,
+                faults.load(std::memory_order_relaxed));
+            Logger::instance().info("UsensNative12T", nbuf);
+            const auto& s = schedule_window;
+            const double mean_interval = s.interval_count > 0
+                ? static_cast<double>(s.interval_sum) / s.interval_count : 0.0;
+            char schedule_buf[320];
+            std::snprintf(schedule_buf, sizeof(schedule_buf),
+                "calls=%llu priority_submits=%u/%llu completed=%u/%u predictable=%u lpt=%u overdue=%u "
+                "interval_samples=%u interval_mean_submits=%.2f interval_max_submits=%llu pending_max_submits=%llu "
+                "duration_bins_ms(<0.5,<2,<5,<10,>=10)=%u,%u,%u,%u,%u",
+                static_cast<unsigned long long>(nc), priority_submits, static_cast<unsigned long long>(denom),
+                s.completed, s.eligible, s.predictable, s.expensive_promoted, s.overdue_promoted,
+                s.interval_count, mean_interval, static_cast<unsigned long long>(s.interval_max),
+                static_cast<unsigned long long>(s.pending_max), s.durations[0], s.durations[1], s.durations[2],
+                s.durations[3], s.durations[4]);
+            Logger::instance().info("UsensSchedule", schedule_buf);
+            schedule_window = {};
+            priority_submits = 0;
+        }
     }
     const uint32_t n_faults = faults.load(std::memory_order_relaxed);
     if (n_faults > 0) {
@@ -1126,24 +1573,14 @@ int try_submit_sensor_transplant(std::vector<void*>& units) noexcept {
                           n_faults);
             Logger::instance().warn("RV4Hooks", diag);
         }
-        // Fallback apenas para unidades nao tentadas (nunca reprocessa ok/fault-skip).
-        for (size_t i = 0; i < total; ++i) {
-            if (done[i] != 0 || !units[i]) continue;
-            if (!call_aibrain_seh(units[i])) { done[i] = 2; continue; }
-            done[i] = 1;
-            g_acc_usens_run.fetch_add(1, std::memory_order_relaxed);
-        }
-        // Breaker por contagem acumulada na sessao.
-        static std::atomic<uint64_t> s_fault_total{0};
-        const uint64_t ft = s_fault_total.fetch_add(n_faults, std::memory_order_relaxed) + n_faults;
-        if (ft > 30 && !g_transplant_tripped.exchange(true, std::memory_order_acq_rel)) {
+        // Do not replay a partial batch after a fault. Its objects may be invalid.
+        if (!g_transplant_tripped.exchange(true, std::memory_order_acq_rel)) {
             SharedConfigPod cfg = read_cfg_lockfree();
             cfg.usens_transplant_enabled = 0;
             Rv4EngineHooks::instance().set_config(cfg);
             char buf[256];
             std::snprintf(buf, sizeof(buf),
-                          "EXP-1 AUTO-DESLIGADO: %llu faults acumulados — sequencial nesta sessao (p/ desligar de vez: F9)",
-                          static_cast<unsigned long long>(ft));
+                          "EXP-1 AUTO-DESLIGADO: %u faults no lote, bloqueado nesta sessao", n_faults);
             Logger::instance().error("RV4Hooks", buf);
         }
     }
@@ -1152,6 +1589,11 @@ int try_submit_sensor_transplant(std::vector<void*>& units) noexcept {
 
 
 void __fastcall hooked_world_update_sensors(void* world, float dt) {
+    if (UsensCaptureScope::active()) {
+        UsensCaptureScope nested(nullptr, UsensLifetime::CallbackOnly);
+        g_orig_world_update_sens(world, dt);
+        return;
+    }
     g_frame_usens_dispatched.store(0u, std::memory_order_relaxed);
     if (world && !g_bench_bypass.load(std::memory_order_relaxed)) {
         const SharedConfigPod cfg = read_cfg_lockfree();
@@ -1172,66 +1614,59 @@ void __fastcall hooked_world_update_sensors(void* world, float dt) {
     QueryPerformanceCounter(&t0);
 
     const SharedConfigPod cfg_now = read_cfg_lockfree();
-    const bool transplant_on = cfg_now.enabled != 0 && cfg_now.usens_transplant_enabled != 0 &&
-                               g_transplant_api_ready && !g_transplant_tripped.load(std::memory_order_relaxed) &&
-                               !g_bench_bypass.load(std::memory_order_relaxed);
-    {   // Diagnostico EXP-1 (uma vez): por que o transplante esta (ou nao) engatando.
-        static std::atomic<uint64_t> s_usens_calls{0};
-        if (s_usens_calls.fetch_add(1, std::memory_order_relaxed) == 0) {
-            char buf[256];
-            std::snprintf(buf, sizeof(buf),
-                          "EXP-1 diag: 1a chamada WorldUpdateSens enabled=%u transplant=%u api_ready=%d bench_bypass=%d tripped=%d",
-                          static_cast<unsigned>(cfg_now.enabled), static_cast<unsigned>(cfg_now.usens_transplant_enabled),
-                          g_transplant_api_ready ? 1 : 0,
-                          g_bench_bypass.load(std::memory_order_relaxed) ? 1 : 0,
-                          g_transplant_tripped.load(std::memory_order_relaxed) ? 1 : 0);
-            Logger::instance().info("RV4Hooks", buf);
-        }
-    }
-    if (transplant_on) {
-        // EXP-1: captura as unidades na chamada original (hook AiBrain só enfileira),
-        // processa as fatias no WorkerPool próprio e aguarda — tudo dentro deste frame.
-        g_usens_capture_queue.clear();
-        tl_usens_capture = true;
-        g_orig_world_update_sens(world, dt);
-        tl_usens_capture = false;
-        {   // Diagnostico EXP-1 (uma vez por marco): tamanho da captura por frame.
-            static std::atomic<bool> s_seen_any{false};
-            static std::atomic<bool> s_seen_big{false};
-            const size_t cap_n = g_usens_capture_queue.size();
-            char buf[192];
-            if (cap_n > 0 && !s_seen_any.exchange(true, std::memory_order_relaxed)) {
-                std::snprintf(buf, sizeof(buf), "EXP-1 diag: captura inicial de %zu unidades/frame", cap_n);
-                Logger::instance().info("RV4Hooks", buf);
+    if constexpr (!kUsensTransplantQuarantined) {
+        const bool native_12t_ready = (g_fn_native_parallel_for != nullptr && g_transplant_api_ready && g_target_sensor_vis_query != nullptr && g_target_ai_target_side_update != nullptr);
+        const bool transplant_on = allow_usens_transplant(
+            cfg_now.enabled != 0, cfg_now.usens_transplant_enabled != 0, native_12t_ready,
+            g_transplant_tripped.load(std::memory_order_relaxed),
+            g_bench_bypass.load(std::memory_order_relaxed), kUsensTransplantQuarantined,
+            kUsensNativeLifetime);
+        const bool acquired_usens = transplant_on && !g_usens_in_flight.exchange(true, std::memory_order_acq_rel);
+        if (acquired_usens) {
+            struct ReleaseBatch {
+                ~ReleaseBatch() {
+                    g_transplant_active.store(false, std::memory_order_release);
+                    g_usens_in_flight.store(false, std::memory_order_release);
+                }
+            } release_batch;
+            g_usens_schedule.apply_pending_reset();
+            std::vector<void*> captured;
+            const float eff_dt = (cfg_now.enabled != 0 && !g_bench_bypass.load(std::memory_order_relaxed) && dt > 0.10f) ? 0.10f : dt;
+            {
+                UsensCaptureScope scope(&captured, kUsensNativeLifetime);
+                g_orig_world_update_sens(world, eff_dt);
             }
-            if (cap_n >= 64 && !s_seen_big.exchange(true, std::memory_order_relaxed)) {
-                std::snprintf(buf, sizeof(buf), "EXP-1 diag: captura >=64 (%zu unidades) — submit ao pool armado", cap_n);
-                Logger::instance().info("RV4Hooks", buf);
+            g_transplant_active.store(true, std::memory_order_relaxed);
+            LARGE_INTEGER t_mid{}, t_par{};
+            QueryPerformanceCounter(&t_mid);
+            const int sub = try_submit_sensor_transplant(world, captured);
+            QueryPerformanceCounter(&t_par);
+            if (t_mid.QuadPart > t0.QuadPart) {
+                g_acc_usens_serial_ticks.fetch_add(static_cast<uint64_t>(t_mid.QuadPart - t0.QuadPart), std::memory_order_relaxed);
             }
-        }
-        g_transplant_active.store(true, std::memory_order_relaxed);
-        const int sub = try_submit_sensor_transplant(g_usens_capture_queue);
-        g_transplant_active.store(false, std::memory_order_relaxed);
-        if (sub == 1) {   // Diagnostico EXP-1 (uma vez): primeiro submit real ao pool.
-            static std::atomic<bool> s_seen_submit{false};
-            if (!s_seen_submit.exchange(true, std::memory_order_relaxed)) {
-                char buf[192];
-                std::snprintf(buf, sizeof(buf), "EXP-1 diag: primeiro submit ao pool (%zu unidades)", g_usens_capture_queue.size());
-                Logger::instance().info("RV4Hooks", buf);
+            if (t_par.QuadPart > t_mid.QuadPart) {
+                g_acc_usens_par12t_ticks.fetch_add(static_cast<uint64_t>(t_par.QuadPart - t_mid.QuadPart), std::memory_order_relaxed);
             }
-        }
-        if (sub == 0) {
-            for (void* unit : g_usens_capture_queue) {
-                if (unit) {
-                    g_orig_aibrain_hook(unit);
-                    g_acc_usens_run.fetch_add(1, std::memory_order_relaxed);
+            g_acc_usens_split_calls.fetch_add(1, std::memory_order_relaxed);
+            g_transplant_active.store(false, std::memory_order_relaxed);
+            if (sub == 0) {
+                for (void* unit : captured) {
+                    if (unit) {
+                        g_orig_aibrain_hook(unit, 0.001f);
+                        g_acc_usens_run.fetch_add(1, std::memory_order_relaxed);
+                    }
                 }
             }
+            QueryPerformanceCounter(&t1);
+            if (t1.QuadPart > t0.QuadPart) {
+                g_acc_usens_wall_ticks.fetch_add(static_cast<uint64_t>(t1.QuadPart - t0.QuadPart), std::memory_order_relaxed);
+            }
+            return;
         }
-        g_usens_capture_queue.clear();
-    } else {
-        g_orig_world_update_sens(world, dt);
+        if (!transplant_on) g_usens_schedule.request_reset();
     }
+    const float eff_dt = (cfg_now.enabled != 0 && !g_bench_bypass.load(std::memory_order_relaxed) && dt > 0.10f) ? 0.10f : dt;
+    g_orig_world_update_sens(world, eff_dt);
     QueryPerformanceCounter(&t1);
     if (t1.QuadPart > t0.QuadPart) {
         g_acc_usens_wall_ticks.fetch_add(static_cast<uint64_t>(t1.QuadPart - t0.QuadPart), std::memory_order_relaxed);
@@ -1341,7 +1776,7 @@ uint8_t lookup_user_eachframe_override(const SharedConfigPod& cfg, int32_t handl
     return 0; // auto
 }
 
-int64_t __fastcall hooked_trigger_mission_eh(void* world, uint32_t event_id) {
+int64_t __fastcall hooked_trigger_mission_eh(void* world, uint32_t event_id, void* a3, void* a4) {
     const bool is_ef = (event_id == kMissionEventEachFrame);
     if (is_ef) ++tl_eachframe_depth;
     struct EfGuard {
@@ -1350,7 +1785,7 @@ int64_t __fastcall hooked_trigger_mission_eh(void* world, uint32_t event_id) {
             if (active) --tl_eachframe_depth;
         }
     } guard{is_ef};
-    return g_orig_trigger_mission_eh(world, event_id);
+    return g_orig_trigger_mission_eh(world, event_id, a3, a4);
 }
 
 void* __fastcall hooked_eh_item_evaluate(void* eh_code, void* out_ret, void* game_state) {
@@ -1909,6 +2344,286 @@ void __fastcall hooked_post_sim_entities(void* world, float dt, const Rv4Pmf16* 
     tl_post_sim_ctx = prev_ctx;
 }
 
+// v0.9.16: Native Entity::SimulateStep (0x10F89D0) distance-based step-rate LOD.
+// Usa o acumulador nativo da engine (*(float*)(ent + 452)) e nunca altera entidades no raio proximo.
+// Retorna true se a entidade foi adiada (acumulador atualizado); false para chamar original.
+bool seh_try_defer_entity_sim_step(void* ent,
+                                   float dt,
+                                   const Vec3& cam_pos,
+                                   float near_m,
+                                   float avg_ms,
+                                   float target_ms) noexcept {
+    __try {
+        auto* raw = reinterpret_cast<uint8_t*>(ent);
+        const uint8_t flags = raw[461];
+        const uint8_t frozen2 = raw[462];
+        if ((flags & 0x20u) != 0u || frozen2 != 0u) {
+            return true; // Ja inativa na engine (mesma guarda da linha 10 de 0x10F89D0.c)
+        }
+        if ((flags & 0x04u) != 0u) {
+            return false; // Step obrigatorio solicitado pela engine
+        }
+        const uintptr_t vis_ptr = *reinterpret_cast<const uintptr_t*>(raw + 208u);
+        if (vis_ptr < 0x10000u) return false;
+        const auto* vis_f = reinterpret_cast<const float*>(vis_ptr);
+        const float ex = vis_f[11];
+        const float ey = vis_f[12];
+        const float ez = vis_f[13];
+        if (!std::isfinite(ex) || !std::isfinite(ey) || !std::isfinite(ez)) return false;
+
+        const float dx = ex - cam_pos.x;
+        const float dy = ey - cam_pos.y;
+        const float dz = ez - cam_pos.z;
+        const float dist_sq = dx * dx + dy * dy + dz * dz;
+
+        const float min_step = compute_entity_sim_min_step_sec(dist_sq, near_m, avg_ms, target_ms);
+        if (min_step <= 0.0f) return false;
+
+        auto* accum_ptr = reinterpret_cast<float*>(raw + 452u);
+        const float cur_accum = *accum_ptr;
+        const float native_step = *reinterpret_cast<const float*>(raw + 444u);
+        if (!std::isfinite(cur_accum) || cur_accum < 0.0f || cur_accum > 1.0f ||
+            !std::isfinite(native_step) || native_step < 0.0f) {
+            return false;
+        }
+        const float eff_step = (native_step > min_step) ? native_step : min_step;
+        const float next_accum = cur_accum + dt;
+        if (next_accum < eff_step) {
+            *accum_ptr = next_accum;
+            return true;
+        }
+        return false;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void __fastcall hooked_entity_sim_step(void* ent, float dt, uint32_t tier) {
+    if (!ent || !std::isfinite(dt) || dt <= 0.0f || dt > 0.5f ||
+        g_bench_bypass.load(std::memory_order_relaxed)) {
+        g_orig_entity_sim_step(ent, dt, tier);
+        return;
+    }
+    const uint32_t main_tid = g_main_tid.load(std::memory_order_relaxed);
+    if (main_tid == 0u || GetCurrentThreadId() != main_tid ||
+        !g_cached_cam_valid.load(std::memory_order_relaxed)) {
+        g_orig_entity_sim_step(ent, dt, tier);
+        return;
+    }
+    const SharedConfigPod cfg = read_cfg_lockfree();
+    if (cfg.enabled == 0 || cfg.engine_sim_lod_enabled == 0) {
+        g_orig_entity_sim_step(ent, dt, tier);
+        return;
+    }
+    const float avg_ms = g_last_avg_frame_ms.load(std::memory_order_relaxed);
+    const float target_ms = (cfg.target_fps >= 20.0f) ? (1000.0f / cfg.target_fps) : 16.67f;
+    if (avg_ms <= target_ms * 1.04f) {
+        g_orig_entity_sim_step(ent, dt, tier);
+        return;
+    }
+    const float near_m = std::max(cfg.engine_near_full_sim_dist_m, 300.0f);
+    if (seh_try_defer_entity_sim_step(ent, dt, g_cached_cam_pos, near_m, avg_ms, target_ms)) {
+        g_acc_entsim_lod_skip.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    g_acc_entsim_lod_run.fetch_add(1, std::memory_order_relaxed);
+    g_orig_entity_sim_step(ent, dt, tier);
+}
+
+bool call_sim_ent_tier_seh(void* ent, float dt, uint32_t tier, uint32_t* out_code, uint64_t* out_addr) noexcept {
+    tl_in_entsim_12t = true;
+    __try {
+        if ((reinterpret_cast<const uint8_t*>(ent)[0x1CDu] & 0x20u) == 0) {
+            g_fn_sim_ent_tier_item(ent, dt, tier);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        tl_in_entsim_12t = false;
+        if (out_code) *out_code = static_cast<uint32_t>(_exception_code());
+        if (out_addr) *out_addr = g_entsim_fault_addr.load(std::memory_order_relaxed);
+        return false;
+    }
+    tl_in_entsim_12t = false;
+    return true;
+}
+
+uint8_t __fastcall hooked_sim_ent_tier_loop(void* list_ptr, void* ctx_ptr) {
+    if (!list_ptr || !ctx_ptr || !g_fn_native_parallel_for || !g_fn_sim_ent_tier_item ||
+        g_entsim_tripped.load(std::memory_order_relaxed) ||
+        g_bench_bypass.load(std::memory_order_relaxed)) {
+        return g_orig_sim_ent_tier_loop(list_ptr, ctx_ptr);
+    }
+    const SharedConfigPod cfg = read_cfg_lockfree();
+    if (cfg.enabled == 0) {
+        return g_orig_sim_ent_tier_loop(list_ptr, ctx_ptr);
+    }
+    const int32_t count = *reinterpret_cast<const int32_t*>(reinterpret_cast<uintptr_t>(list_ptr) + 16u);
+    void* const* raw_arr = *reinterpret_cast<void* const* const*>(reinterpret_cast<uintptr_t>(list_ptr) + 8u);
+    if (count < 32 || !raw_arr) {
+        return g_orig_sim_ent_tier_loop(list_ptr, ctx_ptr);
+    }
+    std::call_once(g_native_veh_once, []() {
+        AddVectoredExceptionHandler(1, &transplant_fault_veh);
+    });
+
+    const float dt = *reinterpret_cast<const float*>(ctx_ptr);
+    const uint32_t tier = *reinterpret_cast<const uint32_t*>(reinterpret_cast<uintptr_t>(ctx_ptr) + 4u);
+
+    thread_local std::vector<void*> tl_snap;
+    tl_snap.assign(raw_arr, raw_arr + count);
+
+    std::atomic<uint32_t> faults{0};
+    std::atomic<uint32_t> fault_code{0};
+    std::atomic<uint64_t> fault_addr{0};
+    std::atomic<uint32_t> worker_mask{0};
+
+    struct SimEntFunctor {
+        const Rv4FunctorVtbl* vtbl;
+        float dt;
+        uint32_t tier;
+        std::atomic<uint32_t>* faults;
+        std::atomic<uint32_t>* fault_code;
+        std::atomic<uint64_t>* fault_addr;
+        std::atomic<uint32_t>* worker_mask;
+    };
+    static const Rv4FunctorVtbl kEntVtbl = {
+        [](void* self_raw, void** elem_ptr, int32_t* worker_idx) {
+            auto* s = static_cast<SimEntFunctor*>(self_raw);
+            if (worker_idx) {
+                s->worker_mask->fetch_or(1u << (static_cast<uint32_t>(*worker_idx) & 31u), std::memory_order_relaxed);
+            }
+            if (!elem_ptr || !*elem_ptr) return;
+            uint32_t code = 0;
+            uint64_t addr = 0;
+            if (!call_sim_ent_tier_seh(*elem_ptr, s->dt, s->tier, &code, &addr)) {
+                uint32_t exp = 0;
+                if (s->fault_code->compare_exchange_strong(exp, code)) {
+                    s->fault_addr->store(addr, std::memory_order_relaxed);
+                }
+                s->faults->fetch_add(1, std::memory_order_relaxed);
+            }
+        },
+        nullptr,
+        [](void*) {}
+    };
+    SimEntFunctor fn{ &kEntVtbl, dt, tier, &faults, &fault_code, &fault_addr, &worker_mask };
+    Rv4PtrSpan span{ tl_snap.data(), static_cast<uint64_t>(tl_snap.size()) };
+    g_fn_native_parallel_for(&span, &fn);
+
+    const uint32_t nf = faults.load(std::memory_order_relaxed);
+    if (nf > 0) {
+        static std::atomic<uint64_t> s_total_ent_faults{0};
+        const uint64_t tot = s_total_ent_faults.fetch_add(nf, std::memory_order_relaxed) + nf;
+        const uint64_t fa = fault_addr.load(std::memory_order_relaxed);
+        const uint64_t rva = (g_exe_base && fa >= reinterpret_cast<uint64_t>(g_exe_base))
+                                 ? (fa - reinterpret_cast<uint64_t>(g_exe_base)) : fa;
+        char fbuf[224];
+        std::snprintf(fbuf, sizeof(fbuf),
+            "SimEnt12T fault diag: tier=%u count=%d code=0x%08X addr_rva=0x%llX faults=%u total=%llu",
+            tier, count, fault_code.load(std::memory_order_relaxed),
+            static_cast<unsigned long long>(rva), nf, static_cast<unsigned long long>(tot));
+        Logger::instance().warn("SimEnt12T", fbuf);
+        if (tot >= 15 && !g_entsim_tripped.exchange(true, std::memory_order_acq_rel)) {
+            Logger::instance().warn("SimEnt12T", "SimEnt12T AUTO-DESLIGADO (circuit-breaker >=15 faults) — fallback serial seguro");
+        }
+    }
+
+    static std::atomic<uint64_t> s_ent_calls{0};
+    static std::atomic<uint32_t> s_ent_wmask{0};
+    s_ent_wmask.fetch_or(worker_mask.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    const uint64_t ec = s_ent_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (ec == 1 || (ec % 80) == 0) {
+        const uint32_t wm = s_ent_wmask.exchange(0, std::memory_order_relaxed);
+        uint32_t wcnt = 0;
+        for (uint32_t b = wm; b; b &= (b - 1)) ++wcnt;
+        char ebuf[192];
+        std::snprintf(ebuf, sizeof(ebuf),
+            "v0.9.10 SimEnt12T (0x138A8A0->0x138C700): calls=%llu tier=%u ents=%d workers_ativos=%u (mask=0x%04X) faults=%u",
+            static_cast<unsigned long long>(ec), tier, count, wcnt, wm, nf);
+        Logger::instance().info("SimEnt12T", ebuf);
+    }
+    return 0;
+}
+
+void __fastcall hooked_vis_par_submit(void* subdiv_buf, const char* name, void* parent_sync,
+                                      int32_t begin, int32_t end, void* ctx_pair) {
+    const SharedConfigPod cfg = read_cfg_lockfree();
+    const uint32_t main_tid = g_main_tid.load(std::memory_order_relaxed);
+    const bool on_main_owner = (main_tid != 0u) && (GetCurrentThreadId() == main_tid);
+    const bool is_vis_job = (name != nullptr) && (std::strcmp(name, "jobVisPar") == 0);
+    const bool active = (cfg.enabled != 0) && !g_bench_bypass.load(std::memory_order_relaxed) &&
+                        on_main_owner && is_vis_job && (ctx_pair != nullptr) && (g_orig_vis_par_item != nullptr);
+    if (on_main_owner) {
+        // SensorList::Update (0x162F70) on T0 joins parent_sync via JobManagerWait before returning,
+        // so no prior T0-owned grouped batch can still be in flight when T0 submits the next batch.
+        g_vis_par_state.active_chunks.store(0u, std::memory_order_relaxed);
+        g_vis_par_state.bounds.store(0u, std::memory_order_release);
+    }
+    const auto plan = active ? VisBatch::make(begin, end) : VisBatch{};
+    if (plan.bounds) {
+        uint32_t expected_idle = 0u;
+        const uint32_t num_chunks_u = plan.chunks();
+        if (g_vis_par_state.active_chunks.compare_exchange_strong(
+                expected_idle, num_chunks_u, std::memory_order_acq_rel)) {
+            const auto* pair_u64 = static_cast<const uint64_t*>(ctx_pair);
+            g_vis_par_state.active_owner.store(pair_u64[0], std::memory_order_relaxed);
+            g_vis_par_state.active_deadline.store(pair_u64[1], std::memory_order_relaxed);
+            g_vis_par_state.window.observe_submit(plan);
+            g_vis_par_state.bounds.store(plan.bounds, std::memory_order_release);
+            const auto count = plan.size();
+            g_vis_par_state.acc_orig_items.fetch_add(static_cast<uint64_t>(count), std::memory_order_relaxed);
+            g_vis_par_state.acc_chunks_sent.fetch_add(static_cast<uint64_t>(num_chunks_u), std::memory_order_relaxed);
+            g_vis_par_state.acc_submits.fetch_add(1, std::memory_order_relaxed);
+            g_orig_vis_par_submit(subdiv_buf, name, parent_sync, 0, static_cast<int32_t>(num_chunks_u), ctx_pair);
+            return;
+        }
+    }
+
+    g_orig_vis_par_submit(subdiv_buf, name, parent_sync, begin, end, ctx_pair);
+}
+
+int64_t __fastcall hooked_vis_par_item(uint64_t* ctx_pair, uint64_t worker_id, uint32_t item_idx) {
+    const VisBatch plan{g_vis_par_state.bounds.load(std::memory_order_acquire)};
+    if (!plan.bounds || !ctx_pair ||
+        ctx_pair[0] != g_vis_par_state.active_owner.load(std::memory_order_relaxed) ||
+        ctx_pair[1] != g_vis_par_state.active_deadline.load(std::memory_order_relaxed)) {
+        return g_orig_vis_par_item(ctx_pair, worker_id, item_idx);
+    }
+    struct ChunkGuard {
+        ~ChunkGuard() {
+            uint32_t cur = g_vis_par_state.active_chunks.load(std::memory_order_relaxed);
+            while (cur > 0u) {
+                if (g_vis_par_state.active_chunks.compare_exchange_weak(
+                        cur, cur - 1u, std::memory_order_acq_rel)) {
+                    if (cur == 1u) {
+                        g_vis_par_state.bounds.store(0u, std::memory_order_release);
+                    }
+                    break;
+                }
+            }
+        }
+    } chunk_guard;
+    g_vis_par_state.window.observe_snapshot();
+    const auto [start, stop] = plan.range(item_idx);
+    if (start == stop) return 0;
+    const int64_t deadline = static_cast<int64_t>(ctx_pair[1]);
+    int64_t last_res = 0;
+    uint64_t run_cnt = 0;
+    for (uint32_t idx = start; idx < stop; ++idx) {
+        LARGE_INTEGER now{};
+        QueryPerformanceCounter(&now);
+        if (now.QuadPart > deadline) {
+            g_vis_par_state.acc_early_breaks.fetch_add(1, std::memory_order_relaxed);
+            break;
+        }
+        last_res = g_orig_vis_par_item(ctx_pair, worker_id, static_cast<uint32_t>(idx));
+        ++run_cnt;
+    }
+    if (run_cnt > 0) {
+        g_vis_par_state.acc_items_run.fetch_add(run_cnt, std::memory_order_relaxed);
+    }
+    return last_res;
+}
+
 } // namespace
 
 Rv4EngineHooks& Rv4EngineHooks::instance() {
@@ -2079,7 +2794,9 @@ uint8_t Rv4EngineHooks::install() {
     }
 
     // EXP-1 (154245): hooks de captura (AiBrain) + serialização de inserts; submit só roda com a flag ligada.
-    if (build_id == Rv4BuildId::V222_154245 && sig.usens_transplant_ok) {
+    if (kUsensTransplantQuarantined) {
+        Logger::instance().info("RV4Hooks", "EXP-1 quarantined: native sensor order");
+    } else if (build_id == Rv4BuildId::V222_154245 && sig.usens_transplant_ok) {
         auto set_fn = [&](uint32_t rva) -> void* {
             return rva ? static_cast<void*>(const_cast<uint8_t*>(g_exe_base + rva)) : nullptr;
         };
@@ -2103,7 +2820,7 @@ uint8_t Rv4EngineHooks::install() {
         if (hooks_ok) {
             g_transplant_api_ready = true;
             Logger::instance().info("RV4Hooks",
-                "EXP-1 v2 pronto: captura AiBrain + inserts serializados instalados (pool proprio; ligado por padrao, breaker auto-desliga em fault)");
+                "EXP-1 captura pronta, ativacao requer opt-in e API nativa completa");
         } else {
             Logger::instance().warn("RV4Hooks", "EXP-1: falha ao instalar hooks de captura/insert — transplante permanece desligado");
         }
@@ -2124,8 +2841,43 @@ uint8_t Rv4EngineHooks::install() {
             "GJobManager CPU Unlocker pronto (+0x3FC900 / +0x3FEB20 / +0x3FE7B0 / +0x400150) — aguardando primeiro frame para expandir enfWorkShort");
     }
 
-    // v0.9.0-probe: Do NOT install overhead-only cSim/EachFrame hooks by default;
-    // keep the fast 4-hook v0.6.0 core (0x0F) + Async .rpt + 6 lock-free Frame Budget Probes (0x3F).
+    // v0.9.16: Native EachFrame MissionEventHandler Profiler & Selective Auto-Throttle
+    // (0x138C340 + 0x04D5560, nil_vtbl = 0x1DA7868 comprovados no Hex-Rays 154245)
+    if (sig.trigger_mission_eh_ok && sig.eh_item_eval_ok &&
+        g_active.trigger_meh != 0 && g_active.eh_item_eval != 0 && g_active.nil_vtbl != 0) {
+        void* addr_tmeh = const_cast<uint8_t*>(g_exe_base + g_active.trigger_meh);
+        void* addr_ehe  = const_cast<uint8_t*>(g_exe_base + g_active.eh_item_eval);
+        if (MH_CreateHook(addr_ehe, reinterpret_cast<void*>(&hooked_eh_item_evaluate),
+                          reinterpret_cast<void**>(&g_orig_eh_item_eval)) == MH_OK &&
+            MH_CreateHook(addr_tmeh, reinterpret_cast<void*>(&hooked_trigger_mission_eh),
+                          reinterpret_cast<void**>(&g_orig_trigger_mission_eh)) == MH_OK &&
+            MH_EnableHook(addr_ehe) == MH_OK &&
+            MH_EnableHook(addr_tmeh) == MH_OK) {
+            g_target_eh_item_eval = addr_ehe;
+            g_target_trigger_mission_eh = addr_tmeh;
+            char efbuf[192];
+            std::snprintf(efbuf, sizeof(efbuf),
+                "v0.9.16 EachFrame Profiler + Auto-Throttle nativo ativo (+0x%X / +0x%X, nil_vtbl=+0x%X)",
+                g_active.trigger_meh, g_active.eh_item_eval, g_active.nil_vtbl);
+            Logger::instance().info("RV4Hooks", efbuf);
+        } else {
+            Logger::instance().warn("RV4Hooks", "v0.9.16 Falha ao instalar hooks EachFrame nativos");
+        }
+    }
+    // v0.9.16: Native Entity::SimulateStep (0x10F89D0) distance-based step-rate LOD
+    if (sig.entity_sim_step_ok && g_active.entity_sim_step != 0) {
+        void* addr_ess = const_cast<uint8_t*>(g_exe_base + g_active.entity_sim_step);
+        if (MH_CreateHook(addr_ess, reinterpret_cast<void*>(&hooked_entity_sim_step),
+                          reinterpret_cast<void**>(&g_orig_entity_sim_step)) == MH_OK &&
+            MH_EnableHook(addr_ess) == MH_OK) {
+            g_target_entity_sim_step = addr_ess;
+            Logger::instance().info("RV4Hooks",
+                "v0.9.16 Hook Entity::SimulateStep LOD nativo instalado (+0x10F89D0): step-rate por distancia com acumulador dt nativo");
+        } else {
+            Logger::instance().warn("RV4Hooks", "v0.9.16 Falha ao instalar hook Entity::SimulateStep (+0x10F89D0)");
+        }
+    }
+
     uint8_t pmask = 0;
     auto install_probe = [&](bool ok, uint32_t rva, void* detour, void** orig, void*& target, uint8_t bit) {
         if (!ok || rva == 0) return;
@@ -2163,6 +2915,66 @@ uint8_t Rv4EngineHooks::install() {
                 "Hook LOD Pos-Simulacao instalado em World::PostSimEntities (+0x13D5930 @154220 / +0x13EAB70 @154245)");
         }
     }
+    if (sig.job_vis_par_ok && g_active.vis_par_submit != 0 && g_active.vis_par_item != 0) {
+        void* addr_vs = const_cast<uint8_t*>(g_exe_base + g_active.vis_par_submit);
+        void* addr_vi = const_cast<uint8_t*>(g_exe_base + g_active.vis_par_item);
+        if (MH_CreateHook(addr_vi, reinterpret_cast<void*>(&hooked_vis_par_item),
+                          reinterpret_cast<void**>(&g_orig_vis_par_item)) == MH_OK &&
+            MH_CreateHook(addr_vs, reinterpret_cast<void*>(&hooked_vis_par_submit),
+                          reinterpret_cast<void**>(&g_orig_vis_par_submit)) == MH_OK &&
+            MH_EnableHook(addr_vi) == MH_OK &&
+            MH_EnableHook(addr_vs) == MH_OK) {
+            g_target_vis_par_item = addr_vi;
+            g_target_vis_par_submit = addr_vs;
+            Logger::instance().info("RV4Hooks",
+                "v0.9.7 Hook jobVisPar Chunking instalado (+0x15C5D0 / +0x15EC40): 96 chunks + early-break no deadline");
+        } else {
+            Logger::instance().warn("RV4Hooks", "v0.9.7 Falha ao instalar hooks jobVisPar Chunking");
+        }
+    }
+    if (!kUsensTransplantQuarantined && sig.native_parallel_for_ok && build_id == Rv4BuildId::V222_154245) {
+        if (sig.sensor_vis_query_ok) {
+            void* addr_svq = const_cast<uint8_t*>(g_exe_base + rv4_v245::kRvaSensorVisQuery);
+            if (MH_CreateHook(addr_svq, reinterpret_cast<void*>(&hooked_sensor_vis_query),
+                              reinterpret_cast<void**>(&g_orig_sensor_vis_query)) == MH_OK &&
+                MH_EnableHook(addr_svq) == MH_OK) {
+                g_target_sensor_vis_query = addr_svq;
+                Logger::instance().info("RV4Hooks", "v0.9.14 Guard SensorList::UpdateVisibility (+0x160050) instalado (shared_mutex fast-path / unique_lock realloc)");
+            } else {
+                Logger::instance().warn("RV4Hooks", "v0.9.14 Falha ao instalar guard SensorList::UpdateVisibility (+0x160050)");
+            }
+        }
+        if (sig.ai_target_side_update_ok) {
+            void* addr_atsu = const_cast<uint8_t*>(g_exe_base + rv4_v245::kRvaAiTargetSideUpdate);
+            if (MH_CreateHook(addr_atsu, reinterpret_cast<void*>(&hooked_ai_target_side_update),
+                              reinterpret_cast<void**>(&g_orig_ai_target_side_update)) == MH_OK &&
+                MH_EnableHook(addr_atsu) == MH_OK) {
+                g_target_ai_target_side_update = addr_atsu;
+                Logger::instance().info("RV4Hooks", "v0.9.14 Guard AiTargetSideUpdate (+0x158FD30) instalado (64-shard recursive_mutex)");
+            } else {
+                Logger::instance().warn("RV4Hooks", "v0.9.14 Falha ao instalar guard AiTargetSideUpdate (+0x158FD30)");
+            }
+        }
+        g_fn_native_parallel_for = reinterpret_cast<FnNativeParallelFor>(
+            const_cast<uint8_t*>(g_exe_base + rv4_v245::kRvaNativeParallelFor));
+        Logger::instance().info("RV4Hooks",
+            "Primitiva nativa ParallelFor 12T disponivel");
+    }
+    // v0.9.10 ROLLBACK: paralelizar 0x138A8A0 -> 0x10F8390 (Entity::Simulate vtable+3000) causou deadlock
+    // (locks nao-reentrantes dentro de Entity::Simulate). Mantido desligado conforme regra de gate.
+    if (false && sig.sim_ent_12t_ok && build_id == Rv4BuildId::V222_154245) {
+        g_fn_sim_ent_tier_item = reinterpret_cast<FnSimEntTierItem>(
+            const_cast<uint8_t*>(g_exe_base + rv4_v245::kRvaSimEntTierItem));
+        void* addr_se = const_cast<uint8_t*>(g_exe_base + rv4_v245::kRvaSimEntTierLoop);
+        if (MH_CreateHook(addr_se, reinterpret_cast<void*>(&hooked_sim_ent_tier_loop),
+                          reinterpret_cast<void**>(&g_orig_sim_ent_tier_loop)) == MH_OK &&
+            MH_EnableHook(addr_se) == MH_OK) {
+            g_target_sim_ent_tier_loop = addr_se;
+            Logger::instance().info("RV4Hooks",
+                "v0.9.10 Hook SimEnt12T instalado (+0x138A8A0 -> 0x138C700): simulacao de entidades Tiers 0-3 em 12 workers");
+        }
+    }
+    install_sim_substep_patch(sig.sim_substep_ok, build_id, g_exe_base, g_exe_size);
     g_probe_mask.store(pmask, std::memory_order_release);
     if (pmask != 0) {
         char pbuf[160];
@@ -2247,12 +3059,23 @@ void Rv4EngineHooks::uninstall() {
     remove_probe(g_target_sim_ai);
     remove_probe(g_target_par_sim);
     remove_probe(g_target_job_wait);
+    g_main_tid.store(0, std::memory_order_relaxed);
+    g_last_probe_job_wait_ms.store(0, std::memory_order_relaxed);
     remove_probe(g_target_sensor_main);
     remove_probe(g_target_scene_draw);
     remove_probe(g_target_usens_unit);
     remove_probe(g_target_world_update_sens);
     remove_probe(g_target_get_worker_count);
     remove_probe(g_target_post_sim_entities);
+
+    remove_probe(g_target_vis_par_submit);
+    uninstall_sim_substep_patch();
+    remove_probe(g_target_sim_ent_tier_loop);
+    remove_probe(g_target_vis_par_item);
+    remove_probe(g_target_sensor_vis_query);
+    remove_probe(g_target_ai_target_side_update);
+    remove_probe(g_target_entity_sim_step);
+    g_cached_cam_valid.store(false, std::memory_order_relaxed);
     g_probe_mask.store(0, std::memory_order_release);
     if (g_target_write_file) {
         MH_DisableHook(g_target_write_file);
@@ -2285,8 +3108,41 @@ void Rv4EngineHooks::set_config(const SharedConfigPod& cfg) noexcept {
 }
 
 void Rv4EngineHooks::on_present_frame(float last_frame_ms, float avg_frame_ms, uint32_t main_tid) noexcept {
-    g_main_tid.store(main_tid, std::memory_order_relaxed);
+    const auto previous_tid = g_main_tid.exchange(main_tid, std::memory_order_relaxed);
+    const auto wait_ticks = tl_job_wait.drain();
     g_frame_index.fetch_add(1, std::memory_order_relaxed);
+    {
+        Vec3 cam_now{};
+        if (seh_read_camera_pos(g_exe_base, &cam_now)) {
+            g_cached_cam_pos = cam_now;
+            g_cached_cam_valid.store(true, std::memory_order_relaxed);
+        } else {
+            g_cached_cam_valid.store(false, std::memory_order_relaxed);
+        }
+    }
+    if (g_vis_par_state.acc_submits.load(std::memory_order_relaxed) >= 40) {
+        const uint64_t subs = g_vis_par_state.acc_submits.exchange(0, std::memory_order_relaxed);
+        const uint64_t orig = g_vis_par_state.acc_orig_items.exchange(0, std::memory_order_relaxed);
+        const uint64_t chks = g_vis_par_state.acc_chunks_sent.exchange(0, std::memory_order_relaxed);
+        const uint64_t runs = g_vis_par_state.acc_items_run.exchange(0, std::memory_order_relaxed);
+        const uint64_t brks = g_vis_par_state.acc_early_breaks.exchange(0, std::memory_order_relaxed);
+        if (g_vis_par_state.window.overlap_seen() &&
+            !g_vis_par_state.overlap_reported.exchange(true, std::memory_order_relaxed)) {
+            Logger::instance().warn("VisParChunk",
+                "jobVisPar submission before all grouped snapshots. Batch identity unverified");
+        }
+        if (subs > 0) {
+            char vbuf[192];
+            std::snprintf(vbuf, sizeof(vbuf),
+                "jobVisPar chunking (%llu submits): avg_orig=%llu -> avg_chunks=%llu | avg_run=%llu early_breaks=%llu",
+                static_cast<unsigned long long>(subs),
+                static_cast<unsigned long long>(orig / subs),
+                static_cast<unsigned long long>(chks / subs),
+                static_cast<unsigned long long>(runs / subs),
+                static_cast<unsigned long long>(brks));
+            Logger::instance().info("VisParChunk", vbuf);
+        }
+    }
     try_unlock_gjobmanager_once();
     if (std::isfinite(avg_frame_ms) && avg_frame_ms > 0.1f) {
         g_last_avg_frame_ms.store(avg_frame_ms, std::memory_order_relaxed);
@@ -2319,15 +3175,19 @@ void Rv4EngineHooks::on_present_frame(float last_frame_ms, float avg_frame_ms, u
     g_last_eachframe_handlers.store(g_acc_eachframe_handlers.exchange(0, std::memory_order_relaxed), std::memory_order_relaxed);
     g_last_eachframe_skipped.store(g_acc_eachframe_skipped.exchange(0, std::memory_order_relaxed), std::memory_order_relaxed);
 
-    auto flush_ema = [](std::atomic<uint64_t>& acc, std::atomic<float>& out) {
-        const float ms = static_cast<float>(static_cast<double>(acc.exchange(0, std::memory_order_relaxed)) * g_qpc_to_ms);
+    auto update_ema = [](uint64_t ticks, std::atomic<float>& out) {
+        const float ms = static_cast<float>(static_cast<double>(ticks) * g_qpc_to_ms);
         const float prev = out.load(std::memory_order_relaxed);
         out.store((prev <= 0.001f) ? ms : (prev * 0.85f + ms * 0.15f), std::memory_order_relaxed);
+    };
+    auto flush_ema = [&](std::atomic<uint64_t>& acc, std::atomic<float>& out) {
+        update_ema(acc.exchange(0, std::memory_order_relaxed), out);
     };
     flush_ema(g_acc_probe_scripts, g_last_probe_scripts_ms);
     flush_ema(g_acc_probe_sim_ai, g_last_probe_sim_ai_ms);
     flush_ema(g_acc_probe_par_sim, g_last_probe_par_sim_ms);
-    flush_ema(g_acc_probe_job_wait, g_last_probe_job_wait_ms);
+    if (previous_tid == main_tid && main_tid) update_ema(wait_ticks, g_last_probe_job_wait_ms);
+    else g_last_probe_job_wait_ms.store(0, std::memory_order_relaxed);
     flush_ema(g_acc_probe_sensor_main, g_last_probe_sensor_main_ms);
     flush_ema(g_acc_probe_scene_draw, g_last_probe_scene_draw_ms);
     flush_ema(g_acc_usens_wall_ticks, g_last_usens_wall_ms);
@@ -2343,6 +3203,7 @@ void Rv4EngineHooks::on_present_frame(float last_frame_ms, float avg_frame_ms, u
 
     const bool bypass = g_benchmark.should_bypass_optimizations();
     g_bench_bypass.store(bypass, std::memory_order_relaxed);
+    update_sim_substep_adaptive(cfg, bypass, avg_frame_ms);
 
     g_pub_bench_phase.store(static_cast<uint8_t>(g_benchmark.phase()), std::memory_order_relaxed);
     g_pub_bench_rem_s.store(g_benchmark.phase_remaining_sec(), std::memory_order_relaxed);
@@ -2389,6 +3250,44 @@ void Rv4EngineHooks::on_present_frame(float last_frame_ms, float avg_frame_ms, u
         ? (last_frame_ms * 0.001f)
         : 0.0166f;
     g_adaptive.update_frame_budget(dt_sec, avg_frame_ms, eff_cfg);
+
+    // v0.9.16: Log periodico (~10s) do breakdown de JobWait por caller + stats do EntitySimStep LOD
+    g_jobwait_log_timer_sec += dt_sec;
+    if (g_jobwait_log_timer_sec >= 10.0f) {
+        const float win_sec = g_jobwait_log_timer_sec;
+        g_jobwait_log_timer_sec = 0.0f;
+        uint64_t b_ticks[kJobWaitBuckets]{};
+        uint64_t total_b_ticks = 0;
+        for (size_t i = 0; i < kJobWaitBuckets; ++i) {
+            b_ticks[i] = g_acc_jobwait_buckets[i].exchange(0, std::memory_order_relaxed);
+            total_b_ticks += b_ticks[i];
+        }
+        const uint64_t es_run = g_acc_entsim_lod_run.exchange(0, std::memory_order_relaxed);
+        const uint64_t es_skp = g_acc_entsim_lod_skip.exchange(0, std::memory_order_relaxed);
+        if (total_b_ticks > 0 || (es_run + es_skp) > 0) {
+            const float inv_frames = (win_sec > 0.1f && avg_frame_ms > 0.5f)
+                ? (1.0f / std::max(1.0f, (win_sec * 1000.0f) / avg_frame_ms))
+                : 0.01f;
+            size_t order[kJobWaitBuckets] = {0, 1, 2, 3, 4, 5, 6, 7};
+            std::sort(order, order + kJobWaitBuckets, [&](size_t a, size_t b) {
+                return b_ticks[a] > b_ticks[b];
+            });
+            auto to_ms = [&](size_t idx) {
+                return static_cast<float>(static_cast<double>(b_ticks[idx]) * g_qpc_to_ms) * inv_frames;
+            };
+            char jbuf[256];
+            std::snprintf(jbuf, sizeof(jbuf),
+                "JobWait Top3: %s=%.2fms | %s=%.2fms | %s=%.2fms || EntSimLOD: run=%llu skip=%llu (%.0f%%) | EF_skip=%u",
+                kJobWaitBucketNames[order[0]], to_ms(order[0]),
+                kJobWaitBucketNames[order[1]], to_ms(order[1]),
+                kJobWaitBucketNames[order[2]], to_ms(order[2]),
+                static_cast<unsigned long long>(es_run),
+                static_cast<unsigned long long>(es_skp),
+                (es_run + es_skp) > 0 ? (100.0 * static_cast<double>(es_skp) / static_cast<double>(es_run + es_skp)) : 0.0,
+                g_last_eachframe_skipped.load(std::memory_order_relaxed));
+            Logger::instance().info("JobWaitMap", jbuf);
+        }
+    }
     g_pub_obj_dist_m.store(g_adaptive.adaptive_obj_dist_m(), std::memory_order_relaxed);
     g_pub_shd_dist_m.store(g_adaptive.adaptive_shadow_dist_m(), std::memory_order_relaxed);
     g_pub_sim_stride.store(g_adaptive.active_sim_stride(), std::memory_order_relaxed);

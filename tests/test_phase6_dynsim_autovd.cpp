@@ -1,5 +1,6 @@
 #include "a3perf/dyn_sim_engine.hpp"
 #include "a3perf/job_system.hpp"
+#include "a3perf/owner_evaluation.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -14,7 +15,76 @@ int main() {
     using namespace a3perf;
 
     WorkerPool pool;
-    pool.start(4);
+    pool.start(12);
+    {
+        // Bypass/disable transition must clear pending commands and expire generation before drain
+        OwnerEvaluation<DynSimEngine, DynSimEvalResult> eval;
+        BudgetedCommandQueue queue;
+        int executed = 0;
+        const auto ep = eval.epoch();
+        queue.push([&executed, ep]() {
+            if (!ep.expired()) ++executed;
+        });
+        queue.clear();
+        eval.reset();
+        const auto dr = queue.drain(1.0f);
+        if (executed != 0 || dr.executed != 0 || dr.remaining != 0 || !ep.expired()) {
+            return fail("bypass/disable transition failed to clear queue before drain");
+        }
+    }
+    {
+        OwnerEvaluation<DynSimEngine, DynSimEvalResult> task;
+        const auto owner = std::this_thread::get_id();
+        std::promise<void> started, release, finished;
+        auto gate = release.get_future().share();
+        bool stale = false, applied = false, released = false;
+        auto epoch = task.epoch();
+        auto handle = std::shared_ptr<int>(new int(1), [&](int* p) {
+            released = std::this_thread::get_id() == owner;
+            delete p;
+        });
+        task.start(pool, [&](DynSimEngine& engine) {
+            started.set_value();
+            gate.wait();
+            auto result = engine.evaluate_parallel(pool, {{0,0,0}}, {}, {});
+            finished.set_value();
+            return result;
+        }, [&, handle](auto) { stale = true; });
+        handle.reset();
+        started.get_future().wait();
+        task.poll();
+        task.reset();
+        release.set_value();
+        finished.get_future().wait();
+        if (!released || !epoch.expired() || stale || task.pending()) return fail("stale mission ownership");
+        std::vector<DynSimEntityInput> entities(600);
+        for (unsigned i = 0; i < entities.size(); ++i) {
+            entities[i].id = i + 1;
+            entities[i].pos.x = float(i * 5);
+        }
+        WorkerPool serial;
+        DynSimEngine reference;
+        const auto expected = reference.evaluate_parallel(serial, {{0,0,0}}, entities, {});
+        if (expected.diffs.size() != 385 || expected.simulated_count != 215)
+            return fail("simulation fixture must cover both sides of the distance threshold");
+        task.start(pool, [&pool, entities](DynSimEngine& engine) {
+            return engine.evaluate_parallel(pool, {{0,0,0}}, entities, {});
+        }, [&](auto result) {
+            applied = std::this_thread::get_id() == owner &&
+                      result.simulated_count == expected.simulated_count &&
+                      result.suspended_count == expected.suspended_count &&
+                      result.diffs.size() == expected.diffs.size();
+            for (size_t i = 0; applied && i < result.diffs.size(); ++i)
+                applied = result.diffs[i].id == expected.diffs[i].id &&
+                          result.diffs[i].enable_simulation == expected.diffs[i].enable_simulation;
+        });
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (task.pending() && std::chrono::steady_clock::now() < until) {
+            task.poll();
+            std::this_thread::yield();
+        }
+        if (stale || !applied) return fail("owner publication differs from serial simulation");
+    }
 
     // 1. Dynamic Simulation evaluator test
     {

@@ -3,6 +3,7 @@
 #include "a3perf/config.hpp"
 #include "a3perf/dyn_sim_engine.hpp"
 #include "a3perf/job_system.hpp"
+#include "a3perf/owner_evaluation.hpp"
 #include "a3perf/types.hpp"
 
 #include <atomic>
@@ -44,10 +45,10 @@ private:
         float p95_frame_ms,
         BudgetedCommandQueue& apply_queue);
 
-    DynSimEngine dynsim_;
+    struct TimedResult { DynSimEvalResult result; float elapsed_ms; };
+    OwnerEvaluation<DynSimEngine, TimedResult> evaluation_;
     AutoViewDistanceController auto_vd_;
 
-    std::atomic<bool> dynsim_in_flight_{false};
     std::atomic<uint32_t> simulated_{0};
     std::atomic<uint32_t> suspended_{0};
     std::atomic<uint32_t> eval_count_{0};

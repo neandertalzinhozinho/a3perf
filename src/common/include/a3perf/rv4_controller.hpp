@@ -120,6 +120,24 @@ constexpr uint32_t kRvaSliceItemInit     = 0x01396E30u; // init item-slice 0x158
 constexpr uint32_t kRvaSliceThunk        = 0x0015BD80u; // thunk vtable+8 -> tail-call vtable+0x10(item, wid)
 constexpr uint32_t kRvaSensorInsertA     = 0x007CDFA0u; // insert alvo sensor (serializar no EXP-1)
 constexpr uint32_t kRvaSensorInsertB     = 0x007C74B0u; // insert/rebuild lista sensor (serializar no EXP-1)
+// --- v0.9.7: jobVisPar (SensorList::Update ParallelFor chunking; elimina 181k micro-jobs/frame) ---
+constexpr uint32_t kRvaJobVisParSubmit   = 0x0015C5D0u; // sub_14015C5D0(subdiv_buf, name, sync, begin, end, ctx_pair)
+constexpr uint32_t kRvaJobVisParItem     = 0x0015EC40u; // sub_14015EC40(ctx_pair, worker_id, item_idx)
+// --- v0.9.8: quebra da espiral de sub-passos dt > 0.025f em World::SimulateEntities (0x13E5AF0) ---
+constexpr uint32_t kRvaSimSubstepPosInsn = 0x013E5E28u; // movss xmm6, [rip+0x009D02E0] (+0.025f)
+constexpr uint32_t kRvaSimSubstepNegInsn = 0x013E5E45u; // movss xmm10, [rip+0x00AA055E] (-0.025f)
+// --- v0.9.9: primitiva nativa ParallelFor 12-thread do motor (mtVehS -> enfWorkShort workers) ---
+constexpr uint32_t kRvaNativeParallelFor = 0x0138C700u; // uint64_t(Rv4PtrSpan*, Rv4Functor*)
+// --- v0.9.10: SimEnt12T (sub_14138A8A0 -> sub_1410F8390 paralelizado em 12T via 0x138C700) ---
+constexpr uint32_t kRvaSimEntTierLoop    = 0x0138A8A0u; // uint8_t(void* list, void* ctx{float dt; uint32_t tier})
+constexpr uint32_t kRvaSimEntTierItem    = 0x010F8390u; // void(void* ent, float dt, uint32_t tier)
+// --- v0.9.14 fix: SensorList::UpdateVisibility (0x160050, [World+0x1838]) rwlock para eliminar data race em 12T ---
+constexpr uint32_t kRvaSensorVisQuery    = 0x00160050u; // float(SensorList*, Entity* from, Entity* to, float)
+// --- v0.9.14 fix2: AICenter/AIGroup TargetSide hash/AutoArray update (0x158FD30) striped recursive_mutex ---
+constexpr uint32_t kRvaAiTargetSideUpdate = 0x0158FD30u; // void(void* owner, void* target_info)
+// --- v0.9.16: Entity::SimulateStep LOD nativo + EachFrame nil_vtbl comprovados no Hex-Rays 154245 ---
+constexpr uint32_t kRvaEntitySimStep      = 0x010F89D0u; // void(void* ent, float dt, uint32_t tier)
+constexpr uint32_t kRvaGameValueNilVtbl   = 0x01DA7868u; // off_141DA7868 (em 0x138C340 TriggerMissionEH)
 } // namespace rv4_v245
 
 enum class Rv4BuildId : uint32_t {
@@ -148,6 +166,13 @@ struct Rv4SignatureReport {
     bool usens_transplant_ok = false; // EXP-1: API completa de submit (154245)
     bool jobmgr_unlock_ok = false;
     bool post_sim_entities_ok = false;
+    bool job_vis_par_ok = false; // v0.9.7: jobVisPar submit + item (154245)
+    bool sim_substep_ok = false; // v0.9.8: movss +/-0.025f em 13E5AF0 (154245)
+    bool native_parallel_for_ok = false; // v0.9.9: sub_14138C700 ParallelFor 12T (154245)
+    bool sim_ent_12t_ok = false; // v0.9.10: 0x138A8A0 + 0x10F8390 (154245)
+    bool sensor_vis_query_ok = false; // v0.9.14 fix: 0x160050 SensorList::UpdateVisibility (154245)
+    bool ai_target_side_update_ok = false; // v0.9.14 fix2: 0x158FD30 AICenter/AIGroup TargetSide update (154245)
+    bool entity_sim_step_ok = false; // v0.9.16: 0x10F89D0 Entity::SimulateStep LOD nativo (154245)
     uint32_t resolved_gworld_rva = 0;
 };
 
@@ -160,6 +185,14 @@ Rv4BuildId detect_rv4_build(const uint8_t* image_base, size_t image_size) noexce
 // Verificação parcial 154245: só funções de confiança alta/média de rv4_v245.
 // Campos não resolvidos (csim/eh/parsim/jobwait/scenedraw/qpc/ctxinit/spawn) permanecem false de propósito.
 Rv4SignatureReport verify_rv4_v245_image(const uint8_t* image_base, size_t image_size) noexcept;
+
+// v0.9.16: Calcula o intervalo minimo (segundos) entre steps de Entity::SimulateStep (0x10F89D0)
+// por distancia da camera, preservando raio proximo (<= near_m) em 60 Hz (0.0f) e usando o
+// acumulador nativo da engine (ent+452) para simular entidades distantes sem quebra de fisica.
+float compute_entity_sim_min_step_sec(float dist_sq,
+                                      float near_m,
+                                      float avg_frame_ms,
+                                      float target_ms) noexcept;
 
 // Smooth, slew-rate-limited adaptive visual culling & entity update LOD controller targeting 60 FPS.
 class AdaptiveRv4Controller {

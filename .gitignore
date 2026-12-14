@@ -4,6 +4,7 @@ build_*/
 builds/
 build_intercept/
 dist/
+scratch/
 *.zip
 
 # Portable toolchains & cloned third-party sources
@@ -17,6 +18,8 @@ runtime/
 *.log
 *.pdb
 *.ilk
+__pycache__/
+*.pyc
 
 # Personal Arma 3 profile backups (do not commit)
 backup_*/

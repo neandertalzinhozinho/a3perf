@@ -3,6 +3,7 @@
 #include "a3perf/config.hpp"
 #include "a3perf/culling_engine.hpp"
 #include "a3perf/job_system.hpp"
+#include "a3perf/owner_evaluation.hpp"
 #include "a3perf/types.hpp"
 
 #include <atomic>
@@ -30,8 +31,7 @@ public:
 private:
     void stream_terrain_and_occluders(const Vec3& cam_pos);
 
-    CullingEngine engine_;
-    std::atomic<bool> eval_in_flight_{false};
+    OwnerEvaluation<CullingEngine, CullEvalResult> evaluation_;
     std::atomic<uint32_t> last_tracked_{0};
     std::atomic<uint32_t> last_culled_{0};
     std::atomic<uint32_t> last_diffs_{0};

@@ -13,9 +13,8 @@
 namespace a3perf {
 
 void DynSimRuntime::reset() {
-    dynsim_.reset();
+    evaluation_.reset();
     auto_vd_.reset(1600.0f);
-    dynsim_in_flight_.store(false, std::memory_order_release);
     simulated_.store(0, std::memory_order_relaxed);
     suspended_.store(0, std::memory_order_relaxed);
     eval_count_.store(0, std::memory_order_relaxed);
@@ -61,12 +60,20 @@ void DynSimRuntime::tick_dynsim(
                 }
             } catch (...) {
             }
-            dynsim_.enable_all();
+            evaluation_.reset();
             suspended_.store(0, std::memory_order_relaxed);
         }
         return;
     }
 
+    try {
+        evaluation_.poll();
+    } catch (...) {
+        evaluation_.reset();
+        Logger::instance().warn("dynsim", "Evaluation discarded after exception");
+        return;
+    }
+    if (evaluation_.pending()) return;
     if (!was_dynsim_enabled_) {
         was_dynsim_enabled_ = true;
         try {
@@ -78,9 +85,6 @@ void DynSimRuntime::tick_dynsim(
     const auto now = std::chrono::steady_clock::now();
     if (last_dynsim_tp_.time_since_epoch().count() != 0 &&
         std::chrono::duration_cast<std::chrono::milliseconds>(now - last_dynsim_tp_).count() < 1000) {
-        return;
-    }
-    if (dynsim_in_flight_.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
     last_dynsim_tp_ = now;
@@ -148,7 +152,6 @@ void DynSimRuntime::tick_dynsim(
             entities.push_back(in);
         }
     } catch (...) {
-        dynsim_in_flight_.store(false, std::memory_order_release);
         return;
     }
 
@@ -159,11 +162,17 @@ void DynSimRuntime::tick_dynsim(
     params.combat_grace_sec = cfg.dynsim_combat_grace_sec;
     params.now_sec = static_cast<double>(IpcChannel::now_epoch_ms()) * 0.001;
 
-    workers.enqueue([this, &workers, viewers = std::move(viewers), entities = std::move(entities),
-                     params, group_map, &apply_queue]() {
+    const auto entity_count = entities.size();
+    evaluation_.start(workers, [&workers, viewers = std::move(viewers), entities = std::move(entities), params](DynSimEngine& engine) {
         const auto t0 = std::chrono::steady_clock::now();
-        const auto res = dynsim_.evaluate_parallel(workers, viewers, entities, params);
-        const float eval_ms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        auto result = engine.evaluate_parallel(workers, viewers, entities, params);
+        const auto ms = std::chrono::duration<float, std::milli>(
+            std::chrono::steady_clock::now() - t0).count();
+        return TimedResult{std::move(result), ms};
+    }, [this, &workers, &apply_queue, group_map, entity_count](TimedResult timed) {
+        const auto& res = timed.result;
+        const float eval_ms = timed.elapsed_ms;
+        const auto epoch = evaluation_.epoch();
         simulated_.store(res.simulated_count, std::memory_order_relaxed);
         suspended_.store(res.suspended_count, std::memory_order_relaxed);
         last_eval_ms_.store(eval_ms, std::memory_order_relaxed);
@@ -173,7 +182,8 @@ void DynSimRuntime::tick_dynsim(
             std::vector<std::function<void()>> cmds;
             cmds.reserve(res.diffs.size());
             for (const auto& d : res.diffs) {
-                cmds.push_back([d, group_map]() {
+                cmds.push_back([d, group_map, epoch]() {
+                    if (epoch.expired()) return;
                     const auto it = group_map->find(d.id);
                     if (it != group_map->end() && !it->second.is_null()) {
                         try {
@@ -200,12 +210,11 @@ void DynSimRuntime::tick_dynsim(
             char buf[256];
             std::snprintf(buf, sizeof(buf),
                 "[DynSim] groups_in=%zu sim=%u susp=%u diffs=%zu eval=%.2fms workers=%u",
-                entities.size(), res.simulated_count, res.suspended_count,
+                entity_count, res.simulated_count, res.suspended_count,
                 res.diffs.size(), static_cast<double>(eval_ms), workers.thread_count());
             Logger::instance().info("DynSim", buf);
         }
 
-        dynsim_in_flight_.store(false, std::memory_order_release);
     });
 }
 

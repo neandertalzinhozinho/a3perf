@@ -1,5 +1,9 @@
 #include "a3perf/config.hpp"
 #include "a3perf/rv4_controller.hpp"
+#include "a3perf/usens_schedule.hpp"
+#include "a3perf/vis_batch.hpp"
+#include "a3perf/job_system.hpp"
+#include <barrier>
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -8,10 +12,13 @@
 #include <Psapi.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <thread>
+#include <atomic>
 #include <vector>
 
 static int fail(const char* msg) {
@@ -19,8 +26,356 @@ static int fail(const char* msg) {
     return 1;
 }
 
+static int test_usens_schedule() {
+    using a3perf::UsensSchedule;
+    constexpr size_t count = 16;
+    int world{}, second_world{};
+    std::array<int, count> identities{};
+    std::array<void*, count> original{};
+    for (size_t i = 0; i < original.size(); ++i) original[i] = &identities[i];
+    const auto costs = [&](const auto& units, size_t allowance) {
+        std::array<uint64_t, count> ticks{};
+        for (size_t i = 0; i < allowance; ++i) {
+            ticks[i] = units[i] == original[15] ? 8000 : units[i] == original[14] ? 4000 : 100;
+        }
+        return ticks;
+    };
+    UsensSchedule schedule;
+    for (int i = 0; i < 3; ++i) {
+        auto units = original;
+        if (schedule.begin(&world, units, 1000.0) || units != original) return fail("uSens reordered cold history");
+        const auto summary = schedule.finish(units, costs(units, count));
+        if (summary.completed != 16 || summary.predictable != 0 || summary.durations[0] != 14 ||
+            summary.durations[2] != 1 || summary.durations[3] != 1) return fail("uSens timing histogram");
+    }
+    for (int i = 0; i < 3; ++i) {
+        auto units = original;
+        if (!schedule.begin(&world, units, 1000.0) || units[0] != original[15] || units[1] != original[14] ||
+            !std::equal(units.begin() + 2, units.end(), original.begin())) return fail("uSens LPT order or preservation of queue");
+        // A short synthetic deadline permits only the first two starts.
+        const auto summary = schedule.finish(units, costs(units, 2));
+        if (summary.completed != 2 || summary.predictable != 16 || summary.interval_count != 2 ||
+            summary.interval_max != 1 || summary.pending_max != static_cast<uint64_t>(i + 1)) {
+            return fail("uSens counted a deadline skip as completed or lost an interval");
+        }
+    }
+    std::array<std::thread, 12> requesters;
+    for (auto& worker : requesters) worker = std::thread([&schedule] {
+        for (int n = 0; n < 1000; ++n) schedule.request_reset();
+    });
+    for (auto& worker : requesters) worker.join();
+    auto aged = original;
+    if (!schedule.begin(&world, aged, 1000.0) || !std::equal(aged.begin(), aged.begin() + 6, original.begin()) ||
+        !std::is_permutation(aged.begin(), aged.end(), original.begin())) return fail("uSens overdue units must precede long jobs");
+    const auto fairness = schedule.finish(aged, costs(aged, 6));
+    if (fairness.overdue_promoted != 6 || fairness.expensive_promoted != 0 || fairness.interval_max != 4 ||
+        fairness.completed != 6) return fail("uSens age telemetry or promotion bound");
+    if (!schedule.apply_pending_reset() || schedule.apply_pending_reset())
+        return fail("uSens owner must consume reset requests exactly once");
+    auto fresh = original;
+    if (schedule.begin(&world, fresh, 1000.0) || fresh != original)
+        return fail("uSens reset retained stale priorities");
+    schedule.finish(fresh, costs(fresh, 16));
+    auto other = original;
+    if (schedule.begin(&second_world, other, 1000.0) || other != original) return fail("uSens world reset");
+
+    UsensSchedule noisy;
+    for (int i = 0; i < 6; ++i) {
+        auto units = original;
+        if (noisy.begin(&world, units, 1000.0) || units != original) return fail("uSens noisy history must keep RR order");
+        auto durations = costs(units, count);
+        if (i % 2 == 1) {
+            durations[14] = 200;
+            durations[15] = 300;
+        }
+        noisy.finish(units, durations);
+    }
+
+    UsensSchedule sparse;
+    for (int i = 0; i < 4; ++i) {
+        auto units = original;
+        if (sparse.begin(&world, units, 1000.0) || units != original) return fail("uSens sparse history must keep RR order");
+        std::array<uint64_t, count> timings{};
+        timings[14] = 4000;
+        timings[15] = 8000;
+        sparse.finish(units, timings);
+    }
+    auto duplicate = original;
+    duplicate[0] = duplicate[15];
+    const auto repeated = duplicate;
+    if (!UsensSchedule::distinct_capture(original) || UsensSchedule::distinct_capture(duplicate) ||
+        duplicate != repeated) return fail("uSens capture admission or order");
+    if (sparse.begin(&world, duplicate, 1000.0) || duplicate != repeated) return fail("uSens ambiguous identity must keep RR order");
+    // Same batch size as the frozen run. Use mock identities only, no engine.
+    std::array<int, 85> objects{};
+    std::array<void*, 85> batch{};
+    for (size_t i = 0; i < batch.size(); ++i) batch[i] = &objects[i];
+    const auto baseline = batch;
+    for (size_t i = 0; i < batch.size(); ++i) {
+        batch[i] = nullptr;
+        if (UsensSchedule::distinct_capture(batch)) return fail("null uSens identity accepted");
+        batch[i] = baseline[(i + 1) % batch.size()];
+        if (UsensSchedule::distinct_capture(batch)) return fail("duplicate uSens identity accepted");
+        batch[i] = baseline[i];
+    }
+    if (batch != baseline || UsensSchedule::distinct_capture({})) return fail("capture order or empty batch");
+    std::vector<void*> too_many(2049, &world);
+    if (UsensSchedule::distinct_capture(too_many)) return fail("oversized capture accepted");
+    std::atomic<int> errors{0};
+    std::array<std::thread, 12> readers;
+    for (auto& reader : readers) {
+        reader = std::thread([&] {
+            for (int k = 0; k < 1000; ++k) {
+                if (!UsensSchedule::distinct_capture(batch) ||
+                    UsensSchedule::distinct_capture(duplicate)) ++errors;
+            }
+        });
+    }
+    for (auto& reader : readers) reader.join();
+    if (errors.load() || batch != baseline || duplicate != repeated) return fail("concurrent capture validation");
+    return 0;
+}
+
 int main() {
     using namespace a3perf;
+    {
+        // Verify XMM1 remaining budget contract for sub_1415B24E0(void* brain, float budget_sec)
+        float rem = -1.0f;
+        if (!compute_usens_unit_budget_sec(0.0022f, 1.0f, 0.0005f, 0u, &rem) ||
+            rem < 0.00025f || rem > 0.0022f || std::fabs(rem - 0.0017f) > 1e-5f) {
+            return fail("uSens XMM1 budget failed for priority=1.0 unit within wall cap");
+        }
+        // Top-8 guarantee even after wall budget elapsed: must clamp to 0.00025f floor, never huge/negative
+        if (!compute_usens_unit_budget_sec(0.0022f, 0.5f, 0.0050f, 5u, &rem) ||
+            std::fabs(rem - 0.00025f) > 1e-6f) {
+            return fail("uSens top-8 floor must stay bounded at 0.25ms when budget expired");
+        }
+        // Order >= 8 after wall budget elapsed: must skip cleanly with 0.0f
+        if (compute_usens_unit_budget_sec(0.0022f, 1.0f, 0.0023f, 8u, &rem) || rem != 0.0f) {
+            return fail("uSens hard wall cap failed to skip order>=8 after budget_sec");
+        }
+        // Invalid budget rejected safely
+        if (compute_usens_unit_budget_sec(0.0f, 1.0f, 0.0f, 0u, &rem) || rem != 0.0f) {
+            return fail("uSens zero budget must not dispatch");
+        }
+    }
+    {
+        using Scope = UsensCaptureScope;
+        int units[3]{};
+        std::vector<void*> outer, inner;
+        if (Scope::capture(units)) return fail("capture outside traversal");
+        {
+            Scope capture(&outer, UsensLifetime::ThroughBatchJoin);
+            if (!Scope::capture(units)) return fail("outer capture missing");
+            {
+                Scope native(&outer, UsensLifetime::CallbackOnly);
+                if (Scope::active() || Scope::capture(units + 1))
+                    return fail("nested native call captured by outer traversal");
+            }
+            std::thread other([&] {
+                if (Scope::active()) return;
+                Scope separate(&inner, UsensLifetime::ThroughBatchJoin);
+                Scope::capture(units + 1);
+            });
+            other.join();
+            try {
+                Scope nested(&inner, UsensLifetime::ThroughBatchJoin);
+                Scope::capture(units + 2);
+                throw 1;
+            } catch (int) {}
+            Scope::capture(units + 2);
+        }
+        if (Scope::active() || outer != std::vector<void*>{units, units + 2} ||
+            inner != std::vector<void*>{units + 1, units + 2})
+            return fail("sensor capture leaked across scopes or threads");
+    }
+    {
+        using State = UsensUnitState;
+        std::array<State, 3> states{};
+        if (states[0].finish(State::Completed) || !states[0].claim() ||
+            states[0].finish(State::Pending) || !states[0].finish(State::Completed) ||
+            states[0].finish(State::Skipped) || !states[1].claim())
+            return fail("invalid sensor state transition");
+        const UsensBatchAudit partial(states);
+        if (partial.running != 1 || partial.pending != 1 || partial.publishable(0,1,0,0))
+            return fail("partial sensor batch published");
+        states[1].finish(State::Skipped);
+        states[2].claim();
+        states[2].finish(State::Completed);
+        const UsensBatchAudit complete(states);
+        if (!complete.publishable(0,2,1,0) || complete.publishable(1,2,1,0) ||
+            complete.publishable(0,1,1,0) || complete.publishable(0,2,0,0) ||
+            complete.publishable(0,2,1,1))
+            return fail("inconsistent sensor batch accounting");
+        std::array<State, 1> failed{};
+        failed[0].claim();
+        failed[0].finish(State::Fault);
+        if (UsensBatchAudit(failed).publishable(0,0,0,0))
+            return fail("sensor fault published");
+        std::vector<State> batch(85);
+        std::barrier start(12);
+        std::array<std::thread,12> contenders;
+        std::atomic<unsigned> granted{0};
+        for (auto& t : contenders) t = std::thread([&] {
+            start.arrive_and_wait();
+            for (auto index : {3, 22}) if (batch[index].claim()) ++granted;
+        });
+        for (auto& t : contenders) t.join();
+        if (granted != 2 || batch[3].status() != State::Running ||
+            batch[22].status() != State::Running || batch[23].status() != State::Pending)
+            return fail("sensor claims must distinguish running and pending units");
+        if (!batch[23].claim()) return fail("pending entry rejected");
+        batch[3].finish(State::Completed);
+        batch[22].finish(State::Fault);
+        batch[23].finish(State::Skipped);
+        for (auto index : {3, 22, 23})
+            if (batch[index].claim()) return fail("sensor result replayed");
+    }
+    {
+        WorkerPool pool;
+        pool.start(12);
+        std::barrier gate(13);
+        std::promise<void> release;
+        auto ready = release.get_future().share();
+        for (unsigned i = 0; i < 12; ++i) {
+            pool.enqueue([&gate, ready] {
+                gate.arrive_and_wait();
+                ready.wait();
+            });
+        }
+        gate.arrive_and_wait();
+        // All workers are occupied until the submission storage has been reused.
+        struct Pending {
+            unsigned batch;
+            std::future<VisBatch::Range> result;
+        };
+        std::vector<Pending> pending;
+        constexpr VisBatch inputs[]{VisBatch::make(0, 43759), VisBatch::make(50000, 50193)};
+        VisBatchQueue<2> queue;
+        auto first = queue.reserve(inputs[0]);
+        auto second = queue.reserve(inputs[1]);
+        const auto old = first;
+        const bool reserved = first && second && !queue.reserve(inputs[0]) &&
+                              !queue.reserve({}) && !queue.take(first, UINT32_MAX).stop;
+        for (unsigned i = 0; i < 96; ++i) {
+            for (unsigned b = 0; b < 2; ++b) {
+                if (i < inputs[b].chunks()) {
+                    pending.push_back({b, pool.submit([&queue, ticket = b ? second : first, i] {
+                        return queue.take(ticket, i);
+                    })});
+                }
+            }
+        }
+        first = second = {};
+        release.set_value();
+        pool.stop();
+        if (!reserved) return fail("visibility reservation or full-queue fallback");
+        uint32_t cursor[]{0, 50000};
+        for (auto& task : pending) {
+            auto r = task.result.get();
+            if (r.begin != cursor[task.batch] || r.stop <= r.begin ||
+                r.stop > inputs[task.batch].end()) return fail("late visibility task mixed batches");
+            cursor[task.batch] = r.stop;
+        }
+        if (cursor[0] != 43759 || cursor[1] != 50193) return fail("incomplete visibility batch");
+        const auto next = queue.reserve(inputs[1]);
+        if (!next || next.slot != old.slot || next.generation == old.generation ||
+            queue.take(old, 0).stop || queue.take({}, 0).stop ||
+            queue.take(next, 64).begin != 50192 || queue.take(next, 64).stop)
+            return fail("stale, ungrouped or duplicate visibility task");
+        for (unsigned i = 0; i < 64; ++i)
+            if (queue.take(next, i).begin != 50000 + i * 3)
+                return fail("visibility slot reused before completion");
+        if (queue.reserve(VisBatch{UINT64_MAX})) return fail("invalid batch accepted");
+        auto sameA = queue.reserve(inputs[0]);
+        auto sameB = queue.reserve(inputs[0]);
+        if (!sameA || !sameB || sameA.slot == sameB.slot) return fail("identical batches merged");
+        std::atomic<unsigned> claims[2]{};
+        std::barrier beginClaims(12);
+        std::array<std::thread, 12> claimants;
+        for (unsigned id = 0; id < claimants.size(); ++id) {
+            claimants[id] = std::thread([&, id] {
+                beginClaims.arrive_and_wait();
+                for (unsigned i = 0; i < 96; ++i) {
+                    const auto r = queue.take(id % 2 ? sameB : sameA, (i + id) % 96);
+                    if (r.stop > r.begin) ++claims[id % 2];
+                }
+            });
+        }
+        for (auto& t : claimants) t.join();
+        if (claims[0] != 96 || claims[1] != 96 || !queue.reserve(inputs[0]) || !queue.reserve(inputs[1]))
+            return fail("concurrent duplicate visibility claims or unreleased slots");
+        for (unsigned i = 0; i < 16; ++i) {
+            pool.start(12);
+            pool.stop();
+        }
+    }
+    {
+        constexpr auto a = VisBatch::make(0, 43759);
+        constexpr auto b = VisBatch::make(50000, 50193);
+        VisBatchWindow grouped, passthrough, complete;
+        if (!grouped.observe_submit(a) || !passthrough.observe_submit(a) ||
+            !complete.observe_submit(a)) return fail("first visibility submission");
+        for (unsigned i = 1; i < a.chunks(); ++i) {
+            grouped.observe_snapshot();
+            passthrough.observe_snapshot();
+        }
+        if (grouped.observe_submit(b) || passthrough.observe_submit({}))
+            return fail("missed last delayed visibility callback");
+        grouped.observe_snapshot();
+        if (!grouped.overlap_seen() || !passthrough.overlap_seen())
+            return fail("late arrival erased overlap evidence");
+        std::array<std::thread, 12> readers;
+        for (unsigned id = 0; id < readers.size(); ++id) {
+            readers[id] = std::thread([&, id] {
+                for (unsigned i = id; i < a.chunks(); i += 12) complete.observe_snapshot();
+            });
+        }
+        for (auto& reader : readers) reader.join();
+        if (!complete.observe_submit({}) || !complete.observe_submit(b) || complete.overlap_seen())
+            return fail("false visibility overlap after all snapshots");
+        static_assert(!VisBatch::make(0, 192).bounds && !VisBatch::make(-1, INT32_MAX).bounds);
+        static_assert(VisBatch::make(0, INT32_MAX).range(95).stop == INT32_MAX);
+        static_assert(a.range(1).begin != b.range(1).begin);
+        std::atomic<uint64_t> published{a.bounds};
+        std::atomic<unsigned> errors{0};
+        std::barrier sync(12);
+        std::array<std::thread, 12> workers;
+        for (unsigned id = 0; id < workers.size(); ++id) {
+            workers[id] = std::thread([&, id] {
+                const VisBatch saved{published.load()};
+                sync.arrive_and_wait();
+                if (!id) published.store(b.bounds);
+                sync.arrive_and_wait();
+                if (saved.range(1).begin != 456 || VisBatch{published.load()}.range(1).begin != 50003) ++errors;
+                sync.arrive_and_wait(); // Finish checking B before racing publications.
+                for (unsigned n = 0; n < 1000; ++n) {
+                    published.store((n + id) % 2 ? a.bounds : b.bounds);
+                    const VisBatch batch{published.load()};
+                    if (batch.bounds != a.bounds && batch.bounds != b.bounds) ++errors;
+                    auto cursor = batch.first();
+                    for (unsigned i = 0; i < batch.chunks(); ++i) {
+                        auto r = batch.range(i);
+                        if (r.begin != cursor || r.stop <= cursor || r.stop > batch.end()) ++errors;
+                        cursor = r.stop;
+                    }
+                    if (cursor != batch.end() || batch.range(UINT32_MAX).begin != cursor) ++errors;
+                }
+            });
+        }
+        for (auto& worker : workers) worker.join();
+        if (errors.load()) return fail("inconsistent visibility batch");
+    }
+    if (test_usens_schedule() != 0) return 1;
+    // Even a stale preset with EXP-1 enabled must stay on the native path.
+    static_assert(kUsensTransplantQuarantined);
+    static_assert(!allow_usens_transplant(true, true, true, false, false, false, kUsensNativeLifetime));
+    for (unsigned mask = 0; mask < 128; ++mask) {
+        const bool active = allow_usens_transplant(
+            mask & 1, mask & 2, mask & 4, mask & 8, mask & 16, mask & 32,
+            mask & 64 ? UsensLifetime::ThroughBatchJoin : UsensLifetime::CallbackOnly);
+        if (active != (mask == 71)) return fail("Unexpected EXP-1 dispatch policy");
+    }
 
     // 1. Synthetic PE image signature verification & tamper rejection test
     {
@@ -146,7 +501,15 @@ int main() {
                                rep.post_sim_entities_ok;
             const bool ok245core = rep245.update_entities_ok && rep245.sqf_vm_ok && rep245.script_vm_sim_ok &&
                                    rep245.trigger_mission_eh_ok && rep245.probe_sim_scripts_ok &&
-                                   rep245.probe_sensor_main_ok && rep245.post_sim_entities_ok;
+                                   rep245.probe_sensor_main_ok && rep245.post_sim_entities_ok &&
+                                   rep245.native_parallel_for_ok && rep245.sensor_vis_query_ok &&
+                                   rep245.ai_target_side_update_ok;
+            if (build_id == Rv4BuildId::V222_154245 && !rep245.sensor_vis_query_ok) {
+                return fail("Build 154245 detected but SensorList::UpdateVisibility (0x160050) signature failed");
+            }
+            if (build_id == Rv4BuildId::V222_154245 && !rep245.ai_target_side_update_ok) {
+                return fail("Build 154245 detected but AiTargetSideUpdate (0x158FD30) signature failed");
+            }
             if (!ok222 && !(build_id == Rv4BuildId::V222_154245 && ok245core)) {
                 std::printf("[SKIP] Nenhuma tabela (154220/154245) casou com o exe instalado; bloco de assinaturas reais pulado (validar na RE-0, ver PLANEJAMENTO_MESTRE.md).\n");
             }
@@ -249,16 +612,53 @@ int main() {
             return fail("Bombardment burst shield did not engage instant 4x stride on 650-cloudlet spike");
         }
 
-        // v0.5.1 No-Gain Rollback test: simulate 6.5s of constant 25ms (40 FPS, SQF-bound) with zero frame-time improvement
-        ctrl.reset(cfg);
-        for (int i = 0; i < 260; ++i) {
-            ctrl.update_frame_budget(0.025f, 25.0f, cfg);
+        // v0.5.1 / v0.9.16 Visual No-Gain Rollback test:
+        // Simulate sustained 25ms (40 FPS, SQF-bound) with visual culling enabled so adaptive_obj_dist drops < 80%
+        // and stays 5s without gain -> visual rollback triggers while NEVER resetting entity simulation stride!
+        SharedConfigPod vis_cfg = cfg;
+        vis_cfg.visual_clear_floor_m = 400.0f;
+        vis_cfg.culling_max_dist_m = 1400.0f;
+        ctrl.reset(vis_cfg);
+        for (int i = 0; i < 480; ++i) {
+            ctrl.update_frame_budget(0.025f, 25.0f, vis_cfg);
         }
-        if (!ctrl.is_no_gain_rollback() || ctrl.active_sim_stride() != 1) {
-            return fail("No-Gain Rollback did not trigger when cutting yielded zero frame-time improvement");
+        if (!ctrl.is_no_gain_rollback() || ctrl.active_sim_stride() != 4) {
+            return fail("Visual No-Gain Rollback must trigger on aggressive visual cut while preserving sim stride=4");
         }
-        std::printf("[INFO] No-Gain Rollback verified: rolled back to stride=%ux, obj_dist=%.0fm\n",
+        std::printf("[INFO] Visual No-Gain Rollback verified: kept stride=%ux, restoring obj_dist=%.0fm\n",
                     static_cast<unsigned>(ctrl.active_sim_stride()), ctrl.adaptive_obj_dist_m());
+    }
+
+    // 3b. v0.9.16 Entity::SimulateStep (0x10F89D0) distance-based step-rate LOD contract
+    {
+        // Under target (60 FPS, 15ms): full rate (0.0f) at every distance
+        if (compute_entity_sim_min_step_sec(1500.0f * 1500.0f, 300.0f, 15.0f, 16.67f) != 0.0f) {
+            return fail("EntitySimStep LOD must stay 0.0f when frame time is under target");
+        }
+        // Within near_m (300m): always full rate (0.0f) even under heavy load (33ms)
+        if (compute_entity_sim_min_step_sec(299.0f * 299.0f, 300.0f, 33.0f, 16.67f) != 0.0f) {
+            return fail("EntitySimStep LOD must never throttle entities inside near combat radius");
+        }
+        // Moderate load (20ms vs 16.67ms): 20Hz (0.050s) @ 500m, 10Hz (0.100s) @ 900m, 6Hz (0.166s) @ 1500m
+        const float mod_mid = compute_entity_sim_min_step_sec(500.0f * 500.0f, 300.0f, 20.0f, 16.67f);
+        const float mod_far = compute_entity_sim_min_step_sec(900.0f * 900.0f, 300.0f, 20.0f, 16.67f);
+        const float mod_ext = compute_entity_sim_min_step_sec(1500.0f * 1500.0f, 300.0f, 20.0f, 16.67f);
+        if (std::fabs(mod_mid - 0.050f) > 1e-5f || std::fabs(mod_far - 0.100f) > 1e-5f ||
+            std::fabs(mod_ext - 0.166f) > 1e-5f) {
+            return fail("EntitySimStep LOD moderate-load step tiers mismatch");
+        }
+        // Heavy load (33ms vs 16.67ms): 15Hz (0.066s) @ 500m, 8Hz (0.125s) @ 900m, 4Hz (0.250s) @ 1500m
+        const float hvy_mid = compute_entity_sim_min_step_sec(500.0f * 500.0f, 300.0f, 33.0f, 16.67f);
+        const float hvy_far = compute_entity_sim_min_step_sec(900.0f * 900.0f, 300.0f, 33.0f, 16.67f);
+        const float hvy_ext = compute_entity_sim_min_step_sec(1500.0f * 1500.0f, 300.0f, 33.0f, 16.67f);
+        if (std::fabs(hvy_mid - 0.066f) > 1e-5f || std::fabs(hvy_far - 0.125f) > 1e-5f ||
+            std::fabs(hvy_ext - 0.250f) > 1e-5f) {
+            return fail("EntitySimStep LOD heavy-load step tiers mismatch");
+        }
+        // Invalid inputs fail safe to 0.0f
+        if (compute_entity_sim_min_step_sec(-1.0f, 300.0f, 33.0f, 16.67f) != 0.0f) {
+            return fail("EntitySimStep LOD must return 0.0f on negative dist_sq");
+        }
     }
 
     // 4. AbBenchmarkController: 15s Baseline OFF -> 15s Active ON automatic benchmark

@@ -377,13 +377,7 @@ void OverlayUI::render_imgui() {
                     cfg_local.pod.preset = static_cast<uint8_t>(PresetId::Custom);
                     changed = true;
                 }
-                bool usens_exp = cfg_local.pod.usens_transplant_enabled != 0;
-                if (ImGui::Checkbox("EXP-1 transplante sensores (automatico, pool proprio)", &usens_exp)) {
-                    cfg_local.pod.usens_transplant_enabled = usens_exp ? 1 : 0;
-                    cfg_local.pod.preset = static_cast<uint8_t>(PresetId::Custom);
-                    changed = true;
-                }
-                ImGui::TextDisabled("Experimental 154245: ligado por padrao; auto-desliga se um worker faultar. OFF = sequencial nativo.");
+                ImGui::TextDisabled("EXP-1 suspenso por instabilidade. Sensores na ordem do motor.");
                 if (ImGui::SliderFloat("Budget uSens (ms/f)", &cfg_local.pod.usens_budget_ms, 0.5f, 7.0f, "%.2f ms")) {
                     cfg_local.pod.preset = static_cast<uint8_t>(PresetId::Custom);
                     changed = true;

@@ -14,7 +14,9 @@ int main() {
     using namespace a3perf;
 
     WorkerPool pool;
-    pool.start(6);
+    pool.start(12);
+    WorkerPool serial;
+    CullingEngine reference;
 
     CullingEngine engine;
 
@@ -31,12 +33,14 @@ int main() {
                 h = 40.0f;
             }
             hm.set_sample(gx, gy, h);
+            reference.heightmap().set_sample(gx, gy, h);
         }
     }
 
     // 2. Build building AABB wall at x in [-15..15], y in [145..160], z in [10..32]
     std::vector<AABB> buildings;
     buildings.push_back({{-15.0f, 145.0f, 10.0f}, {15.0f, 160.0f, 32.0f}});
+    reference.occluders().rebuild(buildings);
     engine.occluders().rebuild(std::move(buildings));
 
     const CameraSnapshot cam{{0.0f, 0.0f, 12.0f}};
@@ -111,6 +115,14 @@ int main() {
     float best_ms = 999.0f;
     for (int iter = 0; iter < 10; ++iter) {
         const auto sr = engine.evaluate_parallel(pool, cam, stress_units, params);
+        const auto expected = reference.evaluate_parallel(serial, cam, stress_units, params);
+        if (sr.total_hidden != expected.total_hidden || sr.diffs.size() != expected.diffs.size() ||
+            (iter == 3 && expected.diffs.empty())) return fail("parallel visibility count mismatch");
+        for (size_t i = 0; i < sr.diffs.size(); ++i) {
+            if (sr.diffs[i].id != expected.diffs[i].id ||
+                sr.diffs[i].should_hide != expected.diffs[i].should_hide)
+                return fail("visibility command order mismatch");
+        }
         if (sr.worker_elapsed_ms < best_ms) best_ms = sr.worker_elapsed_ms;
     }
     std::printf("[INFO] 600-unit parallel occlusion best time: %.3f ms\n", best_ms);

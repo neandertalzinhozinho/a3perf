@@ -12,11 +12,14 @@ namespace a3perf {
 
 struct LauncherCallbacks {
     std::function<void(const A3PerfConfig&)> on_launch_multicore;
+    std::function<void(const A3PerfConfig&)> on_launch_dedicated_multicore;
     std::function<void(const A3PerfConfig&)> on_launch_single;
     std::function<void()> on_stop_session;
     std::function<bool()> is_session_running;
     std::function<std::string()> session_status_text;
     std::function<std::string(const A3PerfConfig&)> on_inject_running;
+    std::function<size_t(bool)> on_trim_hc_ram;
+    std::function<bool(const A3PerfConfig&, const std::string&)> on_launch_dedicated_ccx1;
 };
 
 class LauncherUI {
@@ -55,8 +58,17 @@ private:
     LauncherCallbacks callbacks_{};
     uint64_t last_cpu_sample_ms_ = 0;
     uint64_t last_auto_inject_ms_ = 0;
+    uint64_t last_auto_hc_ms_ = 0;
+    uint64_t hc_session_started_ms_ = 0;
+    uint64_t last_hc_trim_ms_ = 0;
+    uint32_t last_dedicated_req_id_ = 0;
+    uint32_t pending_dedicated_ready_id_ = 0;
+    uint64_t dedicated_launch_started_ms_ = 0;
     uint32_t detected_arma_pid_ = 0;
     bool auto_inject_enabled_ = true;
+    bool auto_hc_launched_for_srv_ = false;
+    bool user_stopped_hc_ = false;
+    bool was_session_running_ = false;
 };
 
 } // namespace a3perf

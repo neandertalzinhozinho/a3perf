@@ -244,6 +244,7 @@ Rv4SignatureReport verify_rv4_v222_image(const uint8_t* image_base, size_t image
         image_base, image_size, rv4_v222::kRvaEnfWorkShortLoop, kSigEnfWorkShortLoop, sizeof(kSigEnfWorkShortLoop));
     const bool jm_cnt = match_bytes(
         image_base, image_size, rv4_v222::kRvaGetWorkerCount, kSigGetWorkerCount, sizeof(kSigGetWorkerCount));
+    rep.get_worker_count_ok = jm_cnt;
     rep.jobmgr_unlock_ok = (jm_ctx && jm_spw && jm_loop && jm_cnt);
     rep.post_sim_entities_ok = match_bytes(
         image_base, image_size, rv4_v222::kRvaPostSimEntities, kSigPostSimEntities, sizeof(kSigPostSimEntities));
@@ -396,6 +397,65 @@ Rv4SignatureReport verify_rv4_v245_image(const uint8_t* image_base, size_t image
     };
     rep.entity_sim_step_ok = match_bytes(
         image_base, image_size, rv4_v245::kRvaEntitySimStep, kSigEntitySimStep245, sizeof(kSigEntitySimStep245));
+    static constexpr uint8_t kSigNetServerInit245[16] = {
+        0x48, 0x89, 0x54, 0x24, 0x10, 0x48, 0x89, 0x4C,
+        0x24, 0x08, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54
+    };
+    static constexpr uint8_t kSigNetAddrSetIpv4245[16] = {
+        0x33, 0xC0, 0xC7, 0x41, 0x08, 0x00, 0x00, 0xFF,
+        0xFF, 0x48, 0x89, 0x01, 0x8B, 0xC2, 0xC1, 0xE8
+    };
+    static constexpr uint8_t kSigNetServerAddHcIp245[16] = {
+        0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83,
+        0xEC, 0x20, 0x44, 0x8B, 0x41, 0x08, 0x48, 0x8B
+    };
+    static constexpr uint8_t kSigNetMgrCreateServer245[16] = {
+        0x48, 0x89, 0x5C, 0x24, 0x20, 0x4C, 0x89, 0x44,
+        0x24, 0x18, 0x48, 0x89, 0x54, 0x24, 0x10, 0x55
+    };
+    rep.net_hc_bridge_ok =
+        match_bytes(image_base, image_size, rv4_v245::kRvaNetServerInit, kSigNetServerInit245, sizeof(kSigNetServerInit245)) &&
+        match_bytes(image_base, image_size, rv4_v245::kRvaNetAddrSetIpv4, kSigNetAddrSetIpv4245, sizeof(kSigNetAddrSetIpv4245)) &&
+        match_bytes(image_base, image_size, rv4_v245::kRvaNetServerAddHcIp, kSigNetServerAddHcIp245, sizeof(kSigNetServerAddHcIp245)) &&
+        match_bytes(image_base, image_size, rv4_v245::kRvaNetMgrCreateServer, kSigNetMgrCreateServer245, sizeof(kSigNetMgrCreateServer245));
+
+    // v0.9.27 Fase 1 & 2: Visual PID propagation + Dual-Route Dedicated CCX1 (154245)
+    static constexpr uint8_t kSigPropagateObjVd245[16] = {
+        0x40, 0x53, 0x48, 0x83, 0xEC, 0x50, 0x0F, 0x29,
+        0x74, 0x24, 0x40, 0x48, 0x8B, 0xD9, 0x0F, 0x29
+    };
+    static constexpr uint8_t kSigPropagateShdVd245[16] = {
+        0x48, 0x8B, 0xC4, 0x0F, 0x57, 0xD2, 0xF3, 0x0F,
+        0x10, 0xD1, 0xC7, 0x40, 0x10, 0x00, 0x00, 0x80
+    };
+    static constexpr uint8_t kSigNetSelectMission245[16] = {
+        0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x6C,
+        0x24, 0x18, 0x56, 0x57, 0x41, 0x56, 0x48, 0x83
+    };
+    static constexpr uint8_t kSigNetDone245[16] = {
+        0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x80, 0xB9,
+        0xF8, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8B, 0xD9
+    };
+    static constexpr uint8_t kSigConnectCmdLine245[16] = {
+        0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C,
+        0x24, 0x10, 0x56, 0x57, 0x41, 0x56, 0x48, 0x81
+    };
+    static constexpr uint8_t kSigNetGetMissionHdr245[16] = {
+        0x48, 0x8B, 0x41, 0x50, 0x48, 0x85, 0xC0, 0x74,
+        0x05, 0x48, 0x83, 0xC0, 0x50, 0xC3, 0x48, 0x8B
+    };
+    rep.propagate_obj_vd_ok = match_bytes(
+        image_base, image_size, rv4_v245::kRvaPropagateObjVd, kSigPropagateObjVd245, sizeof(kSigPropagateObjVd245));
+    rep.propagate_shd_vd_ok = match_bytes(
+        image_base, image_size, rv4_v245::kRvaPropagateShdVd, kSigPropagateShdVd245, sizeof(kSigPropagateShdVd245));
+    rep.net_select_mission_ok = match_bytes(
+        image_base, image_size, rv4_v245::kRvaNetSelectMission, kSigNetSelectMission245, sizeof(kSigNetSelectMission245));
+    rep.net_done_ok = match_bytes(
+        image_base, image_size, rv4_v245::kRvaNetDone, kSigNetDone245, sizeof(kSigNetDone245));
+    rep.connect_cmdline_ok = match_bytes(
+        image_base, image_size, rv4_v245::kRvaConnectCmdLine, kSigConnectCmdLine245, sizeof(kSigConnectCmdLine245));
+    rep.net_get_mission_hdr_ok = match_bytes(
+        image_base, image_size, rv4_v245::kRvaNetGetMissionHdr, kSigNetGetMissionHdr245, sizeof(kSigNetGetMissionHdr245));
 
     // rel32 do call interno mudou na 154245: casar só os 13 bytes do prólogo.
     const bool usens_cb = match_bytes(
@@ -437,7 +497,9 @@ Rv4SignatureReport verify_rv4_v245_image(const uint8_t* image_base, size_t image
         image_base, image_size, rv4_v245::kRvaWorkerCtxInit, kSigWorkerCtxInit, sizeof(kSigWorkerCtxInit));
     const bool jm_spw = match_bytes(
         image_base, image_size, rv4_v245::kRvaWorkerThreadSpawn, kSigWorkerThreadSpawn245, sizeof(kSigWorkerThreadSpawn245));
-    (void)jm_ctx; (void)jm_spw; (void)jm_loop; (void)jm_cnt;
+    (void)jm_ctx; (void)jm_spw; (void)jm_loop;
+    // v0.9.26: read-only signature check for GetWorkerCount (0x0040B0C0); hook is NOT installed.
+    rep.get_worker_count_ok = jm_cnt;
     // RE-0c: ctx/spawn remapeados e verificados, MAS o gate segue FECHADO de propósito:
     // instalar o hook GetWorkerCount inflando p/ 23 chunks sem provar quem consome o valor
     // é o risco OOB já rejeitado no mestre §4. Abrir só após o RE-1 (consumidores).
@@ -464,12 +526,26 @@ Rv4SignatureReport verify_rv4_v245_image(const uint8_t* image_base, size_t image
 float compute_entity_sim_min_step_sec(float dist_sq,
                                       float near_m,
                                       float avg_frame_ms,
-                                      float target_ms) noexcept {
+                                      float target_ms,
+                                      bool in_frustum) noexcept {
     if (!std::isfinite(dist_sq) || dist_sq < 0.0f ||
         !std::isfinite(avg_frame_ms) || !std::isfinite(target_ms) || target_ms <= 1.0f) {
         return 0.0f;
     }
-    // Sem sobrecarga: mantem 100% da taxa nativa da engine em todas as distancias.
+    // v0.9.27 Fase 3: Frustum-Aware Entity Sim LOD (entidades fora do campo de visao da camera).
+    if (!in_frustum) {
+        if (dist_sq <= 40.0f * 40.0f) {
+            return 0.0f; // 60 Hz safety bubble (combate corpo-a-corpo / explosoes imediatas)
+        }
+        if (dist_sq <= 200.0f * 200.0f) {
+            return 1.0f / 30.0f; // 30 Hz (40..200m)
+        }
+        if (dist_sq <= 400.0f * 400.0f) {
+            return 1.0f / 15.0f; // 15 Hz (200..400m)
+        }
+        return 1.0f / 8.0f; // 8 Hz (> 400m)
+    }
+    // Sem sobrecarga: mantem 100% da taxa nativa da engine em todas as distancias no frustum.
     if (avg_frame_ms <= target_ms * 1.04f) {
         return 0.0f;
     }
@@ -486,6 +562,159 @@ float compute_entity_sim_min_step_sec(float dist_sq,
         return heavy_load ? 0.125f : 0.100f; // 8 Hz / 10 Hz
     }
     return heavy_load ? 0.250f : 0.166f; // 4 Hz / 6 Hz (> 1200 m)
+}
+
+VisualPidOutput compute_visual_pid(float avg_ms,
+                                   float target_ms,
+                                   float cur_obj_vd,
+                                   float cur_shd_vd,
+                                   float min_obj_vd,
+                                   float max_obj_vd,
+                                   float min_shd_vd,
+                                   float max_shd_vd) noexcept {
+    VisualPidOutput out{cur_obj_vd, cur_shd_vd, false};
+    if (!std::isfinite(avg_ms) || !std::isfinite(target_ms) ||
+        !std::isfinite(cur_obj_vd) || !std::isfinite(cur_shd_vd) ||
+        target_ms <= 1.0f || avg_ms <= 0.1f) {
+        return out;
+    }
+
+    const float safe_min_obj = std::clamp(min_obj_vd, 1100.0f, 2200.0f);
+    const float safe_max_obj = std::clamp(max_obj_vd, safe_min_obj, 2200.0f);
+    const float safe_min_shd = std::clamp(min_shd_vd, 75.0f, 150.0f);
+    const float safe_max_shd = std::clamp(max_shd_vd, safe_min_shd, 150.0f);
+
+    const float base_obj = std::clamp(cur_obj_vd, safe_min_obj, safe_max_obj);
+    const float base_shd = std::clamp(cur_shd_vd, safe_min_shd, safe_max_shd);
+    out.obj_vd_m = base_obj;
+    out.shd_vd_m = base_shd;
+
+    // Deadband: [target_ms - 0.8f .. target_ms + 0.5f]
+    if (avg_ms >= (target_ms - 0.8f) && avg_ms <= (target_ms + 0.5f)) {
+        return out;
+    }
+
+    float raw_obj_delta = 0.0f;
+    float raw_shd_delta = 0.0f;
+    if (avg_ms > target_ms + 0.5f) {
+        const float err_ms = avg_ms - target_ms;
+        raw_obj_delta = -std::clamp(err_ms * 35.0f, 25.0f, 150.0f);
+        raw_shd_delta = -std::clamp(err_ms * 8.0f, 10.0f, 25.0f);
+    } else {
+        const float headroom_ms = target_ms - avg_ms;
+        raw_obj_delta = std::clamp(headroom_ms * 20.0f, 25.0f, 75.0f);
+        raw_shd_delta = std::clamp(headroom_ms * 5.0f, 10.0f, 20.0f);
+    }
+
+    const float q_obj_delta = std::round(raw_obj_delta / 25.0f) * 25.0f;
+    const float q_shd_delta = std::round(raw_shd_delta / 10.0f) * 10.0f;
+
+    const float next_obj = std::clamp(base_obj + q_obj_delta, safe_min_obj, safe_max_obj);
+    const float next_shd = std::clamp(base_shd + q_shd_delta, safe_min_shd, safe_max_shd);
+
+    const bool obj_moved = (std::fabs(next_obj - base_obj) >= 25.0f);
+    const bool shd_moved = (std::fabs(next_shd - base_shd) >= 10.0f);
+    out.obj_vd_m = obj_moved ? next_obj : base_obj;
+    out.shd_vd_m = shd_moved ? next_shd : base_shd;
+    out.changed = obj_moved || shd_moved;
+    return out;
+}
+
+uint32_t compute_frustum_clip_mask(const float planes[24],
+                                   float x,
+                                   float y,
+                                   float z,
+                                   float radius) noexcept {
+    if (!planes || !std::isfinite(x) || !std::isfinite(y) ||
+        !std::isfinite(z) || !std::isfinite(radius)) {
+        return 0u;
+    }
+    for (int i = 0; i < 24; ++i) {
+        if (!std::isfinite(planes[i])) {
+            return 0u;
+        }
+    }
+    // Convencao exata 1:1 com sub_140FAF560 (0x0FAF560.c) e Camera::Adjust (0x0FAE450.c):
+    //   planes[ 0.. 3] = Camera+0x1E8 (a1[122..125]) -> Right  (bit 0x08)
+    //   planes[ 4.. 7] = Camera+0x1F8 (a1[126..129]) -> Left   (bit 0x04)
+    //   planes[ 8..11] = Camera+0x208 (a1[130..133]) -> Bottom (bit 0x20)
+    //   planes[12..15] = Camera+0x218 (a1[134..137]) -> Top    (bit 0x10)
+    //   planes[16..19] = Camera+0x228 (a1[138..141]) -> Near   (bit 0x01)
+    //   planes[20..23] = Camera+0x238 (a1[142..145]) -> Far    (bit 0x02)
+    // Normais apontam PARA DENTRO; esfera fora do plano iff (y*ny + x*nx + z*nz + d) <= -radius.
+    const float r = (radius > 0.0f) ? radius : 0.0f;
+    const float neg_r = -r;
+    const float v10 = (y * planes[1]  + x * planes[0]  + z * planes[2])  + planes[3];
+    const float v11 = (y * planes[5]  + x * planes[4]  + z * planes[6])  + planes[7];
+    const float v13 = (y * planes[9]  + x * planes[8]  + z * planes[10]) + planes[11];
+    const float v14 = (y * planes[13] + x * planes[12] + z * planes[14]) + planes[15];
+    const float v8  = (y * planes[17] + x * planes[16] + z * planes[18]) + planes[19];
+    const float v9  = (y * planes[21] + x * planes[20] + z * planes[22]) + planes[23];
+
+    uint32_t mask = 0u;
+    if (neg_r >= v8)  mask |= 0x01u;
+    if (neg_r >= v9)  mask |= 0x02u;
+    if (neg_r >= v11) mask |= 0x04u;
+    if (neg_r >= v10) mask |= 0x08u;
+    if (neg_r >= v14) mask |= 0x10u;
+    if (neg_r >= v13) mask |= 0x20u;
+    return mask;
+}
+
+bool is_sphere_outside_frustum(const float planes[24],
+                               float x,
+                               float y,
+                               float z,
+                               float radius) noexcept {
+    return compute_frustum_clip_mask(planes, x, y, z, radius) != 0u;
+}
+
+bool validate_frustum_planes(const float planes[24],
+                             const Vec3& cam_pos,
+                             const Vec3& cam_dir) noexcept {
+    if (!planes ||
+        !std::isfinite(cam_pos.x) || !std::isfinite(cam_pos.y) || !std::isfinite(cam_pos.z) ||
+        !std::isfinite(cam_dir.x) || !std::isfinite(cam_dir.y) || !std::isfinite(cam_dir.z)) {
+        return false;
+    }
+    const float dir_len_sq = cam_dir.x * cam_dir.x + cam_dir.y * cam_dir.y + cam_dir.z * cam_dir.z;
+    if (!std::isfinite(dir_len_sq) || dir_len_sq < 0.25f || dir_len_sq > 4.0f) {
+        return false;
+    }
+    for (int i = 0; i < 6; ++i) {
+        const float nx = planes[i * 4 + 0];
+        const float ny = planes[i * 4 + 1];
+        const float nz = planes[i * 4 + 2];
+        const float d  = planes[i * 4 + 3];
+        if (!std::isfinite(nx) || !std::isfinite(ny) || !std::isfinite(nz) || !std::isfinite(d)) {
+            return false;
+        }
+        const float len_sq = nx * nx + ny * ny + nz * nz;
+        if (!std::isfinite(len_sq) || len_sq < 0.25f || len_sq > 4.0f) {
+            return false;
+        }
+    }
+    // Ponto 25m a frente na linha optica deve estar DENTRO do frustum (cNear ~0.05..0.5m, cFar >= 100m);
+    // ponto 25m atras da camera deve estar FORA do frustum (rejeita planos zerados, invertidos ou de outra camera).
+    const float inv_dir_len = 1.0f / std::sqrt(dir_len_sq);
+    const float dx = cam_dir.x * inv_dir_len;
+    const float dy = cam_dir.y * inv_dir_len;
+    const float dz = cam_dir.z * inv_dir_len;
+    if (compute_frustum_clip_mask(planes,
+                                  cam_pos.x + dx * 25.0f,
+                                  cam_pos.y + dy * 25.0f,
+                                  cam_pos.z + dz * 25.0f,
+                                  0.0f) != 0u) {
+        return false;
+    }
+    if (compute_frustum_clip_mask(planes,
+                                  cam_pos.x - dx * 25.0f,
+                                  cam_pos.y - dy * 25.0f,
+                                  cam_pos.z - dz * 25.0f,
+                                  0.0f) == 0u) {
+        return false;
+    }
+    return true;
 }
 
 AdaptiveRv4Controller::AdaptiveRv4Controller() noexcept = default;
@@ -745,6 +974,105 @@ void AbBenchmarkController::compute_stats(
     std::sort(samples_ms.begin(), samples_ms.end());
     const size_t idx95 = std::min(samples_ms.size() - 1, (samples_ms.size() * 95) / 100);
     out_p95_ms = samples_ms[idx95];
+}
+
+bool classify_mission_for_dedicated(int32_t world_mode,
+                                    const char* campaign_dir,
+                                    const char* mission_template,
+                                    int32_t max_players) noexcept {
+    if (world_mode != 0 && world_mode != 1) {
+        return false; // 0 = MP/Netware, 1 = Intro (ativo no fundo do Lobby MP), 2 = SP estrito (rejeitar)
+    }
+    if (campaign_dir != nullptr && campaign_dir[0] != '\0') {
+        return false; // Campanha ativa -> fallback Host+HC
+    }
+    if (mission_template == nullptr || mission_template[0] == '\0') {
+        return false; // Template vazio
+    }
+    if (max_players == 1 || max_players < 0) {
+        return false; // Missao SP estrita (max_players==1); aceita 0 (header ainda nao parseado) ou > 1
+    }
+    char low[256]{};
+    size_t n = 0;
+    for (; n < sizeof(low) - 1 && mission_template[n] != '\0'; ++n) {
+        char c = mission_template[n];
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        low[n] = c;
+    }
+    low[n] = '\0';
+    if (std::strstr(low, "__cur_sp") != nullptr ||
+        std::strstr(low, "tempmissionsp") != nullptr) {
+        return false;
+    }
+    return true;
+}
+
+uint32_t compute_effective_jobmgr_workers(uint32_t orig_workers, bool ccx0_isolated) noexcept {
+    // v0.9.26 hotfix: P0 cap disabled — lying GetWorkerCount() (4 vs 11 real workers)
+    // causes shadow/terrain chunk flicker and higher uSens/JobWait. Always preserve orig_workers.
+    (void)ccx0_isolated;
+    return orig_workers;
+}
+
+float clamp_sqf_sched_budget_ms(float cfg_budget_ms, float avg_frame_ms) noexcept {
+    float cap_ms = std::clamp(cfg_budget_ms, 0.5f, 6.0f);
+    if (std::isfinite(avg_frame_ms)) {
+        if (avg_frame_ms > 20.0f) {
+            cap_ms = std::min(cap_ms, 1.2f);
+        } else if (avg_frame_ms > 16.5f) {
+            cap_ms = std::min(cap_ms, 1.5f);
+        }
+    }
+    return cap_ms;
+}
+
+uint8_t compute_eachframe_hc_decimation(const char* source_snippet,
+                                        uint32_t hc_groups_transferred) noexcept {
+    if (hc_groups_transferred == 0u || !source_snippet || source_snippet[0] == '\0') {
+        return 1u;
+    }
+    char low[128]{};
+    size_t n = 0;
+    for (; n < sizeof(low) - 1 && source_snippet[n] != '\0'; ++n) {
+        char c = source_snippet[n];
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        low[n] = c;
+    }
+    low[n] = '\0';
+    // Never decimate player movement or CBA core frame dispatcher
+    if (std::strstr(low, "emr_main_fnc_updatewalkablesurface") != nullptr ||
+        std::strstr(low, "cba_common_fnc_onframe") != nullptr) {
+        return 1u;
+    }
+    if (std::strstr(low, "babe_ai_em_fnc_noclipmain") != nullptr) {
+        return 4u;
+    }
+    return 1u;
+}
+
+bool is_jobwait_wrapper_rva_245(uintptr_t rva) noexcept {
+    return (rva >= 0x040A070u && rva <= 0x040A147u) ||
+           (rva >= 0x040BC20u && rva <= 0x040BDDBu);
+}
+
+uint32_t select_jobwait_unwound_rva_245(uint32_t direct_rva,
+                                        void* const* frames,
+                                        size_t frame_count,
+                                        uintptr_t exe_base,
+                                        size_t exe_size) noexcept {
+    if (!frames || frame_count == 0 || exe_base == 0 || exe_size == 0) {
+        return direct_rva;
+    }
+    for (size_t i = 0; i < frame_count; ++i) {
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(frames[i]);
+        if (addr > exe_base && (addr - exe_base) < exe_size) {
+            const uintptr_t rva = addr - exe_base;
+            if (!is_jobwait_wrapper_rva_245(rva)) {
+                return static_cast<uint32_t>(rva);
+            }
+        }
+    }
+    return direct_rva;
 }
 
 } // namespace a3perf

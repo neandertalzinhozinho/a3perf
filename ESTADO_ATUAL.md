@@ -1,5 +1,69 @@
 # Estado atual
 
+## Marco v0.9.28 (Correções Definitivas Fases 1–3 pós-teste real `a3perf_4452.log`, 15/12/2026) — Build candidata pronta para verificação
+
+- **Fase 1 (Visual PID real + 0 `[WRN]` no `CPUUnlock`):**
+  - `seh_tick_visual_pid` em [rv4_engine_hooks.cpp](src/dll/rv4_engine_hooks.cpp) agora lê os valores ativos reais em `*(float*)(exe_base + 0x258E4FC)` (`ObjectViewDistance`) e `*(float*)(exe_base + 0x258E508)` (`ShadowDistance`), com fallback para `GWorld+0x372C`/`+0x3730` se os globais forem `<= 0` (pois `GWorld+0x372C`/`+0x3730` ficam `0.0f` até um script escrever neles, provado em `0x13A4370.c:24`).
+  - Publica **sempre** `pid_obj_vd_m` e `pid_shd_vd_m` com os metros reais (inclusive dentro da deadband quando `pid.changed == false`), eliminando `PID(Obj=0m Shd=0m)` no `[Telemetry]`; quando `pid.changed == true`, grava `GWorld+0x372C`/`+0x3730` e propaga via `0x13A4370(gworld)` e `0x08CADC0(0x258E4F8, shd_vd)` sob SEH sem nunca tocar `TerrainViewDistance` (`+0x3724`/`0x258E4F8`).
+  - `try_unlock_gjobmanager_once` silencia o falso `[WRN][CPUUnlock]` quando `active_workers >= 4` (dimensionamento intencional `-cpuCount=5` pré-boot na CCX0), registrando `[INF][CPUUnlock] Pre-Boot CCX0 Ativo`.
+- **Fase 2 (DualRoute Classificador SP/MP + Sanitização de Template):**
+  - `classify_mission_for_dedicated` em [rv4_controller.cpp](src/common/src/rv4_controller.cpp) agora aceita `world_mode == 0 || world_mode == 1` (Menu Intro ativo no fundo do Lobby MP) e `max_players == 0 || max_players > 1` (`MissionHeader` ainda não parseado no momento de `SelectMission`), rejeitando `world_mode == 2` (SP estrito), `max_players == 1` (ou `< 0`), `campaign_dir` não-vazio, template vazio ou `__cur_sp`/`tempMissionSP`.
+  - `ProcessManager::sanitize_mission_template` em [process_manager.cpp](src/common/src/process_manager.cpp) limpa aspas, prefixo de caminho e sufixo `.pbo` (case-insensitive) antes de gravar `template = "..."` em `a3perf_server.cfg`, mantendo o fallback seguro para `Host+HC` em 12 s.
+- **Fase 3 (Frustum 6-Planos 1:1 com `0x0FAF560.c`/`0x0FAE450.c` + Autovalidação Runtime):**
+  - `compute_frustum_clip_mask` / `is_sphere_outside_frustum` em [rv4_controller.cpp](src/common/src/rv4_controller.cpp) replicam exatamente a ordem e os bits de `0x0FAF560.c` (`Camera+0x1E8..0x244` = Right `0x08`, Left `0x04`, Bottom `0x20`, Top `0x10`, Near `0x01`, Far `0x02`, normais para dentro, fora iff `dot(pos, n) + d <= -r`).
+  - `validate_frustum_planes` em `seh_read_camera_pos` valida em runtime as normais e testa `+25 m` à frente (dentro) e `-25 m` atrás (fora) contra `cam_pos (+0x2C)` e `cam_dir (+0x20)`, descartando planos zerados/invertidos/desalinhados em telas de menu/loading e preservando 60 Hz 100% para entidades visíveis `<= 300 m`.
+- **Invariantes mantidos:** zero hook/cap em `0x0040B0C0`, zero `EXP-1`, zero filtro no batch `0x13B1E90` (`uVSs`), instalação do Arma 3 intocada e jogo fechado.
+- **Build, pacote e validação offline:** Release limpa em `build_v0928` (`62/62` alvos, `-j 4`, `1m12s`), empacotada em `builds/v0.9.28/`:
+  - `a3perf_launcher.exe` SHA-256 `CA3ECB0D8808151C286D718280A01CC56FF4AFE4BAE366E1036683CBD9EBD1F9`
+  - `a3perf_x64.dll` e `@a3perf/intercept/a3perf_x64.dll` SHA-256 `258EB86F0B35B107EFA394A045BBB239FB6B34E0E1EA5A10DEBC9F7146E49BC9`
+  - `@a3perf/intercept_x64.dll` SHA-256 `4BA3E5E10AA2BDA3AE9BC27D8C48C973BA6BDDA290B8390D87792F03543ABF44`
+  - `@a3perf/mod.cpp` SHA-256 `B2A3A02D8C08E81712C4335B78E4B128C52E6DDF8DA306E54B2D621297F39022`
+- **Testes offline:** `powershell -ExecutionPolicy Bypass -File tools/smoke_offline.ps1 -BuildDir build_v0928` → **`10/10` CTests PASS** (`4,60 s`), 2 suítes PowerShell PASS, 0 falhas. Aguardando auditoria independente (`v0928-verifier`).
+
+## Marco v0.9.27 (Plano RE Embarcado Universal 60 FPS — Fases 1, 2 e 3, 14/12/2026) — Build anterior testada ingame (`a3perf_4452.log`)
+
+- **Fase 1 (Pre-Boot CCX0 + Visual PID Governor):** cliente iniciado com `-cpuCount=5` pré-boot no CCX0 (`0x3F`, T0–T5) sem alterar `GetWorkerCount (0x0040B0C0)` em runtime; `seh_tick_visual_pid` na Main Thread (`on_present_frame`, rate-limit >= 500 ms) ajusta dinamicamente apenas `ObjectViewDistance` (`GWorld+0x372C`, propagado via `0x13A4370`) e `ShadowDistance` (`GWorld+0x3730`, propagado via `0x08CADC0` em `0x258E4F8`), sem nunca tocar `TerrainViewDistance` (`+0x3724`) e desativando `DynSimRuntime::auto_vd_enabled` quando o Visual PID está ativo.
+- **Fase 2 (Ponte Dedicated Transparente SP/MP — Dual-Route `DedicatedCCX1`):** hook `NetworkManager::SelectMission (0x0E0B960)` captura `*a3+0x10`/`*a6+0x10` sob SEH antes da chamada original (ABI *callee-destroys*), classifica o cenário via `classify_mission_for_dedicated` (`GWorld+0x1BE8`, `GCampaignDir 0x2562E40`, `MissionHeader+0x20` via `0x0E09150`) e solicita `DedicatedCCX1` no CCX1 (ou fallback seguro `Host+HC`). Quando pronto, executa redirect `NetworkManager::Done (0x0E06910)` + `ConnectCmdLine (0x1679BA0)` com `NativeStaticRString` imortal (`"127.0.0.1"`, `ref_count=0x1000000`) e `null_pass=nullptr` (timeout 12 s → fallback `Host+HC`).
+- **Fase 3 (Frustum 6-Planos LOD em `Entity::SimulateStep`):** `seh_read_camera_pos` copia sob SEH os 6 planos do frustum da câmera (`Camera+0x1E8..0x244`, 24 floats validados com `std::isfinite`) em `on_present_frame`; `hooked_entity_sim_step (0x10F89D0)` avalia `is_sphere_outside_frustum(..., 8.0f)` por entidade com bolha de segurança `<= 40 m` em 60 Hz fora do frustum, preservando `0x13B1E90` (`uVSs`) e `EXP-1` intocados.
+- **Build, pacote e validação offline:** Release limpa em `build_v0927` (`62/62` alvos, `-j 4`), empacotada em `builds/v0.9.27/`:
+  - `a3perf_launcher.exe` SHA-256 `8F2E33C1FDF66B0570FCC2CC31A9A464DF28BCEFE5CE142BE0FD280051A80E3F`
+  - `a3perf_x64.dll` e `@a3perf/intercept/a3perf_x64.dll` SHA-256 `78A3FCE85D0C8C0AA4A39755820D87F6CCB10AF90827ECD2A60DA6F5CDFFE0E2`
+  - `@a3perf/intercept_x64.dll` SHA-256 `4BA3E5E10AA2BDA3AE9BC27D8C48C973BA6BDDA290B8390D87792F03543ABF44`
+  - `@a3perf/mod.cpp` SHA-256 `B2A3A02D8C08E81712C4335B78E4B128C52E6DDF8DA306E54B2D621297F39022`
+- **Testes offline:** `powershell -ExecutionPolicy Bypass -File tools/smoke_offline.ps1 -BuildDir build_v0927` → **`10/10` CTests PASS** (`5,92 s`), 2 suítes PowerShell PASS, 0 falhas. Jogo fechado; aguardando auditoria independente (`v0927-verifier`) e validação ingame autorizada pelo usuário.
+
+## Marco v0.9.26 (Hotfix Zero Flicker, 14/12/2026) — Build estável anterior
+
+- **Reversão cirúrgica do cap de workers em runtime:** removido o hook/cap de `GetWorkerCount (0x0040B0C0)` que causou flicker de sombras/terreno e piora de `uSens` na `v0.9.25`.
+- **Otimizações e diagnósticos mantidos:** P1 (clamp SQF `1,5 / 1,2 ms`), P2 (decimação `1/4` de `babe_ai_em_fnc_noclipmain`) e P3 (`+1 frame unwind` no `[JobWaitMap]`).
+- **Pacote e validação offline:** empacotada em `builds/v0.9.26/` (`a3perf_launcher.exe` SHA-256 `D3ABDB6962FA557D2508F5DFC8F51C3F70E4651B21655AC3C4D478E2DCE76E2A`, `a3perf_x64.dll` SHA-256 `548D3C1FA39B5FA5D6C7633FBC0DB36E35DF9F3FB87CFC66D06343C89DFF1AAE`). Aprovados **`10/10` CTests** + `smoke_offline.ps1` **PASS**.
+- **Próxima etapa vigente:** **Plano RE Embarcado Universal 60 FPS (Fases 1, 2 e 3)**, detalhado em [PLANEJAMENTO_MESTRE.md](./PLANEJAMENTO_MESTRE.md).
+
+## Resumo consolidado `v0.9.22` → `v0.9.25` (14/12/2026)
+
+- **`v0.9.22`:** expansão de `NativeStaticRString::text[1024]` (zero erros SQF no RPT), UI limpa com foco em Performance Total (removidos Perfis, Benchmark, Motor RV4 e lista manual de mods), `smoke_offline.ps1` + `10/10` CTests PASS.
+- **`v0.9.23`:** fix urgente de RAM dos Headless Clients (`1 HC` padrão + RAM Guard `<= 28 GiB`, remoção de `-hugePages`/`-enableHT`, flags `-maxMem=2048 -maxVRAM=128 -exThreads=1 -cpuCount=2 -noLogs -limitFPS=50`, trim de Working Set inicial e sob pressão).
+- **`v0.9.24`:** validação real na linha de frente com **84–86 grupos de IA** (`41,5–57,1 FPS`, `p95 = 19,8–29,8 ms`, RAM do HC caiu **`-89,6%`** de `7.728 MB → 804–1.145 MB`, uso global de RAM do PC caiu de `99% → 74–84%`; `PresentWait = 0,27 ms` descartou gargalo de GPU; Anti-Ping-Pong `a3p_hc_t < 3`, `[JobWaitMap]` Top-3 RVAs, log limpo + `[Paused/NoFrames]` + `[SessionSummary]`, `0 [ERR]/[WRN]`).
+- **`v0.9.25`:** `+1 frame unwind` revelou os RVAs reais por trás de `JobWait`: `0x13E4037` (`1,2–1,4 ms`), `0x1525135` (`1,0–1,1 ms`) e `0x13E3BE5` (`0,5–0,6 ms`); provou empiricamente que capar `0x0040B0C0` em runtime causa flicker de sombras/terreno (revertido na `v0.9.26`).
+
+## Marco v0.9.21 compilado e validado offline em 14/12/2026 — Multi-Core HC Automático + Transferência Nativa C++ (`NativeHC`) + UI Tática Militar Preto/Amarelo
+
+Evolução completa e validada ao vivo (`v0.9.18` → `v0.9.20` em missão real com 47 mods *ImpasseTW / Atlas War Simulator* em Altis: **`24.8 FPS → 40.9 FPS (+65%)`**, `SCAI` `-98%` de `2.69 ms → 0.06 ms`, `cba_common_fnc_onFrame` `-84%` de `4.05 ms → 0.62 ms`, `0` crashes/`[ERR]`/`[WRN]`):
+- **Automação Total Multi-Core HC:** Auto-Unlock do `NetworkServer` em `on_present_frame` (`127.0.0.1` em `+0x9D0`, `kickDuplicate=0`), auto-spawn silencioso dos HCs no CCX1 (`T6–T11`) pelo Launcher assim que `NetServer` fica ativo (Host LAN ou `Ponte SP -> HC`), auto-cleanup ao fechar o jogo, e isolamento automático do Host no **CCX0 (`0x3F`, T0–T5)** em [plugin_entry.cpp](src/dll/plugin_entry.cpp).
+- **Transferência Nativa de IAs sem Intercept (`NativeHC`):** executa `setGroupOwner` nativamente via `EventHandlerItem::Evaluate (0x04D5560)` em [rv4_engine_hooks.cpp](src/dll/rv4_engine_hooks.cpp) (funciona inclusive abrindo o jogo pela Steam). Na `v0.9.21`, corrigido o offset exato de `GameDataScalar` (`+0x18` = `24` bytes, provado em `0x0324AB0.c`), `{local _x}` e `param [9, []]` no fallback `getUserInfo`, retornando contagem empacotada `(_n * 10000) + _remote` para exibir na UI o número exato de HCs conectados reais e grupos de IA rodando nos HCs (sem contar slots vazios do `mission.sqm`).
+- **Interface Militar Refinada (aprovada pelo usuário):** [tactical_ui.hpp](src/common/include/a3perf/tactical_ui.hpp) compartilhado entre Launcher ([launcher_ui.cpp](src/launcher/launcher_ui.cpp)) e Overlay `[F9]` ([overlay_ui.cpp](src/dll/overlay_ui.cpp)) — tema preto fosco + amarelo tático (`#E5B324`), botões animados, fade-in entre abas, barras gradiente de performance/CPU, status pills e remoção da lista manual de mods da UI (sincronização transparente em segundo plano).
+
+Build Release limpa em `build_v0921` (`62/62` alvos) empacotada em `builds/v0.9.21/` (`a3perf_x64.dll` SHA-256 `6FEE38A37445AD7C67756890187D55661606BB8C261BC93FF12CB2172108B4B0`). Validados offline: `smoke_offline.ps1` e **10/10 CTests** (`3.55s`).
+
+## Marco v0.9.18 compilado e validado offline em 14/12/2026 — Ponte HC Universal (`NetworkServer::Init 0x0F164D0` + `CreateServer 0x0E03580` loopback) + Multi-Core `Srv+HCs`
+
+Extração paralela completa do subsistema de rede/HC/missão (10 workers IDA 9.3, `342/342` funções descompiladas, `0` falhas, `148` funções únicas acessando `GNetworkManager 0x02506E38`) validou os contratos binários implementados na **`v0.9.18`**:
+- **Ponte HC Universal no `NetworkServer::Init` (`0x0F164D0`):** injeta `127.0.0.1` (`0x7F000001`) em `NetworkServer + 0x9D0` (`headlessClients[]`) via `0x03AFCF0` + `0x0ED46F0` e zera `kickDuplicate` (`NetworkServer + 0x785 = 0`), eliminando o bloqueio de `server.cfg` e o kick `"Same Steam user already in game."` no Host LAN.
+- **Gatilho opt-in `Ponte LAN Loopback (SP->HC)`:** chama `NetworkManager::CreateServer` (`0x0E03580`) na Main Thread com `loopback = 1, port = 2302, isDedicated = 0` (acionável no menu principal antes do load da missão), criando `NetworkServer` (`7136 B`) + socket UDP + `NetworkClient` local (`3808 B`).
+- **Orquestrador Multi-Core (`v0.9.17`/`v0.9.18`):** botão `Multi-Core (Srv+HCs)` no Launcher (`LocalServer CCX1 T6–T7` + `HC1/HC2 CCX1 T8–T11` + `Cliente CCX0 T0–T5`), `intercept_x64.dll` incluído em `@a3perf/`, e isolamento de afinidade CCX1 preservado em `arma3server_x64.exe`.
+
+Build Release limpa em `build_v0918` (`62/62` alvos) empacotada em `builds/v0.9.18/` (`a3perf_x64.dll` SHA-256 `F82BBE7694A2B230DE6627082443C77742846101C83B29AEE8062872B4ACEB8C`, `a3perf_launcher.exe` SHA-256 `13F3F004029C23F4784AFD4C39D037AE6997CAE0543BF04C7F8E750639D4A587`, `intercept_x64.dll` SHA-256 `4BA3E5E10AA2BDA3AE9BC27D8C48C973BA6BDDA290B8390D87792F03543ABF44`). Validados offline: `smoke_offline.ps1`, 2 suítes PowerShell e **9/9 CTests** (incluindo verificação das 4 assinaturas reais de `net_hc_bridge_ok` contra `Arma3_x64.exe 154245`). Jogo fechado; pronta para teste ingame pelo usuário.
+
 ## Marco v0.9.16 compilado e validado offline em 14/12/2026 — LOD nativo de `Entity::SimulateStep`, `EachFrame` nativo na 154245 e mapa de `JobWait`
 
 Extração paralela completa (10 workers IDA Pro 9.3 + Hex-Rays sobre `scratch/re245/arma3_154245.i64`, `2.397` funções descompiladas, `4.111` classes RTTI, `47` callers de `JobManager::Wait`) + diagnóstico do teste real com 47 mods (`a3perf_18668.log`, `0` crashes/`ERR`/`WRN`, `uSens 1,41–3,20 ms`) embasaram as seguintes entregas na **`v0.9.16`**:

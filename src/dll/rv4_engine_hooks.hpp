@@ -63,6 +63,22 @@ struct Rv4HooksTelemetry {
     float bench_off_p95_ms = 0.0f;
     float bench_on_avg_fps = 0.0f;
     float bench_on_p95_ms = 0.0f;
+
+    // v0.9.19: Universal Multi-Core HC Bridge + Native C++ Transfer + EntSimLOD
+    bool net_server_active = false;
+    bool net_hc_bridge_unlocked = false;
+    uint8_t hc_connected_count = 0;
+    uint32_t hc_groups_transferred = 0;
+    float ent_sim_lod_skip_pct = 0.0f;
+
+    // v0.9.27: Visual PID Governor + Dual-Route Dedicated CCX1 + Frustum Sim LOD
+    float pid_obj_vd_m = 0.0f;
+    float pid_shd_vd_m = 0.0f;
+    uint32_t frustum_culled_pct = 0;
+    uint8_t dual_route_mode = 0;         // 0=None, 1=Host+HC, 2=DedicatedCCX1+PureClient
+    uint8_t dedicated_req_state = 0;     // 0=Idle, 1=Requested, 2=Ready, 3=FallbackSP
+    uint32_t dedicated_req_id = 0;
+    char dedicated_mission_template[128]{};
 };
 
 class Rv4EngineHooks {
@@ -78,6 +94,10 @@ public:
 
     // Updates live config snapshot (lock-free seqlock/atomic copy for render & sim hooks).
     void set_config(const SharedConfigPod& cfg) noexcept;
+
+    // v0.9.25 P0: Notifies RV4 hooks when Host is isolated to CCX0 (0x3F) so GJobManager caps to 4 workers.
+    void set_ccx0_isolated(bool active) noexcept;
+    bool is_ccx0_isolated() const noexcept;
 
     // Called once per DX11 Present on the authoritative RV4 Main Thread.
     void on_present_frame(float last_frame_ms, float avg_frame_ms, uint32_t main_tid) noexcept;

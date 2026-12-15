@@ -138,6 +138,22 @@ constexpr uint32_t kRvaAiTargetSideUpdate = 0x0158FD30u; // void(void* owner, vo
 // --- v0.9.16: Entity::SimulateStep LOD nativo + EachFrame nil_vtbl comprovados no Hex-Rays 154245 ---
 constexpr uint32_t kRvaEntitySimStep      = 0x010F89D0u; // void(void* ent, float dt, uint32_t tier)
 constexpr uint32_t kRvaGameValueNilVtbl   = 0x01DA7868u; // off_141DA7868 (em 0x138C340 TriggerMissionEH)
+// --- v0.9.18: Ponte HC Universal (NetworkServer::Init + CreateServer loopback 127.0.0.1 comprovados na 154245) ---
+constexpr uint32_t kRvaGNetworkManager    = 0x02506E38u; // qword_142506E38 (+0x50=NetworkServer*, +0x58=NetworkClient*)
+constexpr uint32_t kRvaNetServerInit      = 0x00F164D0u; // char(NetworkServer*, RString** cfg)
+constexpr uint32_t kRvaNetAddrSetIpv4     = 0x003AFCF0u; // void(void* addr16, uint32_t ipv4_host)
+constexpr uint32_t kRvaNetServerAddHcIp   = 0x00ED46F0u; // void(void* hc_array, const void* addr16)
+constexpr uint32_t kRvaNetMgrCreateServer = 0x00E03580u; // char(GNetworkManager*, name**, pass**, maxPlayers, loopback, port, isDedi, cfg**, flags)
+// --- v0.9.27 Fase 1: Visual PID Governor (ObjectViewDistance & ShadowDistance) ---
+constexpr uint32_t kRvaPropagateObjVd     = 0x013A4370u; // void(void* gworld) -> recomputa 0x258E4FC de GWorld+0x372C
+constexpr uint32_t kRvaPropagateShdVd     = 0x008CADC0u; // void(void* vis_struct_258E4F8, float shd_vd)
+constexpr uint32_t kRvaVisStructGlobal    = 0x0258E4F8u; // struct global de visibilidade (+0x04 ObjVD, +0x10 ShdVD)
+// --- v0.9.27 Fase 2: Dual-Route Dedicated CCX1 (SelectMission / Done / ConnectCmdLine / GetMissionHeader) ---
+constexpr uint32_t kRvaNetSelectMission   = 0x00E0B960u; // NetworkManager::SelectMission
+constexpr uint32_t kRvaNetDone            = 0x00E06910u; // NetworkManager::Done
+constexpr uint32_t kRvaConnectCmdLine     = 0x01679BA0u; // ConnectCmdLine(RString* ip, uint32_t port, RString* pass)
+constexpr uint32_t kRvaNetGetMissionHdr   = 0x00E09150u; // NetworkManager::GetMissionHeader
+constexpr uint32_t kRvaGCampaignDir       = 0x02562E40u; // GCampaignDir (RString)
 } // namespace rv4_v245
 
 enum class Rv4BuildId : uint32_t {
@@ -165,6 +181,7 @@ struct Rv4SignatureReport {
     bool usens_bridge_ok = false;
     bool usens_transplant_ok = false; // EXP-1: API completa de submit (154245)
     bool jobmgr_unlock_ok = false;
+    bool get_worker_count_ok = false; // v0.9.26: read-only signature check (hook disabled to prevent shadow/terrain flicker)
     bool post_sim_entities_ok = false;
     bool job_vis_par_ok = false; // v0.9.7: jobVisPar submit + item (154245)
     bool sim_substep_ok = false; // v0.9.8: movss +/-0.025f em 13E5AF0 (154245)
@@ -173,6 +190,13 @@ struct Rv4SignatureReport {
     bool sensor_vis_query_ok = false; // v0.9.14 fix: 0x160050 SensorList::UpdateVisibility (154245)
     bool ai_target_side_update_ok = false; // v0.9.14 fix2: 0x158FD30 AICenter/AIGroup TargetSide update (154245)
     bool entity_sim_step_ok = false; // v0.9.16: 0x10F89D0 Entity::SimulateStep LOD nativo (154245)
+    bool net_hc_bridge_ok = false; // v0.9.18: NetworkServer::Init + CreateServer + AddHcIp (154245)
+    bool propagate_obj_vd_ok = false;   // v0.9.27 Fase 1: 0x13A4370 (154245)
+    bool propagate_shd_vd_ok = false;   // v0.9.27 Fase 1: 0x08CADC0 (154245)
+    bool net_select_mission_ok = false; // v0.9.27 Fase 2: 0x0E0B960 (154245)
+    bool net_done_ok = false;           // v0.9.27 Fase 2: 0x0E06910 (154245)
+    bool connect_cmdline_ok = false;    // v0.9.27 Fase 2: 0x1679BA0 (154245)
+    bool net_get_mission_hdr_ok = false;// v0.9.27 Fase 2: 0x0E09150 (154245)
     uint32_t resolved_gworld_rva = 0;
 };
 
@@ -186,13 +210,86 @@ Rv4BuildId detect_rv4_build(const uint8_t* image_base, size_t image_size) noexce
 // Campos não resolvidos (csim/eh/parsim/jobwait/scenedraw/qpc/ctxinit/spawn) permanecem false de propósito.
 Rv4SignatureReport verify_rv4_v245_image(const uint8_t* image_base, size_t image_size) noexcept;
 
-// v0.9.16: Calcula o intervalo minimo (segundos) entre steps de Entity::SimulateStep (0x10F89D0)
-// por distancia da camera, preservando raio proximo (<= near_m) em 60 Hz (0.0f) e usando o
-// acumulador nativo da engine (ent+452) para simular entidades distantes sem quebra de fisica.
+// v0.9.16 / v0.9.27: Calcula o intervalo minimo (segundos) entre steps de Entity::SimulateStep (0x10F89D0)
+// por distancia da camera e visibilidade de frustum, preservando raio proximo (<= near_m in-frustum ou
+// <= 40m fora do frustum) em 60 Hz (0.0f) e usando o acumulador nativo da engine (ent+452).
 float compute_entity_sim_min_step_sec(float dist_sq,
                                       float near_m,
                                       float avg_frame_ms,
-                                      float target_ms) noexcept;
+                                      float target_ms,
+                                      bool in_frustum = true) noexcept;
+
+// v0.9.27 Fase 1: Visual PID Governor (ObjectViewDistance / ShadowDistance alvo 16.0ms; NUNCA altera TerrainVD).
+struct VisualPidOutput {
+    float obj_vd_m = 0.0f;
+    float shd_vd_m = 0.0f;
+    bool changed = false;
+};
+
+VisualPidOutput compute_visual_pid(float avg_ms,
+                                   float target_ms,
+                                   float cur_obj_vd,
+                                   float cur_shd_vd,
+                                   float min_obj_vd = 1100.0f,
+                                   float max_obj_vd = 2200.0f,
+                                   float min_shd_vd = 75.0f,
+                                   float max_shd_vd = 150.0f) noexcept;
+
+// v0.9.28 Fase 3: Teste puro de esfera contra os 6 planos do frustum da camera
+// seguindo 100% a convencao provada em Arma3_x64.exe 154245 (0x0FAE450.c -> 0x0FAF560.c):
+//   Camera+0x1E8 (planes[ 0.. 3], a1[122..125]): Right  (bit 0x08)
+//   Camera+0x1F8 (planes[ 4.. 7], a1[126..129]): Left   (bit 0x04)
+//   Camera+0x208 (planes[ 8..11], a1[130..133]): Bottom (bit 0x20)
+//   Camera+0x218 (planes[12..15], a1[134..137]): Top    (bit 0x10)
+//   Camera+0x228 (planes[16..19], a1[138..141]): Near   (bit 0x01)
+//   Camera+0x238 (planes[20..23], a1[142..145]): Far    (bit 0x02)
+// Normais apontam PARA DENTRO; esfera fora do plano iff (dot(pos, n) + d) <= -radius.
+uint32_t compute_frustum_clip_mask(const float planes[24],
+                                   float x,
+                                   float y,
+                                   float z,
+                                   float radius) noexcept;
+
+bool is_sphere_outside_frustum(const float planes[24],
+                               float x,
+                               float y,
+                               float z,
+                               float radius) noexcept;
+
+// Valida em runtime que os 6 planos copiados de Camera+0x1E8..0x244 sao normais validas
+// alinhadas com cam_pos (+0x2C) e cam_dir (+0x20) (ponto +25m a frente dentro, -25m atras fora).
+bool validate_frustum_planes(const float planes[24],
+                             const Vec3& cam_pos,
+                             const Vec3& cam_dir) noexcept;
+
+// v0.9.28 Fase 2: Classificador puro SP/MP para decidir rota DedicatedCCX1 vs fallback Host+HC.
+// Aceita world_mode == 0 (MP) ou 1 (Intro/Menu ativo no fundo do Lobby MP) e max_players == 0 (header
+// ainda nao parseado) ou > 1. Rejeita apenas world_mode == 2 (SP estrito), max_players == 1 (ou < 0),
+// campaign_dir nao-vazio, mission_template vazio ou contendo __cur_sp / tempMissionSP.
+bool classify_mission_for_dedicated(int32_t world_mode,
+                                    const char* campaign_dir,
+                                    const char* mission_template,
+                                    int32_t max_players) noexcept;
+
+// v0.9.26 hotfix: P0 GetWorkerCount cap disabled — always preserves native orig_workers
+// so shadow/terrain parallel chunks never mismatch GJobManager's real worker pool.
+uint32_t compute_effective_jobmgr_workers(uint32_t orig_workers, bool ccx0_isolated) noexcept;
+
+// v0.9.25 P1: Adaptive SQF Scheduled budget ceiling (>20.0ms -> 1.2ms, >16.5ms -> 1.5ms).
+float clamp_sqf_sched_budget_ms(float cfg_budget_ms, float avg_frame_ms) noexcept;
+
+// v0.9.25 P2: Selective EachFrame decimation (1/4) for orphan babe_ai_em_fnc_noclipmain when AI runs on HC.
+// Never decimates emr_main_fnc_updateWalkableSurface or cba_common_fnc_onFrame.
+uint8_t compute_eachframe_hc_decimation(const char* source_snippet,
+                                        uint32_t hc_groups_transferred) noexcept;
+
+// v0.9.25 P3: Wrapper RVA ranges for GJobManager::Wait (154245) and +1 frame unwind selector.
+bool is_jobwait_wrapper_rva_245(uintptr_t rva) noexcept;
+uint32_t select_jobwait_unwound_rva_245(uint32_t direct_rva,
+                                        void* const* frames,
+                                        size_t frame_count,
+                                        uintptr_t exe_base,
+                                        size_t exe_size) noexcept;
 
 // Smooth, slew-rate-limited adaptive visual culling & entity update LOD controller targeting 60 FPS.
 class AdaptiveRv4Controller {

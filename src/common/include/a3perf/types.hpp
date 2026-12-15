@@ -172,6 +172,29 @@ struct FrameTelemetry {
     float bench_off_p95_ms = 0.0f;
     float bench_on_avg_fps = 0.0f;
     float bench_on_p95_ms = 0.0f;
+
+    // v0.9.19: Universal Multi-Core HC Bridge + Native C++ Transfer + EntSimLOD live telemetry
+    uint8_t net_server_active = 0;       // 1 = *(GNetworkManager+0x50) != null (Host LAN / Loopback active)
+    uint8_t net_hc_bridge_unlocked = 0;  // 1 = 127.0.0.1 injected in +0x9D0 & kickDuplicate=0
+    uint8_t hc_connected_count = 0;      // Live count of Headless Clients (flags & 0x08) in NetworkServer+0x2E0
+    uint8_t ccx_host_isolated = 0;       // 1 = Host isolated to CCX0 (0x03F) while HCs run on CCX1 (0xFC0)
+    uint32_t hc_groups_transferred = 0;  // Cumulative AI groups transferred to HCs via native C++ SQF bridge
+    float ent_sim_lod_skip_pct = 0.0f;   // Entity::SimulateStep (+0x10F89D0) skip % (0..100)
+
+    // v0.9.24: PresentWait breakdown + Process/System RAM telemetry
+    float present_wait_ms = 0.0f;        // EMA time spent inside IDXGISwapChain::Present
+    uint32_t host_ws_mb = 0;             // Current process Working Set (MB)
+    uint32_t sys_ram_avail_mb = 0;       // System available physical RAM (MB)
+
+    // v0.9.27: Visual PID Governor + Dual-Route Dedicated CCX1 + Frustum Sim LOD
+    float pid_obj_vd_m = 0.0f;
+    float pid_shd_vd_m = 0.0f;
+    uint32_t frustum_culled_pct = 0;
+    uint8_t dual_route_mode = 0;         // 0=None, 1=Host+HC, 2=DedicatedCCX1+PureClient
+    uint8_t dedicated_req_state = 0;     // 0=Idle, 1=Requested, 2=Ready, 3=FallbackSP
+    uint8_t pad_v27[2]{};
+    uint32_t dedicated_req_id = 0;
+    char dedicated_mission_template[128]{};
 };
 
 inline const char* role_to_string(ProcessRole r) noexcept {

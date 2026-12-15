@@ -2,9 +2,8 @@
 #include "rv4_engine_hooks.hpp"
 
 #include "a3perf/logger.hpp"
+#include "a3perf/tactical_ui.hpp"
 #include "a3perf/version.hpp"
-
-#include <cstdio>
 
 #include <imgui.h>
 
@@ -14,17 +13,10 @@
 namespace a3perf {
 
 namespace {
-constexpr ImVec4 kGreenBright = ImVec4(0.10f, 0.90f, 0.44f, 1.00f);
-constexpr ImVec4 kGreenMid    = ImVec4(0.08f, 0.64f, 0.31f, 1.00f);
-constexpr ImVec4 kGreenSoft   = ImVec4(0.35f, 0.88f, 0.56f, 1.00f);
-constexpr ImVec4 kAmber       = ImVec4(0.95f, 0.74f, 0.18f, 1.00f);
-constexpr ImVec4 kRed         = ImVec4(0.95f, 0.28f, 0.26f, 1.00f);
-constexpr ImVec4 kMuted       = ImVec4(0.54f, 0.64f, 0.58f, 1.00f);
-
-ImVec4 usage_color(float pct) noexcept {
-    if (pct >= 90.0f) return kRed;
-    if (pct >= 75.0f) return kAmber;
-    return kGreenBright;
+int usage_severity(float pct) noexcept {
+    if (pct >= 88.0f) return 2;
+    if (pct >= 72.0f) return 1;
+    return 0;
 }
 } // namespace
 
@@ -73,45 +65,7 @@ void OverlayUI::apply_preset_and_sync(PresetId preset) {
 }
 
 void OverlayUI::apply_tactical_style() {
-    ImGuiStyle& style = ImGui::GetStyle();
-    style.WindowRounding = 8.0f;
-    style.ChildRounding = 6.0f;
-    style.FrameRounding = 5.0f;
-    style.GrabRounding = 5.0f;
-    style.TabRounding = 5.0f;
-    style.WindowBorderSize = 1.0f;
-    style.ChildBorderSize = 1.0f;
-    style.WindowPadding = ImVec2(12.0f, 10.0f);
-    style.FramePadding = ImVec2(8.0f, 4.0f);
-    style.ItemSpacing = ImVec2(8.0f, 6.0f);
-
-    ImVec4* c = style.Colors;
-    c[ImGuiCol_Text]                = ImVec4(0.92f, 0.96f, 0.93f, 1.00f);
-    c[ImGuiCol_TextDisabled]        = kMuted;
-    c[ImGuiCol_WindowBg]            = ImVec4(0.04f, 0.05f, 0.05f, 0.96f);
-    c[ImGuiCol_ChildBg]             = ImVec4(0.07f, 0.09f, 0.09f, 0.95f);
-    c[ImGuiCol_PopupBg]             = ImVec4(0.05f, 0.07f, 0.07f, 0.98f);
-    c[ImGuiCol_Border]              = ImVec4(0.10f, 0.34f, 0.20f, 0.70f);
-    c[ImGuiCol_Separator]           = ImVec4(0.10f, 0.30f, 0.18f, 0.65f);
-    c[ImGuiCol_TitleBg]             = ImVec4(0.03f, 0.04f, 0.04f, 1.00f);
-    c[ImGuiCol_TitleBgActive]       = ImVec4(0.05f, 0.12f, 0.08f, 1.00f);
-    c[ImGuiCol_FrameBg]             = ImVec4(0.09f, 0.12f, 0.11f, 1.00f);
-    c[ImGuiCol_FrameBgHovered]      = ImVec4(0.12f, 0.20f, 0.15f, 1.00f);
-    c[ImGuiCol_FrameBgActive]       = ImVec4(0.12f, 0.28f, 0.18f, 1.00f);
-    c[ImGuiCol_Button]              = ImVec4(0.09f, 0.14f, 0.11f, 1.00f);
-    c[ImGuiCol_ButtonHovered]       = ImVec4(0.10f, 0.56f, 0.28f, 0.95f);
-    c[ImGuiCol_ButtonActive]        = kGreenBright;
-    c[ImGuiCol_Header]              = ImVec4(0.09f, 0.22f, 0.14f, 1.00f);
-    c[ImGuiCol_HeaderHovered]       = ImVec4(0.10f, 0.52f, 0.26f, 0.90f);
-    c[ImGuiCol_HeaderActive]        = kGreenMid;
-    c[ImGuiCol_CheckMark]           = kGreenBright;
-    c[ImGuiCol_SliderGrab]          = kGreenMid;
-    c[ImGuiCol_SliderGrabActive]    = kGreenBright;
-    c[ImGuiCol_PlotHistogram]       = kGreenMid;
-    c[ImGuiCol_Tab]                 = ImVec4(0.07f, 0.10f, 0.09f, 1.00f);
-    c[ImGuiCol_TabHovered]          = ImVec4(0.10f, 0.50f, 0.26f, 0.95f);
-    c[ImGuiCol_TabSelected]         = kGreenMid;
-    c[ImGuiCol_TabSelectedOverline] = kGreenBright;
+    ui::apply_military_amber_style(true);
 }
 
 void OverlayUI::render_imgui() {
@@ -120,13 +74,13 @@ void OverlayUI::render_imgui() {
                                 rv4_live.bench_phase == BenchmarkPhase::ActiveOn);
     if (bench_running && !is_visible()) {
         ImGui::SetNextWindowPos(ImVec2(16.0f, 16.0f), ImGuiCond_Always);
-        ImGui::SetNextWindowBgAlpha(0.88f);
+        ImGui::SetNextWindowBgAlpha(0.92f);
         constexpr ImGuiWindowFlags hud_flags =
             ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
             ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoMove;
         if (ImGui::Begin("##A3PerfBenchHud", nullptr, hud_flags)) {
             const bool is_off = (rv4_live.bench_phase == BenchmarkPhase::BaselineOff);
-            ImGui::TextColored(is_off ? kAmber : kGreenBright,
+            ImGui::TextColored(is_off ? ui::kWarnOrange : ui::kAmberBright,
                 "A3PERF BENCHMARK A/B  |  %s  (%.1fs)",
                 is_off ? "1/2 STOCK OFF" : "2/2 A3PERF ON",
                 rv4_live.bench_phase_remaining_s);
@@ -138,19 +92,17 @@ void OverlayUI::render_imgui() {
     A3PerfConfig cfg_local;
     FrameTelemetry ft_local;
     CpuSnapshot cpu_local;
-    IpcChannel* ipc_ptr = nullptr;
     {
         std::lock_guard<std::mutex> lk(mutex_);
         cfg_local = config_;
         ft_local = telemetry_;
         cpu_local = cpu_;
-        ipc_ptr = ipc_;
     }
 
-    ImGui::SetNextWindowSize(ImVec2(700.0f, 560.0f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(700.0f, 520.0f), ImGuiCond_FirstUseEver);
     bool open = true;
     char a3perf_title[128];
-    std::snprintf(a3perf_title, sizeof(a3perf_title), "A3PERF %s  //  RV4 ENGINE BRIDGE  [F9]", a3perf::kVersionDisplay);
+    std::snprintf(a3perf_title, sizeof(a3perf_title), "A3PERF %s  //  PERFORMANCE TOTAL  [F9]", a3perf::kVersionDisplay);
     if (!ImGui::Begin(a3perf_title, &open, ImGuiWindowFlags_NoCollapse)) {
         ImGui::End();
         if (!open) set_visible(false);
@@ -162,297 +114,174 @@ void OverlayUI::render_imgui() {
 
     bool changed = false;
 
-    // Compact Executive Top Bar
-    ImGui::BeginChild("TopKpiBar", ImVec2(0.0f, 44.0f), true, ImGuiWindowFlags_NoScrollbar);
+    // Executive Top KPI Bar
+    ImGui::BeginChild("TopKpiBar", ImVec2(0.0f, 42.0f), true, ImGuiWindowFlags_NoScrollbar);
     {
-        const ImVec4 fps_col = (ft_local.fps >= cfg_local.pod.target_fps * 0.92f)
-            ? kGreenBright : ((ft_local.fps >= 40.0f) ? kAmber : kRed);
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 2.0f);
+        const ImVec4 fps_col = (ft_local.fps >= 54.0f)
+            ? ui::kAmberBright : ((ft_local.fps >= 38.0f) ? ui::kWarnOrange : ui::kDangerRed);
         ImGui::TextColored(fps_col, "FPS %.1f", ft_local.fps);
-        ImGui::SameLine(0.0f, 16.0f);
-        ImGui::Text("Frame %.1f ms  (p95 %.1f ms)", ft_local.avg_frame_time_ms, ft_local.p95_frame_time_ms);
-        ImGui::SameLine(0.0f, 16.0f);
-        ImGui::TextColored(kGreenSoft, "CPU %.0f%%", cpu_local.total_usage_pct);
-        ImGui::SameLine(ImGui::GetContentRegionAvail().x - 105.0f);
-        const bool any_hook = (rv4_live.hooks_active_mask != 0u);
-        ImGui::TextColored(any_hook ? kGreenBright : kAmber,
-                           "RV4 build %u [0x%02X]", rv4_live.build_id,
-                           static_cast<unsigned>(rv4_live.hooks_active_mask));
+        ImGui::SameLine(0.0f, 14.0f);
+        ImGui::TextColored(ui::kTextPrimary, "Avg %.1f ms  (p95 %.1f ms)", ft_local.avg_frame_time_ms, ft_local.p95_frame_time_ms);
+        ImGui::SameLine(0.0f, 14.0f);
+        ImGui::TextColored(ui::kTextMuted, "CPU %.0f%%", cpu_local.total_usage_pct);
+
+        const float rx = ImGui::GetWindowWidth() - 220.0f;
+        if (rx > 410.0f) {
+            ImGui::SameLine(rx);
+            ImGui::SetCursorPosY(ImGui::GetCursorPosY() - 2.0f);
+            char hc_lbl[40];
+            std::snprintf(hc_lbl, sizeof(hc_lbl), "HCs: %u | IAs: %u",
+                          static_cast<unsigned>(rv4_live.hc_connected_count),
+                          rv4_live.hc_groups_transferred);
+            ui::tactical_pill(hc_lbl, rv4_live.hc_connected_count > 0);
+        }
     }
     ImGui::EndChild();
 
-    // Presets + Benchmark Strip
-    const struct { const char* label; PresetId id; } preset_btns[] = {
-        {"Max FPS", PresetId::MaxFps},
-        {"Balanceado", PresetId::Balanced},
-        {"Fidelidade", PresetId::Fidelity},
-        {"Multi-Core HC", PresetId::MultiCoreHC},
-    };
-    for (int i = 0; i < 4; ++i) {
-        if (i > 0) ImGui::SameLine();
-        const bool active = (cfg_local.pod.preset == static_cast<uint8_t>(preset_btns[i].id));
-        if (active) ImGui::PushStyleColor(ImGuiCol_Button, kGreenMid);
-        if (ImGui::Button(preset_btns[i].label, ImVec2(105.0f, 26.0f))) {
-            cfg_local.apply_preset(preset_btns[i].id);
-            changed = true;
-        }
-        if (active) ImGui::PopStyleColor();
-    }
-
-    ImGui::SameLine();
-    ImGui::BeginDisabled(bench_running);
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.08f, 0.42f, 0.22f, 1.0f));
-    if (ImGui::Button("Benchmark A/B (30s)", ImVec2(158.0f, 26.0f))) {
-        cfg_local.pod.benchmark_request_id += 1u;
-        if (cfg_local.pod.benchmark_request_id == 0u) cfg_local.pod.benchmark_request_id = 1u;
+    // Master Toggle (zero preset/benchmark/fine-tuning clutter)
+    bool master = cfg_local.pod.enabled != 0;
+    if (ImGui::Checkbox("Performance Total Ativa", &master)) {
+        cfg_local.pod.enabled = master ? 1 : 0;
         changed = true;
-    }
-    ImGui::PopStyleColor();
-    ImGui::EndDisabled();
-
-    if (bench_running) {
-        ImGui::TextColored(kAmber, ">> Benchmark A/B: %s (%.1fs restantes)",
-            (rv4_live.bench_phase == BenchmarkPhase::BaselineOff) ? "1/2 STOCK OFF" : "2/2 A3PERF ON",
-            rv4_live.bench_phase_remaining_s);
-    } else if (rv4_live.bench_phase == BenchmarkPhase::Completed && rv4_live.bench_off_avg_fps > 0.1f) {
-        const float d_fps = rv4_live.bench_on_avg_fps - rv4_live.bench_off_avg_fps;
-        const float d_pct = (d_fps / rv4_live.bench_off_avg_fps) * 100.0f;
-        ImGui::TextColored(d_fps >= 0.0f ? kGreenBright : kRed,
-            "Ultimo A/B: OFF %.1f -> ON %.1f FPS  (%+.1f FPS / %+.1f%%  |  p95 %.1f -> %.1f ms)",
-            rv4_live.bench_off_avg_fps, rv4_live.bench_on_avg_fps, d_fps, d_pct,
-            rv4_live.bench_off_p95_ms, rv4_live.bench_on_p95_ms);
     }
 
     ImGui::Spacing();
 
     if (ImGui::BeginTabBar("A3PerfTabs")) {
         // ============================================================
-        // TAB 1: RESUMO
+        // TAB 1: PAINEL (MULTI-CORE HC + ORCAMENTO DO FRAME)
         // ============================================================
-        if (ImGui::BeginTabItem("Resumo")) {
-            bool master = cfg_local.pod.enabled != 0;
-            if (ImGui::Checkbox("Ativar A3Perf", &master)) {
-                cfg_local.pod.enabled = master ? 1 : 0;
-                changed = true;
-            }
-            ImGui::SameLine(0.0f, 20.0f);
-            ImGui::SetNextItemWidth(220.0f);
-            if (ImGui::SliderFloat("FPS Alvo", &cfg_local.pod.target_fps, 30.0f, 120.0f, "%.0f FPS")) {
-                cfg_local.pod.preset = static_cast<uint8_t>(PresetId::Custom);
-                changed = true;
-            }
-
-            ImGui::Spacing();
-            ImGui::BeginChild("FrameBudgetCard", ImVec2(0.0f, 150.0f), true);
+        if (ImGui::BeginTabItem("Painel")) {
+            ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ui::tactical_tab_fade_alpha(10));
+            ImGui::BeginChild("MultiCoreCard", ImVec2(0.0f, 142.0f), true);
             {
-                ImGui::TextColored(kGreenBright, "ORCAMENTO DO FRAME (ms na Thread 0)");
-                ImGui::Separator();
+                ui::tactical_section_header("MULTI-CORE HC UNIVERSAL");
+
+                ui::tactical_pill(rv4_live.net_server_active ? "LAN ATIVO" : "MODO SP", rv4_live.net_server_active);
+                ImGui::SameLine(0.0f, 6.0f);
+                ui::tactical_pill(rv4_live.net_hc_bridge_unlocked ? "PONTE LIBERADA" : "PONTE OFF", rv4_live.net_hc_bridge_unlocked);
+                ImGui::SameLine(0.0f, 6.0f);
+                char g_pill[48];
+                std::snprintf(g_pill, sizeof(g_pill), "IAs NOS HCs: %u (%u HCs)",
+                              rv4_live.hc_groups_transferred,
+                              static_cast<unsigned>(rv4_live.hc_connected_count));
+                ui::tactical_pill(g_pill, rv4_live.hc_groups_transferred > 0);
+
+                ImGui::Spacing();
+                bool auto_hc = cfg_local.pod.auto_hc_enabled != 0;
+                if (ImGui::Checkbox("Automacao Total HC", &auto_hc)) {
+                    cfg_local.pod.auto_hc_enabled = auto_hc ? 1 : 0;
+                    changed = true;
+                }
+                ImGui::SameLine(0.0f, 16.0f);
+                bool iso_ccx = cfg_local.pod.auto_ccx_isolate_hc != 0;
+                if (ImGui::Checkbox("Isolar Host CCX0 (HCs CCX1)", &iso_ccx)) {
+                    cfg_local.pod.auto_ccx_isolate_hc = iso_ccx ? 1 : 0;
+                    changed = true;
+                }
+
+                if (!rv4_live.net_server_active) {
+                    if (ui::tactical_button("Ativar Ponte SP -> HC (Loopback 127.0.0.1)", ImVec2(320.0f, 26.0f), true)) {
+                        cfg_local.pod.net_bridge_create_server_req_id += 1u;
+                        if (cfg_local.pod.net_bridge_create_server_req_id == 0u) cfg_local.pod.net_bridge_create_server_req_id = 1u;
+                        changed = true;
+                    }
+                } else {
+                    const bool ccx_locked = (ft_local.ccx_host_isolated != 0);
+                    ImGui::TextColored(ccx_locked ? ui::kAmberBright : ui::kTextMuted,
+                                       "Isolamento CCX: %s  |  Transfer nativo C++ ativo",
+                                       ccx_locked ? "Host CCX0 | HCs CCX1" : "Aguardando HCs conectarem");
+                }
+            }
+            ImGui::EndChild();
+
+            ImGui::BeginChild("FrameBudgetCard", ImVec2(0.0f, 184.0f), true);
+            {
+                ui::tactical_section_header("ORCAMENTO DO FRAME (ms na Thread 0)");
                 const auto& fb = rv4_live.frame_budget;
                 const float total = std::max(1.0f, ft_local.avg_frame_time_ms);
                 const float accounted = fb.scripts_ms + fb.job_wait_ms + fb.scene_draw_ms;
                 const float other = std::max(0.0f, ft_local.avg_frame_time_ms - accounted);
 
-                auto draw_bar = [&](const char* name, float ms, float warn_ms) {
-                    char lbl[64];
-                    std::snprintf(lbl, sizeof(lbl), "%-18s %5.2f ms (%2.0f%%)", name, ms, std::min(100.0f, (ms / total) * 100.0f));
-                    ImGui::PushStyleColor(ImGuiCol_PlotHistogram, (ms >= warn_ms) ? kAmber : kGreenMid);
-                    ImGui::ProgressBar(std::clamp(ms / total, 0.0f, 1.0f), ImVec2(-1.0f, 18.0f), lbl);
-                    ImGui::PopStyleColor();
+                auto draw_phase = [&](const char* name, float ms, float warn_ms, float crit_ms) {
+                    char rbuf[40];
+                    std::snprintf(rbuf, sizeof(rbuf), "%.2f ms (%.0f%%)", ms, std::min(100.0f, (ms / total) * 100.0f));
+                    const int sev = (ms >= crit_ms) ? 2 : ((ms >= warn_ms) ? 1 : 0);
+                    ui::tactical_gradient_bar(name, rbuf, ms / total, 20.0f, sev);
                 };
-                draw_bar("Scripts SQF", fb.scripts_ms, 6.0f);
-                draw_bar("JobWait / uSens", fb.job_wait_ms, 5.0f);
-                draw_bar("Scene Draw", fb.scene_draw_ms, 4.0f);
-                draw_bar("Outros (residuo)", other, 10.0f);
-            }
-            ImGui::EndChild();
+                draw_phase("Scripts SQF", fb.scripts_ms, 6.0f, 10.0f);
+                draw_phase("JobWait / uSens", fb.job_wait_ms, 5.0f, 9.0f);
+                draw_phase("Scene Draw", fb.scene_draw_ms, 4.0f, 7.0f);
+                draw_phase("Motor / IA", other, 10.0f, 16.0f);
 
-            ImGui::BeginChild("BridgeStatsCard", ImVec2(0.0f, 106.0f), true);
-            {
-                ImGui::TextColored(kGreenBright, "MOTOR RV4 - ESTADO REAL");
-                ImGui::Separator();
-                const uint32_t desired_w = (cpu_local.logical_count > 2u)
-                    ? std::min<uint32_t>(cpu_local.logical_count - 1u, 15u) : 5u;
-                const bool workers_ok = (rv4_live.jobmgr_workers_active >= desired_w);
-                ImGui::TextColored(workers_ok ? kGreenBright : kAmber,
-                    "enfWorkShort no boot (leitura): %u de %u esperados p/ %uT | contextos: %u",
-                    rv4_live.jobmgr_workers_active, desired_w, cpu_local.logical_count,
-                    rv4_live.jobmgr_contexts_active);
-                if (!workers_ok) {
-                    ImGui::TextDisabled("Inicie pelo launcher A3Perf para aplicar -cpuCount/-exThreads no boot.");
-                }
-                ImGui::Text("Chunks finos cSim: %s | uSens: %.2f ms | SQF+FSM: %.2f ms (Sched %.2f / Unsched %.2f) | Async RPT: %u/f",
-                            rv4_live.work_stealing_hook_active ? "hook ativo" : "indisponivel nesta build",
-                            rv4_live.usens_wall_ms, rv4_live.sqf_ms_per_frame,
-                            rv4_live.sqf_sched_ms_per_frame, rv4_live.sqf_unsched_ms_per_frame,
-                            rv4_live.rpt_async_writes);
+                ImGui::Spacing();
+                ImGui::TextColored(ui::kTextMuted, "EntSimLOD Skip: %.0f%%  |  Workers: %u  |  uSens: %.2f ms  |  Async RPT: %u/f",
+                                   rv4_live.ent_sim_lod_skip_pct,
+                                   rv4_live.jobmgr_workers_active,
+                                   rv4_live.usens_wall_ms,
+                                   rv4_live.rpt_async_writes);
             }
             ImGui::EndChild();
+            ImGui::PopStyleVar();
             ImGui::EndTabItem();
         }
 
         // ============================================================
-        // TAB 2: CPU & MULTI-CORE (12 THREADS + CLUSTER HC)
+        // TAB 2: CPU & MULTI-CORE
         // ============================================================
         if (ImGui::BeginTabItem("CPU & Multi-Core")) {
+            ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ui::tactical_tab_fade_alpha(11));
             const uint32_t n = std::min(cpu_local.logical_count, kMaxLogicalCpus);
             if (n == 0u) {
                 ImGui::TextDisabled("Sem dados de CPU.");
             } else {
                 const uint32_t half = (n + 1u) / 2u;
                 ImGui::Columns(2, "OverlayCpuCols", false);
-                ImGui::TextColored(kGreenBright, "Threads logicos 0-%u", half - 1u);
+                ImGui::TextColored(ui::kTextPrimary, "CCX0 - Host (T0-%u)", half - 1u);
                 for (uint32_t i = 0; i < half; ++i) {
-                    char buf[32];
-                    std::snprintf(buf, sizeof(buf), "T%02u  %5.1f%%", i, cpu_local.core_usage_pct[i]);
-                    ImGui::PushStyleColor(ImGuiCol_PlotHistogram, usage_color(cpu_local.core_usage_pct[i]));
-                    ImGui::ProgressBar(cpu_local.core_usage_pct[i] / 100.0f, ImVec2(-1.0f, 18.0f), buf);
-                    ImGui::PopStyleColor();
+                    char lbuf[16], rbuf[16];
+                    std::snprintf(lbuf, sizeof(lbuf), "T%02u", i);
+                    std::snprintf(rbuf, sizeof(rbuf), "%4.1f%%", cpu_local.core_usage_pct[i]);
+                    ui::tactical_gradient_bar(lbuf, rbuf, cpu_local.core_usage_pct[i] / 100.0f, 18.0f, usage_severity(cpu_local.core_usage_pct[i]));
                 }
                 ImGui::NextColumn();
-                ImGui::TextColored(kGreenSoft, "Threads logicos %u-%u", half, n - 1u);
+                ImGui::TextColored(ui::kTextPrimary, "CCX1 - HCs (T%u-%u)", half, n - 1u);
                 for (uint32_t i = half; i < n; ++i) {
-                    char buf[32];
-                    std::snprintf(buf, sizeof(buf), "T%02u  %5.1f%%", i, cpu_local.core_usage_pct[i]);
-                    ImGui::PushStyleColor(ImGuiCol_PlotHistogram, usage_color(cpu_local.core_usage_pct[i]));
-                    ImGui::ProgressBar(cpu_local.core_usage_pct[i] / 100.0f, ImVec2(-1.0f, 18.0f), buf);
-                    ImGui::PopStyleColor();
+                    char lbuf[16], rbuf[16];
+                    std::snprintf(lbuf, sizeof(lbuf), "T%02u", i);
+                    std::snprintf(rbuf, sizeof(rbuf), "%4.1f%%", cpu_local.core_usage_pct[i]);
+                    ui::tactical_gradient_bar(lbuf, rbuf, cpu_local.core_usage_pct[i] / 100.0f, 18.0f, usage_severity(cpu_local.core_usage_pct[i]));
                 }
                 ImGui::Columns(1);
             }
 
             ImGui::Spacing();
-            ImGui::BeginChild("CpuControlCard", ImVec2(0.0f, 145.0f), true);
+            ImGui::BeginChild("CpuControlCard", ImVec2(0.0f, 108.0f), true);
             {
-                ImGui::TextColored(kGreenBright, "ESCALONAMENTO E WORKERS");
-                ImGui::Separator();
-                const uint32_t desired_w = (cpu_local.logical_count > 2u)
-                    ? std::min<uint32_t>(cpu_local.logical_count - 1u, 15u) : 5u;
-                ImGui::TextColored((rv4_live.jobmgr_workers_active >= desired_w) ? kGreenBright : kAmber,
-                    "enfWorkShort no boot: %u/%u | Hook GetWorkerCount: %s | Preferencia chunks finos: %s",
-                    rv4_live.jobmgr_workers_active, desired_w,
-                    rv4_live.work_stealing_hook_active ? "ativo" : "indisponivel",
-                    cfg_local.pod.work_stealing_chunks_enabled ? "ON" : "OFF");
-                bool ws_on = cfg_local.pod.work_stealing_chunks_enabled != 0;
-                if (ImGui::Checkbox("Chunks finos no cSim (via GetWorkerCount, se suportado)", &ws_on)) {
-                    cfg_local.pod.work_stealing_chunks_enabled = ws_on ? 1 : 0;
+                ui::tactical_section_header("AFINIDADE & WORKERS HC");
+                bool iso_ccx = cfg_local.pod.auto_ccx_isolate_hc != 0;
+                if (ImGui::Checkbox("Isolar Host no CCX0 automaticamente quando HCs estiverem ativos", &iso_ccx)) {
+                    cfg_local.pod.auto_ccx_isolate_hc = iso_ccx ? 1 : 0;
                     changed = true;
                 }
-                bool aff_on = cfg_local.pod.thread_affinity_tuning != 0;
-                if (ImGui::Checkbox("Fixar afinidade (T0 + workers nos cores livres; OFF = Windows)", &aff_on)) {
-                    cfg_local.pod.thread_affinity_tuning = aff_on ? 1 : 0;
-                    cfg_local.pod.preset = static_cast<uint8_t>(PresetId::Custom);
+                int hc_cnt = static_cast<int>(cfg_local.pod.hc_count);
+                ImGui::SetNextItemWidth(180.0f);
+                if (ImGui::SliderInt("Workers HC (CCX1)", &hc_cnt, 1, 2)) {
+                    cfg_local.pod.hc_count = static_cast<uint32_t>(hc_cnt);
                     changed = true;
                 }
-                bool ccx1_iso = cfg_local.pod.ccx1_isolate_secondary != 0;
-                if (ImGui::Checkbox("Isolar threads secundarias no 2o bloco de cores (0xFC0, opt-in)", &ccx1_iso)) {
-                    cfg_local.pod.ccx1_isolate_secondary = ccx1_iso ? 1 : 0;
-                    cfg_local.pod.preset = static_cast<uint8_t>(PresetId::Custom);
-                    changed = true;
-                }
-
-                SharedServerSlot srv{};
-                SharedHcSlot hcs[kMaxHeadlessClients]{};
-                if (ipc_ptr && ipc_ptr->is_open()) {
-                    ipc_ptr->read_cluster(srv, hcs);
-                }
-                ImGui::TextColored(kMuted, "Host/Server: %s (Grupos=%u)  |  HC1: %s (%u grp)  |  HC2: %s (%u grp)",
-                                   srv.active ? "ATIVO" : "Local", srv.total_ai_groups,
-                                   hcs[0].active ? "ON" : "OFF", hcs[0].local_groups,
-                                   hcs[1].active ? "ON" : "OFF", hcs[1].local_groups);
             }
             ImGui::EndChild();
+            ImGui::PopStyleVar();
             ImGui::EndTabItem();
         }
 
         // ============================================================
-        // TAB 3: MOTOR RV4 (BRIDGE CONTROLES)
-        // ============================================================
-        if (ImGui::BeginTabItem("Motor RV4")) {
-            ImGui::BeginChild("UsensCard", ImVec2(0.0f, 158.0f), true);
-            {
-                ImGui::TextColored(kGreenBright, "BRIDGE uSens & AI SUBGROUP PLAN");
-                ImGui::Separator();
-                bool usens_on = cfg_local.pod.usens_bridge_enabled != 0;
-                if (ImGui::Checkbox("Ativar Bridge Adaptativa uSens + AI Plan", &usens_on)) {
-                    cfg_local.pod.usens_bridge_enabled = usens_on ? 1 : 0;
-                    cfg_local.pod.preset = static_cast<uint8_t>(PresetId::Custom);
-                    changed = true;
-                }
-                ImGui::TextDisabled("EXP-1 suspenso por instabilidade. Sensores na ordem do motor.");
-                if (ImGui::SliderFloat("Budget uSens (ms/f)", &cfg_local.pod.usens_budget_ms, 0.5f, 7.0f, "%.2f ms")) {
-                    cfg_local.pod.preset = static_cast<uint8_t>(PresetId::Custom);
-                    changed = true;
-                }
-                if (ImGui::SliderFloat("Budget AI Plan (ms/f)", &cfg_local.pod.ai_plan_budget_ms, 0.5f, 6.0f, "%.2f ms")) {
-                    cfg_local.pod.preset = static_cast<uint8_t>(PresetId::Custom);
-                    changed = true;
-                }
-            }
-            ImGui::EndChild();
-
-            ImGui::BeginChild("SqfRptCard", ImVec2(0.0f, 92.0f), true);
-            {
-                ImGui::TextColored(kGreenBright, "SQF SCHEDULER & ASYNC .RPT");
-                ImGui::Separator();
-                bool sqf_lim = cfg_local.pod.sqf_sched_limiter_enabled != 0;
-                if (ImGui::Checkbox("Limitar budget de scripts spawned", &sqf_lim)) {
-                    cfg_local.pod.sqf_sched_limiter_enabled = sqf_lim ? 1 : 0;
-                    cfg_local.pod.preset = static_cast<uint8_t>(PresetId::Custom);
-                    changed = true;
-                }
-                ImGui::SameLine(0.0f, 20.0f);
-                bool rpt_on = cfg_local.pod.async_rpt_enabled != 0;
-                if (ImGui::Checkbox("Async .rpt (worker dedicado)", &rpt_on)) {
-                    cfg_local.pod.async_rpt_enabled = rpt_on ? 1 : 0;
-                    cfg_local.pod.preset = static_cast<uint8_t>(PresetId::Custom);
-                    changed = true;
-                }
-                if (ImGui::SliderFloat("Budget Maximo spawn (ms/f)", &cfg_local.pod.sqf_sched_budget_ms, 0.5f, 6.0f, "%.1f ms")) {
-                    cfg_local.pod.preset = static_cast<uint8_t>(PresetId::Custom);
-                    changed = true;
-                }
-            }
-            ImGui::EndChild();
-
-            ImGui::BeginChild("VisualCard", ImVec2(0.0f, 118.0f), true);
-            {
-                ImGui::TextColored(kGreenBright, "VISUAL & ANTI-BOMBARDEIO (OPCIONAL)");
-                ImGui::Separator();
-                bool sim_lod = cfg_local.pod.engine_sim_lod_enabled != 0;
-                if (ImGui::Checkbox("LOD adaptativo de entidades", &sim_lod)) {
-                    cfg_local.pod.engine_sim_lod_enabled = sim_lod ? 1 : 0;
-                    cfg_local.pod.preset = static_cast<uint8_t>(PresetId::Custom);
-                    changed = true;
-                }
-                ImGui::SameLine(0.0f, 16.0f);
-                bool eng_cull = cfg_local.pod.engine_culling_enabled != 0;
-                if (ImGui::Checkbox("Culling Visual", &eng_cull)) {
-                    cfg_local.pod.engine_culling_enabled = eng_cull ? 1 : 0;
-                    cfg_local.pod.preset = static_cast<uint8_t>(PresetId::Custom);
-                    changed = true;
-                }
-                ImGui::SameLine(0.0f, 16.0f);
-                bool shd_cull = cfg_local.pod.engine_shadow_cull_enabled != 0;
-                if (ImGui::Checkbox("Sombras", &shd_cull)) {
-                    cfg_local.pod.engine_shadow_cull_enabled = shd_cull ? 1 : 0;
-                    cfg_local.pod.preset = static_cast<uint8_t>(PresetId::Custom);
-                    changed = true;
-                }
-                if (rv4_live.build_id == 154245u) {
-                    ImGui::TextDisabled("Build 154245: LOD completo delega ao nativo ate remapear som/pausa (RE-0c).");
-                }
-                if (ImGui::SliderFloat("Raio Full-Rate Combate (m)", &cfg_local.pod.engine_near_full_sim_dist_m, 80.0f, 600.0f, "%.0f m")) {
-                    cfg_local.pod.preset = static_cast<uint8_t>(PresetId::Custom);
-                    changed = true;
-                }
-            }
-            ImGui::EndChild();
-            ImGui::EndTabItem();
-        }
-
-        // ============================================================
-        // TAB 4: DIAGNOSTICO (PROFILER OPT-IN)
+        // TAB 3: DIAGNOSTICO (PROFILER OPT-IN)
         // ============================================================
         if (ImGui::BeginTabItem("Diagnostico")) {
+            ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ui::tactical_tab_fade_alpha(12));
             MainThreadProfiler* prof = nullptr;
             {
                 std::lock_guard<std::mutex> lk(mutex_);
@@ -465,24 +294,23 @@ void OverlayUI::render_imgui() {
                             snap.target_tid,
                             running ? "GRAVANDO (40 Hz)" : "DESLIGADO",
                             static_cast<unsigned long long>(snap.total_samples));
-                ImGui::TextDisabled("Aviso: suspender a main thread pode causar stutter momentaneo.");
-                if (ImGui::Button(running ? "Parar Profiler" : "Iniciar Profiler", ImVec2(140.0f, 24.0f))) {
+                if (ui::tactical_button(running ? "Parar Profiler" : "Iniciar Profiler", ImVec2(148.0f, 26.0f), !running, running)) {
                     if (running) prof->stop();
                     else prof->start(25);
                 }
                 ImGui::SameLine();
-                if (ImGui::Button("Limpar", ImVec2(80.0f, 24.0f))) {
+                if (ui::tactical_button("Limpar", ImVec2(90.0f, 26.0f))) {
                     prof->reset_samples();
                 }
                 ImGui::Spacing();
-                ImGui::TextColored(kGreenBright, "MODULOS NA MAIN THREAD");
+                ui::tactical_section_header("MODULOS NA MAIN THREAD");
                 for (const auto& m : snap.top_modules) {
-                    char lbl[96];
-                    std::snprintf(lbl, sizeof(lbl), "%-26s %5.1f%%", m.module_name.c_str(), m.pct);
-                    ImGui::ProgressBar(m.pct / 100.0f, ImVec2(-1.0f, 16.0f), lbl);
+                    char rbuf[24];
+                    std::snprintf(rbuf, sizeof(rbuf), "%5.1f%%", m.pct);
+                    ui::tactical_gradient_bar(m.module_name.c_str(), rbuf, m.pct / 100.0f, 17.0f, 0);
                 }
                 ImGui::Spacing();
-                ImGui::TextColored(kGreenBright, "TOP HOTSPOTS (RVA)");
+                ui::tactical_section_header("TOP HOTSPOTS (RVA)");
                 for (const auto& r : snap.top_rvas) {
                     ImGui::Text("  %5.1f%%   %s+0x%llX",
                                 r.pct, r.module_name.c_str(), static_cast<unsigned long long>(r.rva_bucket));
@@ -490,6 +318,7 @@ void OverlayUI::render_imgui() {
             } else {
                 ImGui::TextDisabled("Profiler indisponivel.");
             }
+            ImGui::PopStyleVar();
             ImGui::EndTabItem();
         }
 

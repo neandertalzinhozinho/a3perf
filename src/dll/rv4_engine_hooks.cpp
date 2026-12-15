@@ -83,6 +83,31 @@ using FnNativeParallelFor = uint64_t(__fastcall*)(Rv4PtrSpan* span, void* functo
 using FnSimEntTierLoop    = uint8_t(__fastcall*)(void* list_ptr, void* ctx_ptr);
 using FnSimEntTierItem    = void(__fastcall*)(void* ent, float dt, uint32_t tier);
 using FnEntitySimStep     = void(__fastcall*)(void* ent, float dt, uint32_t tier);
+using FnNetServerInit     = uint8_t(__fastcall*)(void* net_server, void** cfg_rstr);
+using FnNetAddrSetIpv4    = void(__fastcall*)(void* addr16, uint32_t ipv4_host);
+using FnNetServerAddHcIp  = void(__fastcall*)(void* hc_array, const void* addr16);
+using FnNetMgrCreateSrv   = uint8_t(__fastcall*)(void* net_mgr,
+                                                 void** name_rstr,
+                                                 void** pass_rstr,
+                                                 int32_t max_players,
+                                                 uint8_t loopback,
+                                                 uint32_t port,
+                                                 uint8_t is_dedicated,
+                                                 void** cfg_rstr,
+                                                 uint32_t flags);
+using FnPropagateObjVd    = void(__fastcall*)(void* gworld);
+using FnPropagateShdVd    = void(__fastcall*)(void* vis_struct, float shd_vd);
+using FnNetSelectMission  = void(__fastcall*)(void* this_nm,
+                                              int a2,
+                                              void** a3,
+                                              uint8_t a4,
+                                              char a5,
+                                              void** a6,
+                                              char a7,
+                                              int64_t a8);
+using FnNetDone           = int64_t(__fastcall*)(void* this_nm);
+using FnConnectCmdLine    = void(__fastcall*)(void** ip_rstr, uint32_t port, void** pass_rstr);
+using FnNetGetMissionHdr  = void*(__fastcall*)(void* this_nm);
 using FnAiTargetSideUpd   = void(__fastcall*)(void* owner, void* target_info);
 using FnWriteFile         = BOOL(WINAPI*)(HANDLE, LPCVOID, DWORD, LPDWORD, LPOVERLAPPED);
 using FnFlushFileBuffers  = BOOL(WINAPI*)(HANDLE);
@@ -161,10 +186,56 @@ void*               g_target_vis_par_submit = nullptr;
 void*               g_target_vis_par_item = nullptr;
 FnEntitySimStep     g_orig_entity_sim_step = nullptr;
 void*               g_target_entity_sim_step = nullptr;
+FnNetServerInit     g_orig_net_server_init = nullptr;
+void*               g_target_net_server_init = nullptr;
+FnNetAddrSetIpv4    g_fn_net_addr_set_ipv4 = nullptr;
+FnNetServerAddHcIp  g_fn_net_server_add_hc_ip = nullptr;
+FnNetMgrCreateSrv   g_fn_net_mgr_create_srv = nullptr;
+uint32_t            g_last_create_srv_req_id = 0;
 std::atomic<uint64_t> g_acc_entsim_lod_run{0};
 std::atomic<uint64_t> g_acc_entsim_lod_skip{0};
+std::atomic<float>  g_pub_entsim_lod_skip_pct{0.0f};
+std::atomic<bool>   g_pub_net_server_active{false};
+std::atomic<bool>   g_pub_net_hc_bridge_unlocked{false};
+std::atomic<uint8_t> g_pub_hc_connected_count{0};
+std::atomic<uint32_t> g_pub_hc_groups_transferred{0};
+void*               g_last_unlocked_net_server = nullptr;
+int32_t             g_hc_owner_ids[4]{};
+int                 g_hc_owner_count = 0;
+uint64_t            g_last_hc_scan_qpc = 0;
+uint64_t            g_last_hc_transfer_qpc = 0;
+int seh_exec_native_hc_transfer(void* game_state, int* out_live_hcs, int* out_remote_groups) noexcept;
 std::atomic<bool>   g_cached_cam_valid{false};
 Vec3                g_cached_cam_pos{}; // Escrito apenas na Main Thread em on_present_frame
+
+// v0.9.27 Fase 1: Visual PID Governor (ObjectViewDistance / ShadowDistance)
+FnPropagateObjVd    g_fn_propagate_obj_vd = nullptr;
+FnPropagateShdVd    g_fn_propagate_shd_vd = nullptr;
+std::atomic<bool>   g_visual_pid_ready{false};
+uint64_t            g_last_visual_pid_qpc = 0;
+std::atomic<float>  g_pub_pid_obj_vd_m{0.0f};
+std::atomic<float>  g_pub_pid_shd_vd_m{0.0f};
+
+// v0.9.27 Fase 2: Dual-Route Dedicated CCX1 (SelectMission / Done / ConnectCmdLine)
+FnNetSelectMission  g_orig_net_select_mission = nullptr;
+void*               g_target_net_select_mission = nullptr;
+FnNetDone           g_fn_net_done = nullptr;
+FnConnectCmdLine    g_fn_connect_cmdline = nullptr;
+FnNetGetMissionHdr  g_fn_net_get_mission_hdr = nullptr;
+std::atomic<uint8_t> g_pub_dual_route_mode{0};
+std::atomic<uint8_t> g_pub_dedicated_req_state{0};
+std::atomic<uint32_t> g_pub_dedicated_req_id{0};
+std::mutex          g_dual_route_mutex;
+char                g_pub_dedicated_mission_template[128]{};
+uint64_t            g_dedicated_req_start_qpc = 0;
+
+// v0.9.27 Fase 3: 6-Plane Camera Frustum LOD
+std::atomic<bool>   g_cached_frustum_valid{false};
+float               g_cached_frustum_planes[24]{}; // Escrito/lido apenas na Main Thread
+std::atomic<uint64_t> g_acc_frustum_tested{0};
+std::atomic<uint64_t> g_acc_frustum_culled{0};
+std::atomic<uint32_t> g_pub_frustum_culled_pct{0};
+float               g_frustum_pub_timer_sec = 0.0f;
 
 // v0.9.16: Breakdown lock-free de JobManager::Wait (0x40A320) por RVA do caller (_ReturnAddress)
 constexpr size_t kJobWaitBuckets = 8;
@@ -173,6 +244,37 @@ constexpr const char* kJobWaitBucketNames[kJobWaitBuckets] = {
 };
 std::atomic<uint64_t> g_acc_jobwait_buckets[kJobWaitBuckets]{};
 float g_jobwait_log_timer_sec = 0.0f;
+
+// v0.9.24: Lock-free RVA tracker for JobWait `other` bucket (opens the black box)
+constexpr size_t kJobWaitOtherRvaSlots = 16;
+struct JobWaitOtherRvaSlot {
+    std::atomic<uint32_t> rva{0};
+    std::atomic<uint64_t> ticks{0};
+};
+JobWaitOtherRvaSlot g_acc_jobwait_other_rvas[kJobWaitOtherRvaSlots]{};
+
+inline void record_jobwait_other_rva(uint32_t rva, uint64_t dt_ticks) noexcept {
+    if (rva == 0 || dt_ticks == 0) return;
+    for (size_t i = 0; i < kJobWaitOtherRvaSlots; ++i) {
+        const uint32_t cur = g_acc_jobwait_other_rvas[i].rva.load(std::memory_order_relaxed);
+        if (cur == rva) {
+            g_acc_jobwait_other_rvas[i].ticks.fetch_add(dt_ticks, std::memory_order_relaxed);
+            return;
+        }
+        if (cur == 0) {
+            uint32_t expected = 0;
+            if (g_acc_jobwait_other_rvas[i].rva.compare_exchange_strong(
+                    expected, rva, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                g_acc_jobwait_other_rvas[i].ticks.fetch_add(dt_ticks, std::memory_order_relaxed);
+                return;
+            }
+            if (expected == rva) {
+                g_acc_jobwait_other_rvas[i].ticks.fetch_add(dt_ticks, std::memory_order_relaxed);
+                return;
+            }
+        }
+    }
+}
 
 inline size_t classify_job_wait_caller_245(uintptr_t ret_rva) noexcept {
     if (ret_rva >= 0x13E3F00u && ret_rva <= 0x13E4050u) return 0; // uSens (0x13E2F10)
@@ -366,6 +468,9 @@ struct ActiveRv4Table {
     uint32_t desc_init = 0, job_enqueue = 0, job_wake = 0, slice_init = 0, slice_thunk = 0, insert_a = 0, insert_b = 0;
     uint32_t vis_par_submit = 0, vis_par_item = 0;
     uint32_t entity_sim_step = 0;
+    uint32_t gnetwork_mgr = 0, net_server_init = 0, net_addr_set_ipv4 = 0, net_server_add_hc_ip = 0, net_mgr_create_srv = 0;
+    uint32_t propagate_obj_vd = 0, propagate_shd_vd = 0, vis_struct_global = 0;
+    uint32_t net_select_mission = 0, net_done = 0, connect_cmdline = 0, net_get_mission_hdr = 0, gcampaign_dir = 0;
 };
 ActiveRv4Table g_active{};
 
@@ -450,6 +555,19 @@ ActiveRv4Table make_active_table(Rv4BuildId build) noexcept {
         t.vis_par_item = rv4_v245::kRvaJobVisParItem;
         t.entity_sim_step = rv4_v245::kRvaEntitySimStep;
         t.nil_vtbl = rv4_v245::kRvaGameValueNilVtbl;
+        t.gnetwork_mgr = rv4_v245::kRvaGNetworkManager;
+        t.net_server_init = rv4_v245::kRvaNetServerInit;
+        t.net_addr_set_ipv4 = rv4_v245::kRvaNetAddrSetIpv4;
+        t.net_server_add_hc_ip = rv4_v245::kRvaNetServerAddHcIp;
+        t.net_mgr_create_srv = rv4_v245::kRvaNetMgrCreateServer;
+        t.propagate_obj_vd = rv4_v245::kRvaPropagateObjVd;
+        t.propagate_shd_vd = rv4_v245::kRvaPropagateShdVd;
+        t.vis_struct_global = rv4_v245::kRvaVisStructGlobal;
+        t.net_select_mission = rv4_v245::kRvaNetSelectMission;
+        t.net_done = rv4_v245::kRvaNetDone;
+        t.connect_cmdline = rv4_v245::kRvaConnectCmdLine;
+        t.net_get_mission_hdr = rv4_v245::kRvaNetGetMissionHdr;
+        t.gcampaign_dir = rv4_v245::kRvaGCampaignDir;
     }
     return t;
 }
@@ -545,6 +663,7 @@ std::atomic<uint32_t> g_jobmgr_workers_initial{0};
 std::atomic<uint32_t> g_jobmgr_workers_active{0};
 std::atomic<uint32_t> g_jobmgr_workers_added{0};
 std::atomic<uint32_t> g_jobmgr_contexts_active{0};
+std::atomic<bool>     g_ccx0_isolated{false};
 thread_local bool     tl_in_par_sim = false;
 
 SharedConfigPod read_cfg_lockfree() noexcept;
@@ -1009,8 +1128,9 @@ void __fastcall hooked_probe_sim_scripts(void* world, float dt, float budget_sec
         if (cfg.enabled != 0 && cfg.sqf_sched_limiter_enabled != 0) {
             const float target_ms = (cfg.target_fps >= 20.0f) ? (1000.0f / cfg.target_fps) : 16.67f;
             const float avg_ms = g_last_avg_frame_ms.load(std::memory_order_relaxed);
-            if (avg_ms > target_ms * 1.03f) {
-                const float cfg_ms = std::clamp(cfg.sqf_sched_budget_ms, 0.5f, 6.0f);
+            if (avg_ms > 16.5f || avg_ms > target_ms * 1.03f) {
+                // v0.9.25 P1: Firmer adaptive clamp (>20.0ms -> 1.2ms, >16.5ms -> 1.5ms)
+                const float cfg_ms = clamp_sqf_sched_budget_ms(cfg.sqf_sched_budget_ms, avg_ms);
                 // Scale proportionally under heavy frame deficit down to [0.75ms .. cfg_ms]
                 const float overload = std::clamp((avg_ms - target_ms) / target_ms, 0.0f, 1.0f);
                 const float min_ms = std::max(0.75f, cfg_ms * 0.45f);
@@ -1055,16 +1175,8 @@ void* __fastcall hooked_probe_par_sim(void* world, void* out_ret, double a3, voi
     return ret;
 }
 
-uint32_t __fastcall hooked_get_worker_count(void* unused) {
-    const uint32_t real_cnt = g_orig_get_worker_count(unused);
-    const bool bypass = g_bench_bypass.load(std::memory_order_relaxed);
-    if (bypass) {
-        const uint32_t init_cnt = g_jobmgr_workers_initial.load(std::memory_order_relaxed);
-        return (init_cnt > 0u) ? init_cnt : real_cnt;
-    }
-    // Never inflate beyond real boot worker count: RV4 consumers size (cnt + 1) arrays from GetWorkerCount.
-    return real_cnt;
-}
+// v0.9.26 hotfix: hooked_get_worker_count (0x0040B0C0) removed/disabled —
+// altering GetWorkerCount() while GJobManager runs 11 real workers causes shadow/terrain flicker.
 
 struct JobMgrUnlockResult {
     bool ok;
@@ -1137,6 +1249,11 @@ void try_unlock_gjobmanager_once() noexcept {
                           "CPU 100%% DESTRAVADA NO BOOT (Zero-Crash)! GJobManager: %u/%u enfWorkShort nativos | Contextos: %u/20 | 24 micro-chunks ativos (CPU %uT)",
                           r.active_workers, desired_short, r.active_contexts, logical_cpus);
             Logger::instance().info("CPUUnlock", msg);
+        } else if (r.active_workers >= 4u) {
+            std::snprintf(msg, sizeof(msg),
+                          "Pre-Boot CCX0 Ativo (Zero-Crash): GJobManager com %u enfWorkShort nativos | Contextos: %u/20 (dimensionado para CCX0 via -cpuCount=5, CPU %uT)",
+                          r.active_workers, r.active_contexts, logical_cpus);
+            Logger::instance().info("CPUUnlock", msg);
         } else {
             std::snprintf(msg, sizeof(msg),
                           "Modo Seguro (Zero-Crash): GJobManager iniciou com %u/%u workers (sem -enableHT -cpuCount=%u). Ative Hyper-Threading/CPU Count=%u no Launcher ou inicie via a3perf_launcher para destravar %u workers nativos!",
@@ -1161,8 +1278,22 @@ int64_t __fastcall hooked_probe_job_wait(void* job_mgr, void* barrier) {
         const uintptr_t ret_addr = reinterpret_cast<uintptr_t>(_ReturnAddress());
         const uintptr_t base_addr = reinterpret_cast<uintptr_t>(g_exe_base);
         if (ret_addr > base_addr && (ret_addr - base_addr) < g_exe_size) {
-            const size_t b = classify_job_wait_caller_245(ret_addr - base_addr);
-            g_acc_jobwait_buckets[b].fetch_add(static_cast<uint64_t>(t1.QuadPart - t0.QuadPart), std::memory_order_relaxed);
+            const uintptr_t rva = ret_addr - base_addr;
+            const uint64_t dt_ticks = static_cast<uint64_t>(t1.QuadPart - t0.QuadPart);
+            const size_t b = classify_job_wait_caller_245(rva);
+            g_acc_jobwait_buckets[b].fetch_add(dt_ticks, std::memory_order_relaxed);
+            if (b == 7u) {
+                uint32_t track_rva = static_cast<uint32_t>(rva);
+                // v0.9.25 P3: Unwind +1 frame above WaitAndRelease (0x40A070..0x40A147) and
+                // RunParallelBatchAndWait (0x40BC20..0x40BDDB) to reveal real caller subsystem in [JobWaitMap].
+                if (is_jobwait_wrapper_rva_245(rva)) {
+                    void* frames[3]{};
+                    const USHORT captured = RtlCaptureStackBackTrace(2, 3, frames, nullptr);
+                    track_rva = select_jobwait_unwound_rva_245(
+                        static_cast<uint32_t>(rva), frames, captured, base_addr, g_exe_size);
+                }
+                record_jobwait_other_rva(track_rva, dt_ticks);
+            }
         }
     }
     return ret;
@@ -1681,12 +1812,13 @@ bool __fastcall hooked_script_vm_simulate(void* script_vm, float delta_t, float 
         if (cfg.enabled != 0 && cfg.sqf_sched_limiter_enabled != 0) {
             const float target_ms = (cfg.target_fps >= 20.0f) ? (1000.0f / cfg.target_fps) : 16.67f;
             const float avg_ms = g_last_avg_frame_ms.load(std::memory_order_relaxed);
-            const float max_frame_budget_ms = std::clamp(cfg.sqf_sched_budget_ms, 0.5f, 6.0f);
+            // v0.9.25 P1: Firmer adaptive clamp (>20.0ms -> 1.2ms, >16.5ms -> 1.5ms)
+            const float max_frame_budget_ms = clamp_sqf_sched_budget_ms(cfg.sqf_sched_budget_ms, avg_ms);
             const double spent_sched_ms =
                 static_cast<double>(g_acc_sqf_sched_ticks.load(std::memory_order_relaxed)) * g_qpc_to_ms;
 
             // Clamp per-script spawn budget when frame time exceeds target or scheduled budget is nearly spent
-            if (avg_ms > target_ms * 1.05f || spent_sched_ms > max_frame_budget_ms * 0.75) {
+            if (avg_ms > 16.5f || avg_ms > target_ms * 1.05f || spent_sched_ms > max_frame_budget_ms * 0.75) {
                 const float rem_ms = std::max(0.5f, max_frame_budget_ms - static_cast<float>(spent_sched_ms));
                 const float cap_sec = rem_ms * 0.001f;
                 if (eff_budget > cap_sec) {
@@ -1793,6 +1925,44 @@ void* __fastcall hooked_eh_item_evaluate(void* eh_code, void* out_ret, void* gam
         return g_orig_eh_item_eval(eh_code, out_ret, game_state);
     }
 
+    // v0.9.21: Native C++ AI Group Offload & Exact HC/Group Counter (zero Intercept dependency)
+    // Runs on the authoritative Main Thread inside EachFrame evaluation whenever NetworkServer is active.
+    static thread_local bool tl_in_native_hc_eval = false;
+    if (!tl_in_native_hc_eval && game_state != nullptr && g_orig_eh_item_eval != nullptr &&
+        g_pub_net_server_active.load(std::memory_order_relaxed)) {
+        const SharedConfigPod hc_cfg = read_cfg_lockfree();
+        if (hc_cfg.enabled != 0 && hc_cfg.hc_enabled != 0 &&
+            !g_bench_bypass.load(std::memory_order_relaxed)) {
+            LARGE_INTEGER now_qpc{};
+            QueryPerformanceCounter(&now_qpc);
+            const double elapsed_s = (g_last_hc_transfer_qpc > 0 && now_qpc.QuadPart > static_cast<LONGLONG>(g_last_hc_transfer_qpc))
+                ? (static_cast<double>(now_qpc.QuadPart - static_cast<LONGLONG>(g_last_hc_transfer_qpc)) * g_qpc_to_ms * 0.001)
+                : 999.0;
+            const double interval_s = std::clamp<double>(hc_cfg.hc_rebalance_interval_sec, 3.0, 20.0);
+            if (elapsed_s >= interval_s) {
+                g_last_hc_transfer_qpc = static_cast<uint64_t>(now_qpc.QuadPart);
+                tl_in_native_hc_eval = true;
+                int live_hcs = 0;
+                int remote_groups = 0;
+                const int ok = seh_exec_native_hc_transfer(game_state, &live_hcs, &remote_groups);
+                tl_in_native_hc_eval = false;
+                if (ok > 0) {
+                    const uint8_t prev_hc = g_pub_hc_connected_count.exchange(
+                        static_cast<uint8_t>(std::clamp(live_hcs, 0, 16)), std::memory_order_relaxed);
+                    const uint32_t prev_grp = g_pub_hc_groups_transferred.exchange(
+                        static_cast<uint32_t>(std::max(0, remote_groups)), std::memory_order_relaxed);
+                    if (prev_hc != static_cast<uint8_t>(live_hcs) || prev_grp != static_cast<uint32_t>(remote_groups)) {
+                        char hmsg[160];
+                        std::snprintf(hmsg, sizeof(hmsg),
+                            "HCs conectados: %d | Grupos IA ativos nos HCs: %d",
+                            live_hcs, remote_groups);
+                        Logger::instance().info("NativeHC", hmsg);
+                    }
+                }
+            }
+        }
+    }
+
     int32_t handler_id = -1;
     uint8_t is_compiled = 0;
     char src_buf[64]{};
@@ -1803,8 +1973,9 @@ void* __fastcall hooked_eh_item_evaluate(void* eh_code, void* out_ret, void* gam
     g_acc_eachframe_handlers.fetch_add(1, std::memory_order_relaxed);
 
     const SharedConfigPod cfg = read_cfg_lockfree();
-    const bool bypass = g_bench_bypass.load(std::memory_order_relaxed) ||
-                        cfg.enabled == 0 || cfg.eachframe_limiter_enabled == 0;
+    const bool master_active = !g_bench_bypass.load(std::memory_order_relaxed) && cfg.enabled != 0;
+    const bool bypass = !master_active || cfg.eachframe_limiter_enabled == 0;
+    const uint32_t hc_groups_now = g_pub_hc_groups_transferred.load(std::memory_order_relaxed);
     const uint8_t user_ov = lookup_user_eachframe_override(cfg, handler_id);
     const float avg_ms = g_last_avg_frame_ms.load(std::memory_order_relaxed);
     const float target_ms = (cfg.target_fps >= 20.0f) ? (1000.0f / cfg.target_fps) : 16.67f;
@@ -1836,19 +2007,26 @@ void* __fastcall hooked_eh_item_evaluate(void* eh_code, void* out_ret, void* gam
 
         if (slot >= 0) {
             auto& e = g_eachframe_pool[slot];
-            if (!bypass && is_compiled != 0) {
-                if (user_ov >= 1 && user_ov <= 4) {
+            if (master_active && is_compiled != 0) {
+                if (!bypass && user_ov >= 1 && user_ov <= 4) {
                     eff_div = user_ov;
-                } else if (cfg.eachframe_auto_throttle != 0 && !e.whitelisted &&
-                           avg_ms > target_ms * 1.05f &&
-                           e.ema_ms >= cfg.eachframe_heavy_threshold_ms) {
-                    const uint8_t max_d = std::clamp<uint8_t>(cfg.eachframe_max_divisor, 2u, 4u);
-                    if (e.ema_ms >= cfg.eachframe_heavy_threshold_ms * 2.5f) {
-                        eff_div = max_d;
-                    } else if (e.ema_ms >= cfg.eachframe_heavy_threshold_ms * 1.5f) {
-                        eff_div = std::min<uint8_t>(max_d, 3u);
-                    } else {
-                        eff_div = 2u;
+                } else {
+                    // v0.9.25 P2: Safe 1/4 decimation of orphan babe_ai_em_fnc_noclipmain when AI runs on HC
+                    // (never decimates emr_main_fnc_updateWalkableSurface or cba_common_fnc_onFrame).
+                    const uint8_t hc_div = compute_eachframe_hc_decimation(e.source, hc_groups_now);
+                    if (hc_div > 1u) {
+                        eff_div = hc_div;
+                    } else if (!bypass && cfg.eachframe_auto_throttle != 0 && !e.whitelisted &&
+                               avg_ms > target_ms * 1.05f &&
+                               e.ema_ms >= cfg.eachframe_heavy_threshold_ms) {
+                        const uint8_t max_d = std::clamp<uint8_t>(cfg.eachframe_max_divisor, 2u, 4u);
+                        if (e.ema_ms >= cfg.eachframe_heavy_threshold_ms * 2.5f) {
+                            eff_div = max_d;
+                        } else if (e.ema_ms >= cfg.eachframe_heavy_threshold_ms * 1.5f) {
+                            eff_div = std::min<uint8_t>(max_d, 3u);
+                        } else {
+                            eff_div = 2u;
+                        }
                     }
                 }
             }
@@ -2259,7 +2437,11 @@ struct PostSimTlsCtx {
 };
 thread_local PostSimTlsCtx tl_post_sim_ctx{};
 
-bool seh_read_camera_pos(const uint8_t* exe_base, Vec3* out_cam) noexcept {
+bool seh_read_camera_pos(const uint8_t* exe_base,
+                         Vec3* out_cam,
+                         float* out_planes = nullptr,
+                         bool* out_planes_ok = nullptr) noexcept {
+    if (out_planes_ok) *out_planes_ok = false;
     if (!exe_base || !out_cam) return false;
     __try {
         const uintptr_t gworld = g_active.gworld ? *reinterpret_cast<const uintptr_t*>(exe_base + g_active.gworld) : 0u;
@@ -2269,8 +2451,24 @@ bool seh_read_camera_pos(const uint8_t* exe_base, Vec3* out_cam) noexcept {
         const Vec3 p = *reinterpret_cast<const Vec3*>(cam_frame + 0x2Cu);
         if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) return false;
         *out_cam = p;
+        if (out_planes) {
+            const Vec3 cam_dir = *reinterpret_cast<const Vec3*>(cam_frame + 0x20u);
+            const float* src_planes = reinterpret_cast<const float*>(cam_frame + 0x1E8u);
+            bool all_finite = true;
+            for (int i = 0; i < 24; ++i) {
+                const float v = src_planes[i];
+                if (!std::isfinite(v)) {
+                    all_finite = false;
+                    break;
+                }
+                out_planes[i] = v;
+            }
+            const bool valid = all_finite && validate_frustum_planes(out_planes, p, cam_dir);
+            if (out_planes_ok) *out_planes_ok = valid;
+        }
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (out_planes_ok) *out_planes_ok = false;
         return false;
     }
 }
@@ -2344,15 +2542,20 @@ void __fastcall hooked_post_sim_entities(void* world, float dt, const Rv4Pmf16* 
     tl_post_sim_ctx = prev_ctx;
 }
 
-// v0.9.16: Native Entity::SimulateStep (0x10F89D0) distance-based step-rate LOD.
+// v0.9.16 / v0.9.27: Native Entity::SimulateStep (0x10F89D0) distance + 6-plane frustum step-rate LOD.
 // Usa o acumulador nativo da engine (*(float*)(ent + 452)) e nunca altera entidades no raio proximo.
 // Retorna true se a entidade foi adiada (acumulador atualizado); false para chamar original.
 bool seh_try_defer_entity_sim_step(void* ent,
                                    float dt,
                                    const Vec3& cam_pos,
+                                   const float* frustum_planes,
                                    float near_m,
                                    float avg_ms,
-                                   float target_ms) noexcept {
+                                   float target_ms,
+                                   bool* out_frustum_tested,
+                                   bool* out_frustum_outside) noexcept {
+    if (out_frustum_tested) *out_frustum_tested = false;
+    if (out_frustum_outside) *out_frustum_outside = false;
     __try {
         auto* raw = reinterpret_cast<uint8_t*>(ent);
         const uint8_t flags = raw[461];
@@ -2376,7 +2579,15 @@ bool seh_try_defer_entity_sim_step(void* ent,
         const float dz = ez - cam_pos.z;
         const float dist_sq = dx * dx + dy * dy + dz * dz;
 
-        const float min_step = compute_entity_sim_min_step_sec(dist_sq, near_m, avg_ms, target_ms);
+        bool in_frustum = true;
+        if (frustum_planes != nullptr) {
+            const bool outside = is_sphere_outside_frustum(frustum_planes, ex, ey, ez, 8.0f);
+            in_frustum = !outside;
+            if (out_frustum_tested) *out_frustum_tested = true;
+            if (out_frustum_outside) *out_frustum_outside = outside;
+        }
+
+        const float min_step = compute_entity_sim_min_step_sec(dist_sq, near_m, avg_ms, target_ms, in_frustum);
         if (min_step <= 0.0f) return false;
 
         auto* accum_ptr = reinterpret_cast<float*>(raw + 452u);
@@ -2415,19 +2626,457 @@ void __fastcall hooked_entity_sim_step(void* ent, float dt, uint32_t tier) {
         g_orig_entity_sim_step(ent, dt, tier);
         return;
     }
+    const bool frustum_active = (cfg.frustum_lod_enabled != 0) &&
+                                g_cached_frustum_valid.load(std::memory_order_acquire);
     const float avg_ms = g_last_avg_frame_ms.load(std::memory_order_relaxed);
     const float target_ms = (cfg.target_fps >= 20.0f) ? (1000.0f / cfg.target_fps) : 16.67f;
-    if (avg_ms <= target_ms * 1.04f) {
+    if (!frustum_active && avg_ms <= target_ms * 1.04f) {
         g_orig_entity_sim_step(ent, dt, tier);
         return;
     }
     const float near_m = std::max(cfg.engine_near_full_sim_dist_m, 300.0f);
-    if (seh_try_defer_entity_sim_step(ent, dt, g_cached_cam_pos, near_m, avg_ms, target_ms)) {
+    const float* planes_ptr = frustum_active ? g_cached_frustum_planes : nullptr;
+    bool frust_tested = false;
+    bool frust_outside = false;
+    const bool deferred = seh_try_defer_entity_sim_step(
+        ent, dt, g_cached_cam_pos, planes_ptr, near_m, avg_ms, target_ms, &frust_tested, &frust_outside);
+    if (frust_tested) {
+        g_acc_frustum_tested.fetch_add(1, std::memory_order_relaxed);
+        if (frust_outside) {
+            g_acc_frustum_culled.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    if (deferred) {
         g_acc_entsim_lod_skip.fetch_add(1, std::memory_order_relaxed);
         return;
     }
     g_acc_entsim_lod_run.fetch_add(1, std::memory_order_relaxed);
     g_orig_entity_sim_step(ent, dt, tier);
+}
+
+// v0.9.18: Ponte HC Universal (NetworkServer::Init 0x0F164D0 + NetworkManager::CreateServer 0x0E03580)
+// Injeta 127.0.0.1 em NetworkServer+0x9D0 (headlessClients[]) e desativa kickDuplicate (+0x785=0)
+// para qualquer Host LAN aceitar Headless Clients locais sem server.cfg nem kick de SteamID duplicado.
+bool seh_unlock_host_lan_hc(void* net_server, bool* out_added_ip) noexcept {
+    if (out_added_ip) *out_added_ip = false;
+    if (!net_server || !g_fn_net_addr_set_ipv4 || !g_fn_net_server_add_hc_ip) return false;
+    __try {
+        auto* raw = reinterpret_cast<uint8_t*>(net_server);
+        const int32_t cur_hc_count = *reinterpret_cast<const int32_t*>(raw + 2520u);
+        if (cur_hc_count == 0) {
+            alignas(16) uint8_t ipv6_mapped[16]{};
+            g_fn_net_addr_set_ipv4(ipv6_mapped, 0x7F000001u); // 127.0.0.1
+            g_fn_net_server_add_hc_ip(raw + 2512u, ipv6_mapped);
+            if (out_added_ip) *out_added_ip = true;
+        }
+        // Desativa kickDuplicate (NetworkServer+1925) para HC com a mesma conta Steam entrar em 127.0.0.1
+        raw[1925u] = 0u;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+uint8_t __fastcall hooked_network_server_init(void* net_server, void** cfg_rstr) {
+    const uint8_t ret = g_orig_net_server_init(net_server, cfg_rstr);
+    const SharedConfigPod cfg = read_cfg_lockfree();
+    if (cfg.enabled != 0 && !g_bench_bypass.load(std::memory_order_relaxed) && net_server != nullptr) {
+        bool added_ip = false;
+        if (seh_unlock_host_lan_hc(net_server, &added_ip)) {
+            Logger::instance().info("NetBridge",
+                added_ip
+                    ? "Host LAN liberado p/ HC local: 127.0.0.1 injetado em NetworkServer+0x9D0 | kickDuplicate=0"
+                    : "NetworkServer::Init: headlessClients ja populado | kickDuplicate=0 garantido");
+        }
+    }
+    return ret;
+}
+
+// Gatilho opt-in (Main Thread) para criar NetworkServer + UDP loopback (127.0.0.1) via 0x0E03580.
+// Retorna: 1=criado agora, 2=ja existia servidor (desbloqueado), 0=nao aplicavel/falhou.
+int seh_try_create_loopback_server(const uint8_t* exe_base, uint16_t port) noexcept {
+    if (!exe_base || g_active.gnetwork_mgr == 0 || !g_fn_net_mgr_create_srv) return 0;
+    __try {
+        void* net_mgr = *reinterpret_cast<void* const*>(exe_base + g_active.gnetwork_mgr);
+        if (reinterpret_cast<uintptr_t>(net_mgr) < 0x10000u) return 0;
+        auto* mgr_raw = reinterpret_cast<uint8_t*>(net_mgr);
+        void* existing_srv = *reinterpret_cast<void* const*>(mgr_raw + 80u);
+        void* existing_cli = *reinterpret_cast<void* const*>(mgr_raw + 88u);
+        if (existing_srv != nullptr) {
+            bool added = false;
+            seh_unlock_host_lan_hc(existing_srv, &added);
+            return 2;
+        }
+        if (existing_cli != nullptr) {
+            return 0; // Ja conectado como cliente a outro servidor
+        }
+        void* null_name = nullptr;
+        void* null_pass = nullptr;
+        void* null_cfg  = nullptr;
+        const uint8_t ok = g_fn_net_mgr_create_srv(
+            net_mgr, &null_name, &null_pass, 8, 1u /*loopback*/, static_cast<uint32_t>(port), 0u /*isDedicated*/, &null_cfg, 0u);
+        void* new_srv = *reinterpret_cast<void* const*>(mgr_raw + 80u);
+        if (new_srv != nullptr) {
+            bool added = false;
+            seh_unlock_host_lan_hc(new_srv, &added);
+            return 1;
+        }
+        return ok ? 1 : 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -1;
+    }
+}
+
+// v0.9.19: Escaneia *(GNetworkManager+0x50) (NetworkServer) 1x/s na Main Thread:
+// 1. Auto-desbloqueia qualquer novo Host LAN (127.0.0.1 em +0x9D0 + kickDuplicate=0)
+// 2. Le NetworkServer+0x2E0 (players[], stride 104, flags +72 & 0x08 = Headless, ownerId +20)
+void seh_scan_net_server_and_auto_unlock(const uint8_t* exe_base, bool auto_unlock) noexcept {
+    if (!exe_base || g_active.gnetwork_mgr == 0) {
+        g_pub_net_server_active.store(false, std::memory_order_relaxed);
+        g_pub_net_hc_bridge_unlocked.store(false, std::memory_order_relaxed);
+        g_pub_hc_connected_count.store(0, std::memory_order_relaxed);
+        g_hc_owner_count = 0;
+        g_last_unlocked_net_server = nullptr;
+        return;
+    }
+    __try {
+        void* net_mgr = *reinterpret_cast<void* const*>(exe_base + g_active.gnetwork_mgr);
+        if (reinterpret_cast<uintptr_t>(net_mgr) < 0x10000u) {
+            g_pub_net_server_active.store(false, std::memory_order_relaxed);
+            g_pub_net_hc_bridge_unlocked.store(false, std::memory_order_relaxed);
+            g_pub_hc_connected_count.store(0, std::memory_order_relaxed);
+            g_hc_owner_count = 0;
+            g_last_unlocked_net_server = nullptr;
+            return;
+        }
+        auto* mgr_raw = reinterpret_cast<uint8_t*>(net_mgr);
+        void* net_srv = *reinterpret_cast<void* const*>(mgr_raw + 80u);
+        if (reinterpret_cast<uintptr_t>(net_srv) < 0x10000u) {
+            g_pub_net_server_active.store(false, std::memory_order_relaxed);
+            g_pub_net_hc_bridge_unlocked.store(false, std::memory_order_relaxed);
+            g_pub_hc_connected_count.store(0, std::memory_order_relaxed);
+            g_hc_owner_count = 0;
+            g_last_unlocked_net_server = nullptr;
+            return;
+        }
+
+        g_pub_net_server_active.store(true, std::memory_order_relaxed);
+
+        // Auto-unlock automatico (Host LAN nao passa por NetworkServer::Init 0x0F164D0)
+        if (auto_unlock && net_srv != g_last_unlocked_net_server) {
+            bool added_ip = false;
+            if (seh_unlock_host_lan_hc(net_srv, &added_ip)) {
+                g_last_unlocked_net_server = net_srv;
+                g_pub_net_hc_bridge_unlocked.store(true, std::memory_order_relaxed);
+                Logger::instance().info("NetBridge",
+                    added_ip
+                        ? "Auto-Unlock Host LAN: 127.0.0.1 injetado em NetworkServer+0x9D0 | kickDuplicate=0"
+                        : "Auto-Unlock Host LAN: headlessClients ja populado | kickDuplicate=0 garantido");
+            }
+        } else if (net_srv == g_last_unlocked_net_server) {
+            g_pub_net_hc_bridge_unlocked.store(true, std::memory_order_relaxed);
+        }
+
+        // Contagem exata de HCs conectados e grupos IA nos HCs agora vem do NativeHC (GameDataScalar +0x18),
+        // evitando contar slots vazios HeadlessClient_F do mission.sqm em NetworkServer+0x2E0.
+        g_hc_owner_count = 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        // Nao propaga excecao
+    }
+}
+
+// v0.9.19: Executa transfer nativo de grupos de IA via EventHandlerItem::Evaluate (0x04D5560)
+// usando os ownerIds exatos lidos de NetworkServer+0x2E0. Zero dependencia de Intercept/@a3perf.
+struct NativeStaticRString {
+    int32_t ref_count;
+    int32_t pad;
+    uint64_t length;
+    char text[2048];
+};
+
+struct NativeFakeEhItem {
+    int32_t id;
+    int32_t pad0;
+    NativeStaticRString* rstr;
+    uint8_t compiled;
+    uint8_t pad1[7];
+    uint8_t compiled_code[384];
+};
+
+int seh_exec_native_hc_transfer(void* game_state, int* out_live_hcs, int* out_remote_groups) noexcept {
+    if (out_live_hcs) *out_live_hcs = 0;
+    if (out_remote_groups) *out_remote_groups = 0;
+    if (!game_state || !g_orig_eh_item_eval) return 0;
+
+    static NativeStaticRString s_rstr{};
+    static NativeFakeEhItem s_item{};
+    static bool s_initialized = false;
+
+    if (!s_initialized) {
+        std::memset(&s_item, 0, sizeof(s_item));
+        s_rstr.ref_count = 0x1000000; // Imortal (nunca liberado pelo motor)
+        s_rstr.pad = 0;
+        // v0.9.24: Resolve HCs conectados reais (owner > 2) via entities "HeadlessClient_F" OU getUserInfo (param [9,[]]),
+        // exclui grupos com jogadores ou cujo lider esteja em veiculo com jogador, aplica protecao Anti-Ping-Pong
+        // (max 3 tentativas por grupo via 'a3p_hc_t'), e retorna (_n * 10000 + _remote).
+        const int n = std::snprintf(s_rstr.text, sizeof(s_rstr.text),
+            "if(!isServer)exitWith{0};"
+            "private _ids=(entities 'HeadlessClient_F') apply {owner _x} select {_x>2};"
+            "if(_ids isEqualTo [])then{"
+            "{private _u=getUserInfo _x;private _r=_u param[9,[]];"
+            "if((_u param[1,0])>2&&{_r isEqualType []}&&{'Headless' in _r})then{_ids pushBack(_u select 1);};"
+            "}forEach allUsers;};"
+            "private _n=count _ids;private _i=0;"
+            "if(_n>0)then{{"
+            "if(!isNull _x&&{local _x}&&{count units _x>0}&&{{isPlayer _x}count units _x==0}&&{({isPlayer _x} count crew vehicle leader _x)==0})then{"
+            "private _t=_x getVariable ['a3p_hc_t',0];"
+            "if(_t<3)then{_x setVariable ['a3p_hc_t',_t+1];_x setGroupOwner(_ids select(_i mod _n));_i=_i+1;};};"
+            "}forEach allGroups;};"
+            "(_n*10000)+({groupOwner _x>2}count allGroups)");
+        s_rstr.length = (n > 0 && static_cast<size_t>(n) < sizeof(s_rstr.text))
+            ? static_cast<uint64_t>(n) : static_cast<uint64_t>(std::strlen(s_rstr.text));
+        s_item.id = 999999;
+        s_item.rstr = &s_rstr;
+        s_item.compiled = 0;
+        s_initialized = true;
+    }
+
+    __try {
+        alignas(16) uintptr_t out_val[2]{0, 0};
+        g_orig_eh_item_eval(&s_item, out_val, game_state);
+        int ok = 0;
+        if (out_val[1] > 0x10000u && out_val[1] < 0x00007FFFFFFFFFFFu) {
+            // GameDataScalar layout (provado em 0x0324AB0.c):
+            // +0x00 vtbl, +0x08 refCount (int32), +0x10 GameData vtbl, +0x18 (24) float value
+            const float fval = *reinterpret_cast<const float*>(out_val[1] + 24u);
+            if (fval >= 0.0f && fval <= 169999.0f) {
+                const int packed = static_cast<int>(fval + 0.5f);
+                if (out_live_hcs) *out_live_hcs = packed / 10000;
+                if (out_remote_groups) *out_remote_groups = packed % 10000;
+                ok = 1;
+            }
+            // Release GameData refcount cleanly (matches 0x0196A00.c:555-556)
+            auto* ref_ptr = reinterpret_cast<volatile LONG*>(out_val[1] + 8u);
+            if (_InterlockedExchangeAdd(ref_ptr, -1) == 1) {
+                auto** vtbl = *reinterpret_cast<void***>(out_val[1]);
+                if (vtbl && vtbl[1]) {
+                    using FnDtor = void(__fastcall*)(void*);
+                    reinterpret_cast<FnDtor>(vtbl[1])(reinterpret_cast<void*>(out_val[1]));
+                }
+            }
+        }
+        return ok;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
+// v0.9.28 Fase 1: Governador PID Visual Nativo (Main Thread, rate-limit >= 500ms).
+// Le valores ativos reais dos globais 0x258E4FC (ObjVD) e 0x258E508 (ShdVD) com fallback
+// para GWorld+0x372C/+0x3730 quando <= 0 (pois GWorld+0x372C/+0x3730 ficam 0.0f ate script escrever).
+// Propaga via 0x13A4370 (ObjVD) e 0x08CADC0 (ShdVD). NUNCA altera TerrainViewDistance (+0x3724 / 0x258E4F8).
+bool seh_tick_visual_pid(const uint8_t* exe_base,
+                         float avg_ms,
+                         float* out_obj_vd,
+                         float* out_shd_vd,
+                         bool* out_changed) noexcept {
+    if (out_changed) *out_changed = false;
+    if (!exe_base || g_active.gworld == 0 || g_active.vis_struct_global == 0 ||
+        !g_fn_propagate_obj_vd || !g_fn_propagate_shd_vd) {
+        return false;
+    }
+    __try {
+        void* gworld = *reinterpret_cast<void* const*>(exe_base + g_active.gworld);
+        if (reinterpret_cast<uintptr_t>(gworld) < 0x10000u) return false;
+        auto* gw = reinterpret_cast<uint8_t*>(gworld);
+        const uint8_t* vis_base = exe_base + g_active.vis_struct_global; // 0x258E4F8
+        float cur_obj_vd = *reinterpret_cast<const float*>(vis_base + 0x04u); // 0x258E4FC
+        float cur_shd_vd = *reinterpret_cast<const float*>(vis_base + 0x10u); // 0x258E508
+        if (!std::isfinite(cur_obj_vd) || cur_obj_vd <= 0.0f) {
+            cur_obj_vd = *reinterpret_cast<const float*>(gw + 0x372Cu);
+        }
+        if (!std::isfinite(cur_shd_vd) || cur_shd_vd <= 0.0f) {
+            cur_shd_vd = *reinterpret_cast<const float*>(gw + 0x3730u);
+        }
+        if (!std::isfinite(cur_obj_vd) || cur_obj_vd < 100.0f || cur_obj_vd > 15000.0f ||
+            !std::isfinite(cur_shd_vd) || cur_shd_vd < 10.0f || cur_shd_vd > 2000.0f) {
+            return false;
+        }
+        const VisualPidOutput pid = compute_visual_pid(avg_ms, 16.0f, cur_obj_vd, cur_shd_vd);
+        if (pid.changed) {
+            *reinterpret_cast<float*>(gw + 0x372Cu) = pid.obj_vd_m;
+            *reinterpret_cast<float*>(gw + 0x3730u) = pid.shd_vd_m;
+            g_fn_propagate_obj_vd(gworld);
+            g_fn_propagate_shd_vd(const_cast<uint8_t*>(vis_base), pid.shd_vd_m);
+        }
+        // Sempre publicar os metros reais (mesmo quando pid.changed == false dentro da deadband)
+        if (out_obj_vd) *out_obj_vd = pid.changed ? pid.obj_vd_m : cur_obj_vd;
+        if (out_shd_vd) *out_shd_vd = pid.changed ? pid.shd_vd_m : cur_shd_vd;
+        if (out_changed) *out_changed = pid.changed;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// v0.9.27 Fase 2: Helpers SEH para Ponte Dedicated Transparente + Classificador SP/MP
+bool seh_copy_rstring_slot(void* const* rstr_slot, char* dst, size_t dst_sz) noexcept {
+    if (!dst || dst_sz == 0) return false;
+    dst[0] = '\0';
+    if (!rstr_slot) return false;
+    __try {
+        const void* p = *rstr_slot;
+        if (reinterpret_cast<uintptr_t>(p) < 0x10000u) return false;
+        const char* s = reinterpret_cast<const char*>(p) + 0x10;
+        size_t i = 0;
+        for (; i + 1 < dst_sz && s[i] != '\0'; ++i) {
+            dst[i] = s[i];
+        }
+        dst[i] = '\0';
+        return i > 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        dst[0] = '\0';
+        return false;
+    }
+}
+
+bool seh_read_world_mode_and_campaign(const uint8_t* exe_base,
+                                      int32_t* out_world_mode,
+                                      char* out_campaign,
+                                      size_t cap) noexcept {
+    if (out_world_mode) *out_world_mode = 0;
+    if (out_campaign && cap > 0) out_campaign[0] = '\0';
+    if (!exe_base) return false;
+    __try {
+        if (g_active.gworld != 0) {
+            const uintptr_t gworld = *reinterpret_cast<const uintptr_t*>(exe_base + g_active.gworld);
+            if (gworld >= 0x10000u && out_world_mode) {
+                *out_world_mode = *reinterpret_cast<const int32_t*>(gworld + 0x1BE8u);
+            }
+        }
+        if (g_active.gcampaign_dir != 0 && out_campaign && cap > 0) {
+            auto* const* camp_slot = reinterpret_cast<void* const*>(exe_base + g_active.gcampaign_dir);
+            seh_copy_rstring_slot(camp_slot, out_campaign, cap);
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool seh_read_mission_header_info(void* this_nm,
+                                  int32_t* out_max_players,
+                                  char* out_srv_tpl,
+                                  size_t cap) noexcept {
+    if (out_max_players) *out_max_players = 0;
+    if (out_srv_tpl && cap > 0) out_srv_tpl[0] = '\0';
+    if (!this_nm) return false;
+    __try {
+        if (g_fn_net_get_mission_hdr && out_max_players) {
+            void* hdr = g_fn_net_get_mission_hdr(this_nm);
+            if (reinterpret_cast<uintptr_t>(hdr) >= 0x10000u) {
+                *out_max_players = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(hdr) + 0x20u);
+            }
+        }
+        if (out_srv_tpl && cap > 0) {
+            const uintptr_t srv = *reinterpret_cast<const uintptr_t*>(reinterpret_cast<const uint8_t*>(this_nm) + 0x50u);
+            if (srv >= 0x10000u) {
+                auto* const* tpl_slot = reinterpret_cast<void* const*>(srv + 0x90u);
+                seh_copy_rstring_slot(tpl_slot, out_srv_tpl, cap);
+            }
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void __fastcall hooked_net_select_mission(void* this_nm,
+                                          int a2,
+                                          void** a3,
+                                          uint8_t a4,
+                                          char a5,
+                                          void** a6,
+                                          char a7,
+                                          int64_t a8) {
+    // CRITICAL ABI (#44): a3 e a6 sao RString callee-destroys!
+    // Ler *a3+0x10 e *a6+0x10 sob SEH ANTES de chamar a original.
+    char tpl_a3[128]{};
+    char tpl_a6[128]{};
+    seh_copy_rstring_slot(a3, tpl_a3, sizeof(tpl_a3));
+    seh_copy_rstring_slot(a6, tpl_a6, sizeof(tpl_a6));
+
+    int32_t world_mode = 0;
+    char campaign_dir[128]{};
+    seh_read_world_mode_and_campaign(g_exe_base, &world_mode, campaign_dir, sizeof(campaign_dir));
+
+    g_orig_net_select_mission(this_nm, a2, a3, a4, a5, a6, a7, a8);
+
+    const SharedConfigPod cfg = read_cfg_lockfree();
+    if (cfg.enabled == 0 || g_bench_bypass.load(std::memory_order_relaxed) ||
+        cfg.dedicated_auto_route == 0 ||
+        g_pub_dual_route_mode.load(std::memory_order_relaxed) == 2u) {
+        return;
+    }
+
+    int32_t max_players = 0;
+    char srv_tpl[128]{};
+    seh_read_mission_header_info(this_nm, &max_players, srv_tpl, sizeof(srv_tpl));
+
+    const char* chosen_tpl = (srv_tpl[0] != '\0') ? srv_tpl : ((tpl_a3[0] != '\0') ? tpl_a3 : tpl_a6);
+    if (classify_mission_for_dedicated(world_mode, campaign_dir, chosen_tpl, max_players)) {
+        {
+            std::lock_guard<std::mutex> lk(g_dual_route_mutex);
+            std::snprintf(g_pub_dedicated_mission_template, sizeof(g_pub_dedicated_mission_template), "%s", chosen_tpl);
+        }
+        LARGE_INTEGER now_qpc{};
+        QueryPerformanceCounter(&now_qpc);
+        g_dedicated_req_start_qpc = static_cast<uint64_t>(now_qpc.QuadPart);
+        const uint32_t next_id = g_pub_dedicated_req_id.fetch_add(1, std::memory_order_acq_rel) + 1u;
+        g_pub_dedicated_req_state.store(1u, std::memory_order_release);
+
+        char dmsg[256];
+        std::snprintf(dmsg, sizeof(dmsg),
+            "[DualRoute] MP mission '%s' (mode=%d maxP=%d req=%u) -> requesting DedicatedCCX1",
+            chosen_tpl, world_mode, max_players, next_id);
+        Logger::instance().info("DualRoute", dmsg);
+    } else {
+        g_pub_dual_route_mode.store(1u, std::memory_order_relaxed);
+        g_pub_dedicated_req_state.store(3u, std::memory_order_release);
+        char dmsg[256];
+        std::snprintf(dmsg, sizeof(dmsg),
+            "[DualRoute] SP/incompatible mission '%s' (mode=%d maxP=%d) -> fallback Host+HC",
+            chosen_tpl, world_mode, max_players);
+        Logger::instance().info("DualRoute", dmsg);
+    }
+}
+
+bool seh_redirect_to_dedicated(const uint8_t* exe_base, uint16_t port) noexcept {
+    if (!exe_base || g_active.gnetwork_mgr == 0 || !g_fn_net_done || !g_fn_connect_cmdline) {
+        return false;
+    }
+    static NativeStaticRString s_ip_rstr{};
+    static bool s_ip_init = false;
+    if (!s_ip_init) {
+        std::memset(&s_ip_rstr, 0, sizeof(s_ip_rstr));
+        s_ip_rstr.ref_count = 0x1000000; // Imortal: _InterlockedExchangeAdd(-1) nunca chega a 1
+        s_ip_rstr.pad = 0;
+        std::memcpy(s_ip_rstr.text, "127.0.0.1", 10);
+        s_ip_rstr.length = 9;
+        s_ip_init = true;
+    }
+    __try {
+        void* nm = *reinterpret_cast<void* const*>(exe_base + g_active.gnetwork_mgr);
+        if (reinterpret_cast<uintptr_t>(nm) < 0x10000u) return false;
+        g_fn_net_done(nm);
+        s_ip_rstr.ref_count = 0x1000000;
+        void* ip_ptr = &s_ip_rstr;
+        void* null_pass = nullptr;
+        g_fn_connect_cmdline(&ip_ptr, static_cast<uint32_t>(port), &null_pass);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
 }
 
 bool call_sim_ent_tier_seh(void* ent, float dt, uint32_t tier, uint32_t* out_code, uint64_t* out_addr) noexcept {
@@ -2830,15 +3479,14 @@ uint8_t Rv4EngineHooks::install() {
         g_fn_worker_ctx_init = g_active.worker_ctx ? reinterpret_cast<FnWorkerCtxInit>(const_cast<uint8_t*>(g_exe_base + g_active.worker_ctx)) : nullptr;
         g_fn_worker_thread_spawn = g_active.worker_spawn ? reinterpret_cast<FnWorkerThreadSpawn>(const_cast<uint8_t*>(g_exe_base + g_active.worker_spawn)) : nullptr;
         g_addr_enfworkshort_loop = g_active.enf_loop ? const_cast<uint8_t*>(g_exe_base + g_active.enf_loop) : nullptr;
-        void* addr_gwc = const_cast<uint8_t*>(g_exe_base + g_active.get_worker_count);
-        if (MH_CreateHook(addr_gwc, reinterpret_cast<void*>(&hooked_get_worker_count),
-                          reinterpret_cast<void**>(&g_orig_get_worker_count)) == MH_OK &&
-            MH_EnableHook(addr_gwc) == MH_OK) {
-            g_target_get_worker_count = addr_gwc;
-        }
         g_jobmgr_unlock_capable.store(true, std::memory_order_release);
         Logger::instance().info("CPUUnlock",
             "GJobManager CPU Unlocker pronto (+0x3FC900 / +0x3FEB20 / +0x3FE7B0 / +0x400150) — aguardando primeiro frame para expandir enfWorkShort");
+    }
+    if ((sig.get_worker_count_ok || sig.jobmgr_unlock_ok) && g_active.get_worker_count != 0) {
+        // v0.9.26 hotfix: do NOT hook GJobManager::GetWorkerCount (0x0040B0C0); keep native worker count intact.
+        Logger::instance().info("JobMgr",
+            "GJobManager::GetWorkerCount hook DESATIVADO (v0.9.26: preserva workers nativos sem flicker de sombra/terreno)");
     }
 
     // v0.9.16: Native EachFrame MissionEventHandler Profiler & Selective Auto-Throttle
@@ -2875,6 +3523,61 @@ uint8_t Rv4EngineHooks::install() {
                 "v0.9.16 Hook Entity::SimulateStep LOD nativo instalado (+0x10F89D0): step-rate por distancia com acumulador dt nativo");
         } else {
             Logger::instance().warn("RV4Hooks", "v0.9.16 Falha ao instalar hook Entity::SimulateStep (+0x10F89D0)");
+        }
+    }
+    // v0.9.18: Ponte HC Universal (NetworkServer::Init 0x0F164D0 + CreateServer 0x0E03580)
+    if (sig.net_hc_bridge_ok && g_active.net_server_init != 0 &&
+        g_active.net_addr_set_ipv4 != 0 && g_active.net_server_add_hc_ip != 0 && g_active.net_mgr_create_srv != 0) {
+        g_fn_net_addr_set_ipv4 = reinterpret_cast<FnNetAddrSetIpv4>(
+            const_cast<uint8_t*>(g_exe_base + g_active.net_addr_set_ipv4));
+        g_fn_net_server_add_hc_ip = reinterpret_cast<FnNetServerAddHcIp>(
+            const_cast<uint8_t*>(g_exe_base + g_active.net_server_add_hc_ip));
+        g_fn_net_mgr_create_srv = reinterpret_cast<FnNetMgrCreateSrv>(
+            const_cast<uint8_t*>(g_exe_base + g_active.net_mgr_create_srv));
+        void* addr_nsi = const_cast<uint8_t*>(g_exe_base + g_active.net_server_init);
+        if (MH_CreateHook(addr_nsi, reinterpret_cast<void*>(&hooked_network_server_init),
+                          reinterpret_cast<void**>(&g_orig_net_server_init)) == MH_OK &&
+            MH_EnableHook(addr_nsi) == MH_OK) {
+            g_target_net_server_init = addr_nsi;
+            Logger::instance().info("NetBridge",
+                "v0.9.18 Ponte HC Universal instalada (+0x0F164D0 NetworkServer::Init + +0x0E03580 CreateServer)");
+        } else {
+            Logger::instance().warn("NetBridge", "v0.9.18 Falha ao instalar hook NetworkServer::Init (+0x0F164D0)");
+        }
+    }
+
+    // v0.9.27 Fase 1: Governador PID Visual Nativo (0x13A4370 + 0x08CADC0)
+    if (sig.propagate_obj_vd_ok && sig.propagate_shd_vd_ok &&
+        g_active.propagate_obj_vd != 0 && g_active.propagate_shd_vd != 0 && g_active.vis_struct_global != 0) {
+        g_fn_propagate_obj_vd = reinterpret_cast<FnPropagateObjVd>(
+            const_cast<uint8_t*>(g_exe_base + g_active.propagate_obj_vd));
+        g_fn_propagate_shd_vd = reinterpret_cast<FnPropagateShdVd>(
+            const_cast<uint8_t*>(g_exe_base + g_active.propagate_shd_vd));
+        g_visual_pid_ready.store(true, std::memory_order_release);
+        Logger::instance().info("RV4Hooks",
+            "v0.9.27 Fase 1 Visual PID Governor pronto (+0x13A4370 ObjVD + +0x08CADC0 ShdVD; TerrainVD intocado)");
+    }
+
+    // v0.9.27 Fase 2: Ponte Dedicated Transparente + Classificador SP/MP (SelectMission / Done / ConnectCmdLine)
+    if (sig.net_select_mission_ok && sig.net_done_ok && sig.connect_cmdline_ok &&
+        g_active.net_select_mission != 0 && g_active.net_done != 0 && g_active.connect_cmdline != 0) {
+        g_fn_net_done = reinterpret_cast<FnNetDone>(
+            const_cast<uint8_t*>(g_exe_base + g_active.net_done));
+        g_fn_connect_cmdline = reinterpret_cast<FnConnectCmdLine>(
+            const_cast<uint8_t*>(g_exe_base + g_active.connect_cmdline));
+        if (sig.net_get_mission_hdr_ok && g_active.net_get_mission_hdr != 0) {
+            g_fn_net_get_mission_hdr = reinterpret_cast<FnNetGetMissionHdr>(
+                const_cast<uint8_t*>(g_exe_base + g_active.net_get_mission_hdr));
+        }
+        void* addr_sm = const_cast<uint8_t*>(g_exe_base + g_active.net_select_mission);
+        if (MH_CreateHook(addr_sm, reinterpret_cast<void*>(&hooked_net_select_mission),
+                          reinterpret_cast<void**>(&g_orig_net_select_mission)) == MH_OK &&
+            MH_EnableHook(addr_sm) == MH_OK) {
+            g_target_net_select_mission = addr_sm;
+            Logger::instance().info("DualRoute",
+                "v0.9.27 Fase 2 DualRoute ativo (+0x0E0B960 SelectMission + +0x0E06910 Done + +0x1679BA0 ConnectCmdLine)");
+        } else {
+            Logger::instance().warn("DualRoute", "v0.9.27 Falha ao instalar hook NetworkManager::SelectMission (+0x0E0B960)");
         }
     }
 
@@ -3066,6 +3769,7 @@ void Rv4EngineHooks::uninstall() {
     remove_probe(g_target_usens_unit);
     remove_probe(g_target_world_update_sens);
     remove_probe(g_target_get_worker_count);
+    g_ccx0_isolated.store(false, std::memory_order_relaxed);
     remove_probe(g_target_post_sim_entities);
 
     remove_probe(g_target_vis_par_submit);
@@ -3075,7 +3779,19 @@ void Rv4EngineHooks::uninstall() {
     remove_probe(g_target_sensor_vis_query);
     remove_probe(g_target_ai_target_side_update);
     remove_probe(g_target_entity_sim_step);
+    remove_probe(g_target_net_server_init);
+    remove_probe(g_target_net_select_mission);
+    g_fn_net_addr_set_ipv4 = nullptr;
+    g_fn_net_server_add_hc_ip = nullptr;
+    g_fn_net_mgr_create_srv = nullptr;
+    g_fn_propagate_obj_vd = nullptr;
+    g_fn_propagate_shd_vd = nullptr;
+    g_visual_pid_ready.store(false, std::memory_order_relaxed);
+    g_fn_net_done = nullptr;
+    g_fn_connect_cmdline = nullptr;
+    g_fn_net_get_mission_hdr = nullptr;
     g_cached_cam_valid.store(false, std::memory_order_relaxed);
+    g_cached_frustum_valid.store(false, std::memory_order_relaxed);
     g_probe_mask.store(0, std::memory_order_release);
     if (g_target_write_file) {
         MH_DisableHook(g_target_write_file);
@@ -3113,11 +3829,20 @@ void Rv4EngineHooks::on_present_frame(float last_frame_ms, float avg_frame_ms, u
     g_frame_index.fetch_add(1, std::memory_order_relaxed);
     {
         Vec3 cam_now{};
-        if (seh_read_camera_pos(g_exe_base, &cam_now)) {
+        float planes_now[24]{};
+        bool planes_ok = false;
+        if (seh_read_camera_pos(g_exe_base, &cam_now, planes_now, &planes_ok)) {
             g_cached_cam_pos = cam_now;
             g_cached_cam_valid.store(true, std::memory_order_relaxed);
+            if (planes_ok) {
+                std::memcpy(g_cached_frustum_planes, planes_now, sizeof(planes_now));
+                g_cached_frustum_valid.store(true, std::memory_order_release);
+            } else {
+                g_cached_frustum_valid.store(false, std::memory_order_relaxed);
+            }
         } else {
             g_cached_cam_valid.store(false, std::memory_order_relaxed);
+            g_cached_frustum_valid.store(false, std::memory_order_relaxed);
         }
     }
     if (g_vis_par_state.acc_submits.load(std::memory_order_relaxed) >= 40) {
@@ -3201,9 +3926,102 @@ void Rv4EngineHooks::on_present_frame(float last_frame_ms, float avg_frame_ms, u
     g_benchmark.check_trigger(cfg.benchmark_request_id);
     g_benchmark.on_frame_ms(last_frame_ms);
 
+    // v0.9.19: Auto-unlock NetworkServer (Host LAN) + scan de Headless Clients conectados (1x/s na Main Thread)
+    {
+        LARGE_INTEGER now_hc{};
+        QueryPerformanceCounter(&now_hc);
+        const double hc_dt_s = (g_last_hc_scan_qpc > 0 && now_hc.QuadPart > static_cast<LONGLONG>(g_last_hc_scan_qpc))
+            ? (static_cast<double>(now_hc.QuadPart - static_cast<LONGLONG>(g_last_hc_scan_qpc)) * g_qpc_to_ms * 0.001)
+            : 999.0;
+        if (hc_dt_s >= 1.0) {
+            g_last_hc_scan_qpc = static_cast<uint64_t>(now_hc.QuadPart);
+            seh_scan_net_server_and_auto_unlock(g_exe_base, cfg.enabled != 0 && cfg.auto_hc_enabled != 0);
+        }
+    }
+
+    // v0.9.18: Process opt-in Ponte LAN Loopback (SP->HC) trigger on the authoritative Main Thread
+    if (cfg.net_bridge_create_server_req_id != 0u &&
+        cfg.net_bridge_create_server_req_id != g_last_create_srv_req_id) {
+        g_last_create_srv_req_id = cfg.net_bridge_create_server_req_id;
+        const uint16_t port = (cfg.server_port >= 1024u) ? cfg.server_port : 2302u;
+        const int rc = seh_try_create_loopback_server(g_exe_base, port);
+        char nbuf[192];
+        if (rc == 1) {
+            std::snprintf(nbuf, sizeof(nbuf),
+                "Ponte LAN Loopback ATIVADA! NetworkServer + UDP 127.0.0.1:%u + headlessClients criados via 0x0E03580.",
+                static_cast<unsigned>(port));
+            Logger::instance().info("NetBridge", nbuf);
+        } else if (rc == 2) {
+            Logger::instance().info("NetBridge",
+                "NetworkServer ja estava ativo: 127.0.0.1 em headlessClients (+0x9D0) e kickDuplicate=0 garantidos.");
+        } else {
+            std::snprintf(nbuf, sizeof(nbuf),
+                "Ponte LAN Loopback nao acionada (rc=%d: ja conectado como cliente ou build sem assinaturas).", rc);
+            Logger::instance().warn("NetBridge", nbuf);
+        }
+    }
+
     const bool bypass = g_benchmark.should_bypass_optimizations();
     g_bench_bypass.store(bypass, std::memory_order_relaxed);
     update_sim_substep_adaptive(cfg, bypass, avg_frame_ms);
+
+    // v0.9.27 Fase 1: Governador PID Visual Nativo (Main Thread, rate-limit >= 500ms)
+    if (cfg.enabled != 0 && !bypass && cfg.visual_pid_enabled != 0 &&
+        g_visual_pid_ready.load(std::memory_order_acquire) && g_exe_base != nullptr) {
+        LARGE_INTEGER now_pid{};
+        QueryPerformanceCounter(&now_pid);
+        const double pid_dt_ms = (g_last_visual_pid_qpc > 0 && now_pid.QuadPart > static_cast<LONGLONG>(g_last_visual_pid_qpc))
+            ? (static_cast<double>(now_pid.QuadPart - static_cast<LONGLONG>(g_last_visual_pid_qpc)) * g_qpc_to_ms)
+            : 9999.0;
+        if (pid_dt_ms >= 500.0) {
+            g_last_visual_pid_qpc = static_cast<uint64_t>(now_pid.QuadPart);
+            float out_obj = 0.0f;
+            float out_shd = 0.0f;
+            bool changed = false;
+            if (seh_tick_visual_pid(g_exe_base, avg_frame_ms, &out_obj, &out_shd, &changed)) {
+                g_pub_pid_obj_vd_m.store(out_obj, std::memory_order_relaxed);
+                g_pub_pid_shd_vd_m.store(out_shd, std::memory_order_relaxed);
+            }
+        }
+    }
+
+    // v0.9.27 Fase 2: Redirect seguro para DedicatedCCX1 quando Launcher sinalizar ready_id (timeout 12s -> Host+HC)
+    if (g_pub_dedicated_req_state.load(std::memory_order_acquire) == 1u) {
+        const uint32_t req_id = g_pub_dedicated_req_id.load(std::memory_order_relaxed);
+        const uint16_t port = (cfg.server_port >= 1024u) ? cfg.server_port : 2302u;
+        if (req_id != 0u && cfg.dedicated_server_ready_id == req_id) {
+            if (seh_redirect_to_dedicated(g_exe_base, port)) {
+                g_pub_dual_route_mode.store(2u, std::memory_order_relaxed);
+                g_pub_dedicated_req_state.store(2u, std::memory_order_release);
+                char rmsg[192];
+                std::snprintf(rmsg, sizeof(rmsg),
+                    "[DualRoute] DedicatedCCX1 ready (req=%u) -> PureClient redirected to 127.0.0.1:%u",
+                    req_id, static_cast<unsigned>(port));
+                Logger::instance().info("DualRoute", rmsg);
+            } else {
+                g_pub_dual_route_mode.store(1u, std::memory_order_relaxed);
+                g_pub_dedicated_req_state.store(3u, std::memory_order_release);
+                char rmsg[192];
+                std::snprintf(rmsg, sizeof(rmsg),
+                    "[DualRoute] DedicatedCCX1 redirect failed (req=%u) -> fallback Host+HC", req_id);
+                Logger::instance().warn("DualRoute", rmsg);
+            }
+        } else {
+            LARGE_INTEGER now_dr{};
+            QueryPerformanceCounter(&now_dr);
+            const double elapsed_s = (g_dedicated_req_start_qpc > 0 && now_dr.QuadPart > static_cast<LONGLONG>(g_dedicated_req_start_qpc))
+                ? (static_cast<double>(now_dr.QuadPart - static_cast<LONGLONG>(g_dedicated_req_start_qpc)) * g_qpc_to_ms * 0.001)
+                : 0.0;
+            if (elapsed_s >= 12.0) {
+                g_pub_dual_route_mode.store(1u, std::memory_order_relaxed);
+                g_pub_dedicated_req_state.store(3u, std::memory_order_release);
+                char tmsg[192];
+                std::snprintf(tmsg, sizeof(tmsg),
+                    "[DualRoute] DedicatedCCX1 timeout 12s (req=%u) -> fallback Host+HC", req_id);
+                Logger::instance().warn("DualRoute", tmsg);
+            }
+        }
+    }
 
     g_pub_bench_phase.store(static_cast<uint8_t>(g_benchmark.phase()), std::memory_order_relaxed);
     g_pub_bench_rem_s.store(g_benchmark.phase_remaining_sec(), std::memory_order_relaxed);
@@ -3251,6 +4069,18 @@ void Rv4EngineHooks::on_present_frame(float last_frame_ms, float avg_frame_ms, u
         : 0.0166f;
     g_adaptive.update_frame_budget(dt_sec, avg_frame_ms, eff_cfg);
 
+    // v0.9.27 Fase 3: Publica frustum_culled_pct a cada 1.0s
+    g_frustum_pub_timer_sec += dt_sec;
+    if (g_frustum_pub_timer_sec >= 1.0f) {
+        g_frustum_pub_timer_sec = 0.0f;
+        const uint64_t f_tested = g_acc_frustum_tested.exchange(0, std::memory_order_relaxed);
+        const uint64_t f_culled = g_acc_frustum_culled.exchange(0, std::memory_order_relaxed);
+        const uint32_t pct = (f_tested > 0)
+            ? static_cast<uint32_t>((f_culled * 100u + (f_tested / 2u)) / f_tested)
+            : 0u;
+        g_pub_frustum_culled_pct.store(std::min(pct, 100u), std::memory_order_relaxed);
+    }
+
     // v0.9.16: Log periodico (~10s) do breakdown de JobWait por caller + stats do EntitySimStep LOD
     g_jobwait_log_timer_sec += dt_sec;
     if (g_jobwait_log_timer_sec >= 10.0f) {
@@ -3262,8 +4092,27 @@ void Rv4EngineHooks::on_present_frame(float last_frame_ms, float avg_frame_ms, u
             b_ticks[i] = g_acc_jobwait_buckets[i].exchange(0, std::memory_order_relaxed);
             total_b_ticks += b_ticks[i];
         }
+        struct OtherRvaSample {
+            uint32_t rva;
+            uint64_t ticks;
+        };
+        OtherRvaSample other_rvas[kJobWaitOtherRvaSlots]{};
+        size_t other_rva_n = 0;
+        for (size_t i = 0; i < kJobWaitOtherRvaSlots; ++i) {
+            const uint32_t r = g_acc_jobwait_other_rvas[i].rva.exchange(0, std::memory_order_relaxed);
+            const uint64_t tk = g_acc_jobwait_other_rvas[i].ticks.exchange(0, std::memory_order_relaxed);
+            if (r != 0 && tk > 0) {
+                other_rvas[other_rva_n++] = {r, tk};
+            }
+        }
+        std::sort(other_rvas, other_rvas + other_rva_n, [](const OtherRvaSample& a, const OtherRvaSample& b) {
+            return a.ticks > b.ticks;
+        });
         const uint64_t es_run = g_acc_entsim_lod_run.exchange(0, std::memory_order_relaxed);
         const uint64_t es_skp = g_acc_entsim_lod_skip.exchange(0, std::memory_order_relaxed);
+        g_pub_entsim_lod_skip_pct.store(
+            ((es_run + es_skp) > 0) ? (100.0f * static_cast<float>(es_skp) / static_cast<float>(es_run + es_skp)) : 0.0f,
+            std::memory_order_relaxed);
         if (total_b_ticks > 0 || (es_run + es_skp) > 0) {
             const float inv_frames = (win_sec > 0.1f && avg_frame_ms > 0.5f)
                 ? (1.0f / std::max(1.0f, (win_sec * 1000.0f) / avg_frame_ms))
@@ -3275,12 +4124,30 @@ void Rv4EngineHooks::on_present_frame(float last_frame_ms, float avg_frame_ms, u
             auto to_ms = [&](size_t idx) {
                 return static_cast<float>(static_cast<double>(b_ticks[idx]) * g_qpc_to_ms) * inv_frames;
             };
-            char jbuf[256];
+            auto format_bucket = [&](char* dst, size_t dst_sz, size_t idx) {
+                if (idx == 7u && other_rva_n > 0) {
+                    const size_t show = std::min<size_t>(other_rva_n, 3u);
+                    int pos = std::snprintf(dst, dst_sz, "%s=%.2fms(", kJobWaitBucketNames[idx], to_ms(idx));
+                    for (size_t k = 0; k < show && pos > 0 && static_cast<size_t>(pos) < dst_sz; ++k) {
+                        const float rva_ms = static_cast<float>(static_cast<double>(other_rvas[k].ticks) * g_qpc_to_ms) * inv_frames;
+                        pos += std::snprintf(dst + pos, dst_sz - static_cast<size_t>(pos),
+                                             "%s0x%X:%.1fms", (k > 0) ? " " : "", other_rvas[k].rva, rva_ms);
+                    }
+                    if (pos > 0 && static_cast<size_t>(pos) < dst_sz) {
+                        std::snprintf(dst + pos, dst_sz - static_cast<size_t>(pos), ")");
+                    }
+                } else {
+                    std::snprintf(dst, dst_sz, "%s=%.2fms", kJobWaitBucketNames[idx], to_ms(idx));
+                }
+            };
+            char b0[128], b1[128], b2[128];
+            format_bucket(b0, sizeof(b0), order[0]);
+            format_bucket(b1, sizeof(b1), order[1]);
+            format_bucket(b2, sizeof(b2), order[2]);
+            char jbuf[512];
             std::snprintf(jbuf, sizeof(jbuf),
-                "JobWait Top3: %s=%.2fms | %s=%.2fms | %s=%.2fms || EntSimLOD: run=%llu skip=%llu (%.0f%%) | EF_skip=%u",
-                kJobWaitBucketNames[order[0]], to_ms(order[0]),
-                kJobWaitBucketNames[order[1]], to_ms(order[1]),
-                kJobWaitBucketNames[order[2]], to_ms(order[2]),
+                "JobWait Top3: %s | %s | %s || EntSimLOD: run=%llu skip=%llu (%.0f%%) | EF_skip=%u",
+                b0, b1, b2,
                 static_cast<unsigned long long>(es_run),
                 static_cast<unsigned long long>(es_skp),
                 (es_run + es_skp) > 0 ? (100.0 * static_cast<double>(es_skp) / static_cast<double>(es_run + es_skp)) : 0.0,
@@ -3413,12 +4280,14 @@ Rv4HooksTelemetry Rv4EngineHooks::snapshot_telemetry() const noexcept {
     t.eachframe_total_ms_per_frame = g_last_eachframe_ms.load(std::memory_order_relaxed);
     t.eachframe_total_handlers = g_last_eachframe_handlers.load(std::memory_order_relaxed);
     t.eachframe_skipped_per_frame = g_last_eachframe_skipped.load(std::memory_order_relaxed);
-    {
+    if (t.eachframe_total_handlers > 0) {
         std::lock_guard<std::mutex> lk(g_eachframe_mutex);
         t.eachframe_top_count = g_pub_eachframe_count;
         for (uint32_t i = 0; i < t.eachframe_top_count && i < kMaxEachFrameHandlers; ++i) {
             t.eachframe_top[i] = g_pub_eachframe_top[i];
         }
+    } else {
+        t.eachframe_top_count = 0;
     }
 
     t.frame_budget.scripts_ms = g_last_probe_scripts_ms.load(std::memory_order_relaxed);
@@ -3435,7 +4304,10 @@ Rv4HooksTelemetry Rv4EngineHooks::snapshot_telemetry() const noexcept {
     t.ai_plan_clamps = g_last_ai_plan_clamps.load(std::memory_order_relaxed);
 
     t.jobmgr_workers_initial = g_jobmgr_workers_initial.load(std::memory_order_relaxed);
-    t.jobmgr_workers_active = g_jobmgr_workers_active.load(std::memory_order_relaxed);
+    const uint32_t raw_workers = g_jobmgr_workers_active.load(std::memory_order_relaxed);
+    const bool ccx0_cap_active = g_ccx0_isolated.load(std::memory_order_relaxed) &&
+                                 !g_bench_bypass.load(std::memory_order_relaxed);
+    t.jobmgr_workers_active = compute_effective_jobmgr_workers(raw_workers, ccx0_cap_active);
     t.jobmgr_workers_added = g_jobmgr_workers_added.load(std::memory_order_relaxed);
     t.jobmgr_contexts_active = g_jobmgr_contexts_active.load(std::memory_order_relaxed);
 
@@ -3444,7 +4316,47 @@ Rv4HooksTelemetry Rv4EngineHooks::snapshot_telemetry() const noexcept {
     t.bench_off_p95_ms = g_pub_bench_off_p95.load(std::memory_order_relaxed);
     t.bench_on_avg_fps = g_pub_bench_on_fps.load(std::memory_order_relaxed);
     t.bench_on_p95_ms = g_pub_bench_on_p95.load(std::memory_order_relaxed);
+
+    t.net_server_active = g_pub_net_server_active.load(std::memory_order_relaxed);
+    t.net_hc_bridge_unlocked = g_pub_net_hc_bridge_unlocked.load(std::memory_order_relaxed);
+    t.hc_connected_count = g_pub_hc_connected_count.load(std::memory_order_relaxed);
+    t.hc_groups_transferred = g_pub_hc_groups_transferred.load(std::memory_order_relaxed);
+    t.ent_sim_lod_skip_pct = g_pub_entsim_lod_skip_pct.load(std::memory_order_relaxed);
+
+    t.pid_obj_vd_m = g_pub_pid_obj_vd_m.load(std::memory_order_relaxed);
+    t.pid_shd_vd_m = g_pub_pid_shd_vd_m.load(std::memory_order_relaxed);
+    t.frustum_culled_pct = g_pub_frustum_culled_pct.load(std::memory_order_relaxed);
+    t.dual_route_mode = g_pub_dual_route_mode.load(std::memory_order_relaxed);
+    t.dedicated_req_state = g_pub_dedicated_req_state.load(std::memory_order_relaxed);
+    t.dedicated_req_id = g_pub_dedicated_req_id.load(std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lk(g_dual_route_mutex);
+        std::memcpy(t.dedicated_mission_template, g_pub_dedicated_mission_template, sizeof(t.dedicated_mission_template));
+    }
     return t;
+}
+
+void Rv4EngineHooks::set_ccx0_isolated(bool active) noexcept {
+    const bool prev = g_ccx0_isolated.exchange(active, std::memory_order_acq_rel);
+    if (prev != active) {
+        const uint32_t raw_w = g_jobmgr_workers_active.load(std::memory_order_relaxed);
+        const uint32_t eff_w = compute_effective_jobmgr_workers(raw_w, active);
+        char msg[192];
+        if (active) {
+            std::snprintf(msg, sizeof(msg),
+                          "Host CCX0 Lock (0x3F): GJobManager mantido intacto com %u workers nativos (v0.9.26 sem cap P0)",
+                          eff_w);
+        } else {
+            std::snprintf(msg, sizeof(msg),
+                          "Host CCX0 Lock liberado: GJobManager com %u workers nativos",
+                          eff_w);
+        }
+        Logger::instance().info("JobMgr", msg);
+    }
+}
+
+bool Rv4EngineHooks::is_ccx0_isolated() const noexcept {
+    return g_ccx0_isolated.load(std::memory_order_acquire);
 }
 
 bool Rv4EngineHooks::is_benchmark_bypassing() const noexcept {

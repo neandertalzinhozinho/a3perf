@@ -1,6 +1,6 @@
 # A3Perf — Planejamento Mestre (fonte única de verdade)
 
-**13/12/2026 · Marco `v0.9.15` aprovado no Gate 3 (3/3 pares limpos, janela visível).** Pacote estável vigente em `builds/v0.9.15/` (`a3perf_x64.dll` SHA-256 `B182CB47D9BFA7506758449ED29289CE799B52EAB2B72D8E7D3911D3560BE295`). Ver [ESTADO_ATUAL.md](ESTADO_ATUAL.md).
+**14/12/2026 · Marco `v0.9.26` (Hotfix Zero Flicker) vigente.** Pacote estável em `builds/v0.9.26/` (`a3perf_x64.dll` SHA-256 `548D3C1FA39B5FA5D6C7633FBC0DB36E35DF9F3FB87CFC66D06343C89DFF1AAE`, `a3perf_launcher.exe` SHA-256 `D3ABDB6962FA557D2508F5DFC8F51C3F70E4651B21655AC3C4D478E2DCE76E2A`). Ver [ESTADO_ATUAL.md](ESTADO_ATUAL.md) e §12 abaixo.
 **Hardware:** Ryzen 5 4600G (6C/12T, 2 CCX) + RTX 5060 Ti + 24 GB · **Alvo de teste:** *Atlas War Simulator* + 46 mods, 3.000–4.700 entidades
 
 ---
@@ -186,4 +186,40 @@ Este snapshot foi escrito antes da retomada atual. A RE da etapa 1 já foi feita
   - Par #2 (`local_mod_ab_20261213_195955_680_1700`): A `12,17 FPS` (`p95 110 ms`) → B **`16,67 FPS` (`p95 96 ms`, `PresentCpu 63,94%`)**
   - Par #3 (`local_mod_ab_20261213_200450_564_26844`): A `12,67 FPS` (`p95 108 ms`) → B **`17,33 FPS` (`p95 88 ms`, `PresentCpu 64,16%`)**
   - **Agregado 3/3:** **`12,34 → 17,44 FPS (+5,11 FPS / +41,4%)`**, **`p95` médio `111,00 → 90,33 ms (-18,62%)`**, **`0 crash`, `0 [ERR]`, `0 [WRN]`**.
-- **Build recomendada vigente:** **`builds/v0.9.15/`** (`a3perf_x64.dll` SHA-256 `B182CB47D9BFA7506758449ED29289CE799B52EAB2B72D8E7D3911D3560BE295`, `a3perf_launcher.exe` SHA-256 `F4849AFC9F482CD6C0139EFB26F18E1C73174556E60A8CDC61740B365DACBF2C`).
+- **Build recomendada vigente (histórico 13/12/2026):** **`builds/v0.9.15/`** (`a3perf_x64.dll` SHA-256 `B182CB47D9BFA7506758449ED29289CE799B52EAB2B72D8E7D3911D3560BE295`, `a3perf_launcher.exe` SHA-256 `F4849AFC9F482CD6C0139EFB26F18E1C73174556E60A8CDC61740B365DACBF2C`).
+
+---
+
+## 12. Roadmap RE Embarcado Universal 60 FPS (Fases 1 a 3)
+
+### Contexto e princípio arquitetural (`22,5 ms → <= 16,6 ms`)
+
+No Ryzen 5 4600G (2× CCX de 3C/6T, 4 MB L3 por CCX), o déficit restante de `~6,0 ms` em linha de frente decorre de: **(1)** tráfego L3 inter-CCX em `JobManager::Wait (0x40A320)` e **(2)** carga serial na main thread (`Other 9,6–13,2 ms` + `Scripts 2,4–5,0 ms`) executando `NetworkServer`, PhysX autoritativo e loops `isServer` (47 mods) junto ao renderizador.
+
+- **Trade-off SP vs. Dedicated:** forçar SP puro em `arma3server_x64.exe` via shim de `isMultiplayer`/`player` falha porque `player == objNull` no servidor dedicado, quebrando `waitUntil`, câmeras de cutscene e `SaveGame` nativo.
+- **Roteamento Dual Transparente via inspeção de `QFBank` (PBO em RAM):**
+  - **MP / Coop / Workshop dinâmico (~85% dos cenários pesados):** sobe automaticamente em **Dedicated Oculto (CCX1, `~1,2 GB` RAM) + Cliente Puro (CCX0)**.
+  - **SP estrito / campanha / `SaveGame` (`maxPlayers == 1` ou save SP):** permanece em **Host Local + `NativeHC`**, atingindo `<= 16,6 ms` pelas otimizações in-process das Fases 1 e 3.
+
+### Fase 1 — Clamp CCX0 Pré-Boot, Governador Visual & Scheduler SQF (`-2,2 a -3,5 ms` · risco baixo)
+
+- **RE no `.i64`:** descompilar `JobManager::Init` (alocação inicial dos arrays por worker lidos por `GetWorkerCount 0x0040B0C0`), `ScriptVM::Simulate (0x373E20)` e os ponteiros de `ObjectViewDistance`/`ShadowDistance` independentes de `TerrainViewDistance`.
+- **DLL / Launcher:** hook early-boot em `JobManager::Init` (`CREATE_SUSPENDED`) dimensionando nativamente **3–4 workers presos à CCX0** (elimina contenção inter-CCX sem causar flicker). Governador PID (`alvo 16,0 ms`) na DLL modulando `ObjectViewDistance`/`ShadowDistance` (preservando o horizonte de terreno) e teto cooperativo de `ScriptVM::Simulate` em `1,8 ms` sob pressão.
+- **Ganho estimado:** `-2,2 a -3,5 ms` (encolhe `JobWait` em `0x13E4037`/`0x1525135` e corta picos `SQF sch`).
+- **Validação:** `0` flicker em 30 min; `Scripts <= 2,0 ms` e `JobWait < 4,5 ms` com 47 mods.
+
+### Fase 2 — Ponte Dedicated Transparente com Classificador SP/MP (`-4,0 a -6,0 ms` · risco médio)
+
+- **RE no `.i64`:** descompilar `StartMission`/`LoadMission` → `NetworkManager::CreateServer (0x0E03580)`, `NetworkServer::Init (0x0F164D0)`, `CreateClient` e leitura de `QFBank` (PBO em memória).
+- **DLL / Launcher:** hook na transição de missão/criação de servidor inspeciona `mission.sqm`/`description.ext` no `QFBank`.
+  - Se MP-capable (`maxPlayers > 1` / slots `playable`), cancela `CreateServer`, aciona o Launcher via IPC para subir `arma3server_x64.exe` oculto na **CCX1** (`-autoInit -maxMem=2048` + WS Trim `~1,2 GB`, `server.cfg` efêmero em loopback; `NativeHC` opcional se necessário) e redireciona o cliente para `CreateClient (127.0.0.1)` (`isServer == false` no cliente).
+  - Se SP estrito ou save SP, mantém Host Local + `NativeHC` automaticamente.
+- **Ganho estimado:** `-4,0 a -6,0 ms` no cliente (zera `NetworkServer::OnSimulate`, PhysX autoritativo de servidor e scripts/EHs `isServer`).
+- **Validação:** abrir cenário Workshop pelo menu padrão com `isServer == false` no cliente, `~1,2 GB` RAM no servidor CCX1, `0 [ERR]` e `SaveGame` funcional em campanha SP.
+
+### Fase 3 — Cirurgia em `Other` & Jobs (`0x13E4037`, `0x13E3BE5`, `0x1525135`) (`-1,8 a -3,0 ms` · risco médio-alto)
+
+- **RE no `.i64`:** descompilar a dupla contígua `0x13E3BE5`/`0x13E4037` (culling espacial / matrizes de cena), `0x1525135` (`GEngine` DX11 draw-prep) e `World::Simulate` → `Entity::SimulateStep (0x10F89D0)` / `EventHandlerItem::Evaluate (0x04D5560)` + `AnimLOD`/esqueletos.
+- **DLL / Launcher:** decimação adaptativa (`1:2` ou `1:4` frames) de `AnimLOD`/esqueletos e `SimulateStep` não-crítico para entidades fora do frustum ou `> 400 m`, reduzindo também a entrada de `0x13E4037`/`0x1525135` (assegura 60 FPS inclusive no fallback SP).
+- **Ganho estimado:** `-1,8 a -3,0 ms` em `Other` + `JobWait`.
+- **Validação:** `p95 <= 16,6 ms` (`60 FPS` fixo) em frente de combate nos dois modos, sem artefatos visuais no frustum.

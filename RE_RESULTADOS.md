@@ -324,3 +324,47 @@ Análise direta de `builds/validation/local_mod_ab_20261213_150020_714_27372/B_C
 
 ---
 **Estado ao pausar (13/12/2026):** Gate 3 fechado e aprovado (3/3 pares limpos). Build validada atual: **`builds\v0.9.14-fix\`** (DLL SHA-256 `74CFECEB1251FA2EA7D653B6C2792B112ED39F286C07104844F4C8AED1E72304`). Próxima missão (Etapa 4, `v0.9.15+`): **descompilação profunda e análise completa (zero tentativa e erro)** dos hotspots de `Other` na T0 (`sub_15E140`, `sub_14F7850`/`sub_14E4070`, `sub_13E5AF0`) antes de qualquer alteração ou compilação.
+
+## Achado 16 — Consolidação de RE e telemetria `v0.9.24`–`v0.9.26` (14/12/2026)
+
+- **Callers reais de `JobWait` (`[JobWaitMap]` com `+1 frame unwind`, `v0.9.24`–`v0.9.25`):**
+  - `0x040A070`: `JobWaitHandle::WaitAndRelease` (wrapper imediato de espera/liberação).
+  - `0x040BC20`: `JobManager::RunParallelBatchAndWait` (despachante/barreira de lotes paralelos).
+  - `0x15250F0` / `0x1525135`: `GEngine` DX11 prep (`1,0–1,1 ms/frame`).
+  - `0x13E4037` (`1,2–1,4 ms/frame`) e `0x13E3BE5` (`0,5–0,6 ms/frame`): dupla contígua de hotspots de `JobWait` revelada pelo unwind — alvos prioritários de descompilação na **Fase 3** do Roadmap RE Universal.
+- **Descarte de gargalo GPU (`v0.9.24`):** `PresentWait = 0,27 ms` em frente de combate real com 84–86 grupos de IA confirma gargalo estritamente de CPU/main thread.
+- **Invariante comprovado (`v0.9.25` → revertido na `v0.9.26`):** **NÃO alterar `0x0040B0C0` (`GetWorkerCount`) após o boot.** Capar o retorno em runtime provoca flicker de sombras/terreno e piora de `uSens` por divergência com os arrays já dimensionados na inicialização; qualquer redução de workers para CCX0 deve ocorrer pré-boot em `JobManager::Init` (Fase 1).
+
+## Achado 17 — Validação binária `154245` da `v0.9.27` (Visual PID, Ponte Dedicated Transparente e Frustum 6-Planos, 14/12/2026)
+
+- **6 novos RVAs validados por prólogo de 16 bytes contra `Arma3_x64.exe` (`v2.22.154245`) em `verify_rv4_v245_image` e `Phase10_RV4_Engine_Hooks`:**
+  1. `kRvaPropagateObjVd = 0x013A4370` (`void(void* gworld)`): recomputa `*(float*)(0x258E4FC)` a partir de `GWorld+0x372C` (`ObjectViewDistance`), sem tocar `TerrainViewDistance` (`GWorld+0x3724` / `0x258E4F8`).
+  2. `kRvaPropagateShdVd = 0x008CADC0` (`void(void* vis_struct_258E4F8, float shd_vd)`): propaga `ShadowDistance` (`GWorld+0x3730` → `0x258E4F8+0x10`).
+  3. `kRvaNetSelectMission = 0x00E0B960` (`NetworkManager::SelectMission`): intercepta a seleção de missão para classificação SP/MP e roteamento `DedicatedCCX1` vs fallback `Host+HC`.
+  4. `kRvaNetDone = 0x00E06910` (`NetworkManager::Done`): encerra sessão local de rede antes do redirect para o Dedicated local.
+  5. `kRvaConnectCmdLine = 0x01679BA0` (`ConnectCmdLine(RString* ip, uint32_t port, RString* pass)`): conecta o cliente ao Dedicated local em `127.0.0.1` na Main Thread.
+  6. `kRvaNetGetMissionHdr = 0x00E09150` (`NetworkManager::GetMissionHeader`): lê metadados do cabeçalho da missão (`MissionHeader+0x20` para `max_players`), combinado com `GWorld+0x1BE8` (`world_mode`) e `GCampaignDir` (`0x02562E40`).
+- **Contrato ABI *callee-destroys* em `SelectMission` (`0x0E0B960`) e `ConnectCmdLine` (`0x1679BA0`):**
+  - Ambas as rotinas recebem argumentos `RString` por valor/ponteiro e decrementam o `ref_count` dos parâmetros antes de retornar (*callee-destroys*).
+  - Em `SelectMission`, os ponteiros `*a3+0x10` e `*a6+0x10` devem ser lidos sob SEH **antes** de chamar a função original (após o retorno podem já ter sido liberados).
+  - Em `ConnectCmdLine`, o IP `"127.0.0.1"` é passado via `NativeStaticRString` imortal (`ref_count = 0x1000000`) com `null_pass = nullptr` para impedir liberação indevida de buffer estático pela engine.
+- **6 planos de frustum da câmera (`Camera+0x1E8..0x244`):**
+  - Layout contíguo de 6 planos (`6 × 4 floats = 24 floats`, 96 bytes) a partir de `Camera+0x1E8`, copiados sob SEH na Main Thread (`on_present_frame`) e validados com `std::isfinite`.
+  - Aplicados por entidade em `Entity::SimulateStep` (`0x10F89D0`) com esfera de raio `8,0 m` e bolha de segurança `<= 40 m` em 60 Hz fora do frustum, sem filtrar o batch `0x13B1E90` (`uVSs`), sem hook em `0x0040B0C0` e mantendo `EXP-1` quarentenado.
+
+## Achado 18 — Verificação exata dos globais Visual PID (`0x258E4FC`/`0x258E508`) e da convenção 6-planos de `0x0FAF560.c` / `0x0FAE450.c` (`v0.9.28`, 15/12/2026)
+
+- **Causa raiz de `PID(Obj=0m Shd=0m)` em `a3perf_4452.log` (`0x13A4370.c:22-28` + `0x08CADC0.c:11-15`):**
+  - Em `sub_1413A4370(GWorld)`, o campo `*(float*)(GWorld + 0x372C)` (`objectViewDistanceHard`) permanece **`0.0f`** até que um script chame `setObjectViewDistance`; quando `<= 0.0f`, o motor usa `sub_14153E780(GScene)` e grava o valor ativo real em **`dword_14258E4FC`** (`0x258E4F8 + 0x04`).
+  - Em `sub_1408CADC0(float* vis_258E4F8, float shd_vd)`, o motor grava `clamp(shd_vd, 1.0, 2000.0)` em **`vis_258E4F8[4]` = `0x258E508`** (`+0x10`), `max(shd_vd, 100.0)` em `0x258E50C` (`+0x14`) e `min(shd_vd, 70.0)` em `0x258E510` (`+0x18`), deixando `TerrainViewDistance` (`0x258E4F8` / `GWorld+0x3724`) intocado.
+  - **Correção (`v0.9.28`):** `seh_tick_visual_pid` lê primeiro `*(float*)(exe_base + 0x258E4FC)` e `*(float*)(exe_base + 0x258E508)` (fallback `GWorld+0x372C`/`+0x3730` se `<= 0`) e publica sempre os metros reais no `[Telemetry]`, mesmo dentro da deadband (`changed == false`).
+- **Convenção exata dos 6 planos de frustum em `Arma3_x64.exe 154245` (`0x0FAE450.c:242-291`, `0x0FAF560.c:27-73`, `0x0FAF790.c:47-118`, `0x13A7E50.c:275-314`):**
+  - `Camera*` em `*(GWorld + 0xDF0)` (`+3568` = `*(GScene + 0x198)`): `cam_dir` em `+0x20` (`float[8..10]`), `cam_pos` em `+0x2C` (`float[11..13]`), e 6 planos contíguos em espaço mundo (`float[4] = {nx, ny, nz, d}` com normais unitárias apontando **para dentro** do frustum, `d = -dot(n, p0)`) a partir de `Camera + 0x1E8` (`a1[122..145]`):
+    - `Camera+0x1E8` (`a1[122..125]`, `planes[ 0.. 3]`): **Right**  (`bit 0x08`)
+    - `Camera+0x1F8` (`a1[126..129]`, `planes[ 4.. 7]`): **Left**   (`bit 0x04`)
+    - `Camera+0x208` (`a1[130..133]`, `planes[ 8..11]`): **Bottom** (`bit 0x20`)
+    - `Camera+0x218` (`a1[134..137]`, `planes[12..15]`): **Top**    (`bit 0x10`)
+    - `Camera+0x228` (`a1[138..141]`, `planes[16..19]`): **Near**   (`bit 0x01`, `n = +dir`, `p0 = cam_pos + cNear*dir`)
+    - `Camera+0x238` (`a1[142..145]`, `planes[20..23]`): **Far**    (`bit 0x02`, `n = -dir`, `p0 = cam_pos + cFar*dir`)
+  - Fórmula de `sub_140FAF560(cam, world_pos, radius, out_straddle)`: `val = world_pos.y * ny + world_pos.x * nx + world_pos.z * nz + d`; a esfera está **fora** do plano iff `-radius >= val` (ou seja, `dot(pos, n) + d <= -radius`), marcando o bit correspondente na máscara retornada (`mask != 0` ⇒ fora do frustum).
+  - **Autovalidação em runtime (`validate_frustum_planes`):** `seh_read_camera_pos` agora verifica normais unitárias (`0.25 <= len_sq <= 4.0`) e confirma que `cam_pos + 25*cam_dir` está **dentro** (`mask == 0`) e `cam_pos - 25*cam_dir` está **fora** (`mask != 0`), impedindo que planos zerados/desatualizados em telas de menu/loading/mapa causem falso `FrustCull=100%`.

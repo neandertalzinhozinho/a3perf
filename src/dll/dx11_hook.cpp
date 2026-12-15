@@ -42,6 +42,7 @@ std::atomic<bool> g_installed{false};
 std::atomic<bool> g_imgui_ready{false};
 std::atomic<uint64_t> g_present_count{0};
 std::atomic<uint32_t> g_present_tid{0};
+std::atomic<float> g_present_wait_ema_ms{0.0f};
 
 ID3D11Device* g_device = nullptr;
 ID3D11DeviceContext* g_context = nullptr;
@@ -199,7 +200,22 @@ HRESULT __stdcall hooked_present(IDXGISwapChain* swap_chain, UINT sync_interval,
         }
     }
 
-    return g_orig_present(swap_chain, sync_interval, flags);
+    static const double s_qpc_to_ms = []() {
+        LARGE_INTEGER freq{};
+        QueryPerformanceFrequency(&freq);
+        return (freq.QuadPart > 0) ? (1000.0 / static_cast<double>(freq.QuadPart)) : 0.0;
+    }();
+    LARGE_INTEGER pw0{}, pw1{};
+    QueryPerformanceCounter(&pw0);
+    const HRESULT hr = g_orig_present(swap_chain, sync_interval, flags);
+    QueryPerformanceCounter(&pw1);
+    if (pw1.QuadPart > pw0.QuadPart && s_qpc_to_ms > 0.0) {
+        const float pw_ms = static_cast<float>(static_cast<double>(pw1.QuadPart - pw0.QuadPart) * s_qpc_to_ms);
+        const float prev = g_present_wait_ema_ms.load(std::memory_order_relaxed);
+        const float next = (prev <= 0.0001f) ? pw_ms : (prev * 0.85f + pw_ms * 0.15f);
+        g_present_wait_ema_ms.store(next, std::memory_order_relaxed);
+    }
+    return hr;
 }
 
 HRESULT __stdcall hooked_resize_buffers(
@@ -352,6 +368,7 @@ void Dx11Hook::uninstall() {
     if (g_context) { g_context->Release(); g_context = nullptr; }
     if (g_device)  { g_device->Release();  g_device = nullptr;  }
     g_hwnd = nullptr;
+    g_present_wait_ema_ms.store(0.0f, std::memory_order_relaxed);
 }
 
 bool Dx11Hook::is_installed() const noexcept {
@@ -366,6 +383,10 @@ uint32_t Dx11Hook::present_thread_id() const noexcept {
     return g_present_tid.load(std::memory_order_relaxed);
 }
 
+float Dx11Hook::present_wait_ms() const noexcept {
+    return g_present_wait_ema_ms.load(std::memory_order_relaxed);
+}
+
 Dx11FrameStats Dx11Hook::frame_stats() const noexcept {
     std::lock_guard<std::mutex> ft_lk(g_ft_mutex);
     Dx11FrameStats s{};
@@ -373,6 +394,7 @@ Dx11FrameStats Dx11Hook::frame_stats() const noexcept {
     s.avg_ms = g_present_tracker.avg_ms();
     s.p95_ms = g_present_tracker.p95_ms();
     s.fps = g_present_tracker.fps();
+    s.present_wait_ms = g_present_wait_ema_ms.load(std::memory_order_relaxed);
     s.frames = g_present_tracker.frame_count();
     return s;
 }

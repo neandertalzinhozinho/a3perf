@@ -3,6 +3,7 @@
 #include "a3perf/injector.hpp"
 #include "a3perf/logger.hpp"
 #include "a3perf/process_manager.hpp"
+#include "a3perf/tactical_ui.hpp"
 #include "a3perf/version.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -111,41 +112,7 @@ LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 }
 
 void apply_style() {
-    ImGuiStyle& style = ImGui::GetStyle();
-    style.WindowRounding = 0.0f;
-    style.ChildRounding = 6.0f;
-    style.FrameRounding = 5.0f;
-    style.GrabRounding = 5.0f;
-    style.TabRounding = 5.0f;
-    style.WindowBorderSize = 0.0f;
-    style.ChildBorderSize = 1.0f;
-    style.WindowPadding = ImVec2(14.0f, 12.0f);
-    style.FramePadding = ImVec2(10.0f, 5.0f);
-    style.ItemSpacing = ImVec2(10.0f, 8.0f);
-
-    ImVec4* c = style.Colors;
-    c[ImGuiCol_Text]                = ImVec4(0.92f, 0.96f, 0.93f, 1.00f);
-    c[ImGuiCol_TextDisabled]        = ImVec4(0.52f, 0.62f, 0.56f, 1.00f);
-    c[ImGuiCol_WindowBg]            = ImVec4(0.04f, 0.05f, 0.05f, 1.00f);
-    c[ImGuiCol_ChildBg]             = ImVec4(0.07f, 0.09f, 0.09f, 1.00f);
-    c[ImGuiCol_Border]              = ImVec4(0.10f, 0.34f, 0.20f, 0.72f);
-    c[ImGuiCol_Separator]           = ImVec4(0.10f, 0.30f, 0.18f, 0.65f);
-    c[ImGuiCol_FrameBg]             = ImVec4(0.09f, 0.12f, 0.11f, 1.00f);
-    c[ImGuiCol_FrameBgHovered]      = ImVec4(0.12f, 0.20f, 0.15f, 1.00f);
-    c[ImGuiCol_FrameBgActive]       = ImVec4(0.12f, 0.28f, 0.18f, 1.00f);
-    c[ImGuiCol_Button]              = ImVec4(0.09f, 0.14f, 0.11f, 1.00f);
-    c[ImGuiCol_ButtonHovered]       = ImVec4(0.10f, 0.56f, 0.28f, 0.95f);
-    c[ImGuiCol_ButtonActive]        = ImVec4(0.10f, 0.90f, 0.44f, 1.00f);
-    c[ImGuiCol_Header]              = ImVec4(0.09f, 0.22f, 0.14f, 1.00f);
-    c[ImGuiCol_HeaderHovered]       = ImVec4(0.10f, 0.52f, 0.26f, 0.90f);
-    c[ImGuiCol_CheckMark]           = ImVec4(0.10f, 0.90f, 0.44f, 1.00f);
-    c[ImGuiCol_SliderGrab]          = ImVec4(0.08f, 0.64f, 0.31f, 1.00f);
-    c[ImGuiCol_SliderGrabActive]    = ImVec4(0.10f, 0.90f, 0.44f, 1.00f);
-    c[ImGuiCol_PlotHistogram]       = ImVec4(0.08f, 0.64f, 0.31f, 1.00f);
-    c[ImGuiCol_Tab]                 = ImVec4(0.07f, 0.10f, 0.09f, 1.00f);
-    c[ImGuiCol_TabHovered]          = ImVec4(0.10f, 0.50f, 0.26f, 0.95f);
-    c[ImGuiCol_TabSelected]         = ImVec4(0.08f, 0.64f, 0.31f, 1.00f);
-    c[ImGuiCol_TabSelectedOverline] = ImVec4(0.10f, 0.90f, 0.44f, 1.00f);
+    a3perf::ui::apply_military_amber_style(false);
 }
 
 std::filesystem::path get_exe_dir() {
@@ -191,7 +158,7 @@ bool set_or_insert_launcher_setting(std::string& xml, const std::string& name, c
     return true;
 }
 
-void sync_official_arma3_launcher_multicore() {
+void sync_official_arma3_launcher_multicore(const a3perf::A3PerfConfig& cfg) {
     const wchar_t* local_app = _wgetenv(L"LOCALAPPDATA");
     if (!local_app) return;
     const std::filesystem::path bi_dir = std::filesystem::path(local_app) / "Bohemia_Interactive";
@@ -202,7 +169,12 @@ void sync_official_arma3_launcher_multicore() {
     GetSystemInfo(&si);
     const uint32_t logical_cpus = std::clamp<uint32_t>(
         (si.dwNumberOfProcessors > 0) ? si.dwNumberOfProcessors : 6u, 2u, 16u);
-    const std::string cpu_str = std::to_string(logical_cpus);
+    const uint32_t target_cpu_count =
+        (si.dwNumberOfProcessors >= 12 &&
+         (cfg.pod.auto_ccx_isolate_hc != 0 || cfg.pod.pin_client_to_ccx0 != 0))
+            ? 5u
+            : logical_cpus;
+    const std::string cpu_str = std::to_string(target_cpu_count);
 
     for (const auto& entry : std::filesystem::recursive_directory_iterator(bi_dir, ec)) {
         if (ec || !entry.is_regular_file(ec)) continue;
@@ -277,17 +249,13 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         return res.ok ? 0 : 3;
     }
 
-    if (!smoke_test) {
-        sync_official_arma3_launcher_multicore();
-    }
-
     WNDCLASSEXW wc{sizeof(wc), CS_CLASSDC, WndProc, 0L, 0L, hInstance,
                    nullptr, nullptr, nullptr, nullptr, L"A3PerfLauncherClass", nullptr};
     RegisterClassExW(&wc);
 
     HWND hwnd = CreateWindowExW(
         0, wc.lpszClassName, L"A3Perf - Arma 3 Multi-Core Control & Launcher",
-        WS_OVERLAPPEDWINDOW, 120, 120, 860, 620, nullptr, nullptr, wc.hInstance, nullptr);
+        WS_OVERLAPPEDWINDOW, 120, 120, 980, 620, nullptr, nullptr, wc.hInstance, nullptr);
 
     if (!hwnd || !CreateDeviceD3D(hwnd)) {
         CleanupDeviceD3D();
@@ -321,12 +289,28 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         : (exe_dir / "a3perf_config.json");
     a3perf::LauncherUI ui;
     ui.init(cfg_path);
+    if (!smoke_test) {
+        sync_official_arma3_launcher_multicore(ui.config());
+    }
     ui.set_callbacks({
         [&](const a3perf::A3PerfConfig& cfg) {
             proc_mgr.launch_hcs_for_host_lan(cfg, mod_dir, runtime_dir);
         },
         [&](const a3perf::A3PerfConfig& cfg) {
-            sync_official_arma3_launcher_multicore();
+            sync_official_arma3_launcher_multicore(cfg);
+            const auto existing_pids = a3perf::Injector::find_processes_by_name(L"arma3_x64.exe");
+            for (uint32_t pid : existing_pids) {
+                HANDLE hp = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
+                if (hp) {
+                    TerminateProcess(hp, 0);
+                    WaitForSingleObject(hp, 3000);
+                    CloseHandle(hp);
+                }
+            }
+            proc_mgr.launch_multicore_session(cfg, mod_dir, runtime_dir);
+        },
+        [&](const a3perf::A3PerfConfig& cfg) {
+            sync_official_arma3_launcher_multicore(cfg);
             const auto existing_pids = a3perf::Injector::find_processes_by_name(L"arma3_x64.exe");
             for (uint32_t pid : existing_pids) {
                 HANDLE hp = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
@@ -360,6 +344,12 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
                 a3perf::Injector::apply_process_tuning(pids.front(), cfg.pod.pin_client_to_ccx0 != 0);
             }
             return res.message;
+        },
+        [&](bool force) -> size_t {
+            return proc_mgr.trim_hc_working_sets(force);
+        },
+        [&](const a3perf::A3PerfConfig& cfg, const std::string& mission_template) -> bool {
+            return proc_mgr.launch_dedicated_only_ccx1(cfg, mod_dir, runtime_dir, mission_template);
         }
     });
 

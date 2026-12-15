@@ -38,6 +38,9 @@ public:
     // Computes optimal CCX-aware affinity masks for any logical CPU count (specifically tuned for 12T Ryzen 5 4600G).
     static AffinityPlan compute_affinity_plan(uint32_t logical_cpus, bool pin_client_to_ccx0);
 
+    // Strips quotes, directory prefixes, and trailing ".pbo" (case-insensitive) for clean server.cfg template names.
+    static std::string sanitize_mission_template(const std::string& raw);
+
     // Generates a clean local-only Arma 3 server.cfg without touching the game install directory.
     static bool write_local_server_cfg(const std::filesystem::path& out_path, const A3PerfConfig& cfg);
 
@@ -65,6 +68,14 @@ public:
         const std::filesystem::path& mod_dir,
         const std::filesystem::path& runtime_dir);
 
+    // v0.9.27 Fase 2: Spawns a hidden Dedicated Server on CCX1 (0xFC0, T6-T11) with ephemeral
+    // a3perf_server.cfg configured for mission_template, loopback=1, kickDuplicate=0.
+    bool launch_dedicated_only_ccx1(
+        const A3PerfConfig& cfg,
+        const std::filesystem::path& mod_dir,
+        const std::filesystem::path& runtime_dir,
+        const std::string& mission_template);
+
     // 1-Click Normal SP / Editor Launch with @a3perf (no BattlEye).
     bool launch_single_client(
         const A3PerfConfig& cfg,
@@ -72,6 +83,10 @@ public:
 
     // Terminates all managed processes cleanly by closing the Job Object.
     void stop_all();
+
+    // Trims working sets of alive managed HC/Server child processes ("HC*", "DedicatedCCX1", "LocalServer").
+    // When force=false, trims only under memory pressure (AvailPhys < 3.5 GB or process WS > 2.4 GB).
+    size_t trim_hc_working_sets(bool force = false);
 
     bool is_any_running() const;
     std::string status_summary() const;

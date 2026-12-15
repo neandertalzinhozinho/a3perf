@@ -32,6 +32,8 @@ Logger::~Logger() {
 void Logger::init(const std::filesystem::path& file_path, LogLevel min_level) {
     std::lock_guard<std::mutex> lock(mutex_);
     min_level_ = min_level;
+    warn_count_.store(0, std::memory_order_relaxed);
+    error_count_.store(0, std::memory_order_relaxed);
     if (file_.is_open()) {
         file_.close();
     }
@@ -51,6 +53,11 @@ void Logger::shutdown() {
 }
 
 void Logger::log(LogLevel level, std::string_view tag, std::string_view message) {
+    if (level == LogLevel::Warn) {
+        warn_count_.fetch_add(1, std::memory_order_relaxed);
+    } else if (level == LogLevel::Error) {
+        error_count_.fetch_add(1, std::memory_order_relaxed);
+    }
     if (static_cast<uint8_t>(level) < static_cast<uint8_t>(min_level_)) {
         return;
     }

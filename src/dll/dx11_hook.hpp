@@ -9,6 +9,7 @@ struct Dx11FrameStats {
     float avg_ms = 0.0f;
     float p95_ms = 0.0f;
     float fps = 0.0f;
+    float present_wait_ms = 0.0f;
     uint64_t frames = 0;
 };
 
@@ -23,6 +24,7 @@ public:
     bool is_installed() const noexcept;
     uint64_t present_count() const noexcept;
     uint32_t present_thread_id() const noexcept;
+    float present_wait_ms() const noexcept;
     Dx11FrameStats frame_stats() const noexcept;
 
 private:

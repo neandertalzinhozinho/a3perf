@@ -1,4 +1,6 @@
 #include "a3perf/config.hpp"
+#include "a3perf/process_manager.hpp"
+#include "a3perf/ipc.hpp"
 #include "a3perf/rv4_controller.hpp"
 #include "a3perf/usens_schedule.hpp"
 #include "a3perf/vis_batch.hpp"
@@ -510,6 +512,33 @@ int main() {
             if (build_id == Rv4BuildId::V222_154245 && !rep245.ai_target_side_update_ok) {
                 return fail("Build 154245 detected but AiTargetSideUpdate (0x158FD30) signature failed");
             }
+            if (build_id == Rv4BuildId::V222_154245 && !rep245.entity_sim_step_ok) {
+                return fail("Build 154245 detected but Entity::SimulateStep (0x10F89D0) signature failed");
+            }
+            if (build_id == Rv4BuildId::V222_154245 && !rep245.net_hc_bridge_ok) {
+                return fail("Build 154245 detected but NetBridge (0x0F164D0/0x03AFCF0/0x0ED46F0/0x0E03580) signature failed");
+            }
+            if (build_id == Rv4BuildId::V222_154245 && !rep245.get_worker_count_ok) {
+                return fail("Build 154245 detected but GetWorkerCount (0x0040B0C0) signature failed");
+            }
+            if (build_id == Rv4BuildId::V222_154245 && !rep245.propagate_obj_vd_ok) {
+                return fail("Build 154245 detected but PropagateObjVd (0x13A4370) signature failed");
+            }
+            if (build_id == Rv4BuildId::V222_154245 && !rep245.propagate_shd_vd_ok) {
+                return fail("Build 154245 detected but PropagateShdVd (0x08CADC0) signature failed");
+            }
+            if (build_id == Rv4BuildId::V222_154245 && !rep245.net_select_mission_ok) {
+                return fail("Build 154245 detected but NetworkManager::SelectMission (0x0E0B960) signature failed");
+            }
+            if (build_id == Rv4BuildId::V222_154245 && !rep245.net_done_ok) {
+                return fail("Build 154245 detected but NetworkManager::Done (0x0E06910) signature failed");
+            }
+            if (build_id == Rv4BuildId::V222_154245 && !rep245.connect_cmdline_ok) {
+                return fail("Build 154245 detected but ConnectCmdLine (0x1679BA0) signature failed");
+            }
+            if (build_id == Rv4BuildId::V222_154245 && !rep245.net_get_mission_hdr_ok) {
+                return fail("Build 154245 detected but NetworkManager::GetMissionHeader (0x0E09150) signature failed");
+            }
             if (!ok222 && !(build_id == Rv4BuildId::V222_154245 && ok245core)) {
                 std::printf("[SKIP] Nenhuma tabela (154220/154245) casou com o exe instalado; bloco de assinaturas reais pulado (validar na RE-0, ver PLANEJAMENTO_MESTRE.md).\n");
             }
@@ -696,6 +725,375 @@ int main() {
         }
     }
 
-    std::printf("[PASS] Phase 10 RV4 Engine Hooks, Signature Guards, Bombardment Shield, and A/B Benchmark passed!\n");
+    // 5. NativeHC packed counter contract + Config JSON & IPC round-trip (v0.9.19-v0.9.22)
+    {
+        auto decode_native_hc = [](float fval, int& out_hcs, int& out_grp) -> bool {
+            if (fval < 0.0f || fval > 169999.0f) return false;
+            const int packed = static_cast<int>(fval + 0.5f);
+            out_hcs = packed / 10000;
+            out_grp = packed % 10000;
+            return true;
+        };
+        int h = -1, g = -1;
+        if (!decode_native_hc(0.0f, h, g) || h != 0 || g != 0) {
+            return fail("NativeHC decode failed on 0/0");
+        }
+        if (!decode_native_hc(20047.0f, h, g) || h != 2 || g != 47) {
+            return fail("NativeHC decode failed on 2 HCs / 47 groups");
+        }
+        if (!decode_native_hc(40180.0f, h, g) || h != 4 || g != 180) {
+            return fail("NativeHC decode failed on 4 HCs / 180 groups");
+        }
+        if (decode_native_hc(-1.0f, h, g) || decode_native_hc(200000.0f, h, g)) {
+            return fail("NativeHC decode must reject out-of-range values");
+        }
+
+        // Config JSON round-trip for auto_hc_enabled & auto_ccx_isolate_hc
+        const auto tmp_cfg = std::filesystem::temp_directory_path() / "a3perf_test_v0922_cfg.json";
+        A3PerfConfig c_out = A3PerfConfig::from_preset(PresetId::MultiCoreHC);
+        c_out.pod.auto_hc_enabled = 0;
+        c_out.pod.auto_ccx_isolate_hc = 1;
+        c_out.pod.hc_count = 1;
+        if (!c_out.save_to_file(tmp_cfg)) {
+            return fail("Failed to save test config JSON");
+        }
+        A3PerfConfig c_in{};
+        if (!c_in.load_from_file(tmp_cfg) ||
+            c_in.pod.auto_hc_enabled != 0 ||
+            c_in.pod.auto_ccx_isolate_hc != 1 ||
+            c_in.pod.hc_count != 1) {
+            std::error_code ec;
+            std::filesystem::remove(tmp_cfg, ec);
+            return fail("Config JSON round-trip failed for auto_hc_enabled / auto_ccx_isolate_hc");
+        }
+        std::error_code ec;
+        std::filesystem::remove(tmp_cfg, ec);
+
+        // IPC round-trip for v0.9.19+ FrameTelemetry Multi-Core HC fields
+        IpcChannel ipc_srv, ipc_cli;
+        const std::wstring ipc_name = L"Local\\A3PerfTestV0922Ipc";
+        if (!ipc_srv.open_or_create(ipc_name) || !ipc_cli.open_or_create(ipc_name)) {
+            return fail("Failed to open test IPC channel");
+        }
+        FrameTelemetry ft_pub{};
+        ft_pub.net_server_active = 1;
+        ft_pub.net_hc_bridge_unlocked = 1;
+        ft_pub.hc_connected_count = 2;
+        ft_pub.ccx_host_isolated = 1;
+        ft_pub.hc_groups_transferred = 47;
+        ft_pub.ent_sim_lod_skip_pct = 76.5f;
+        ft_pub.present_wait_ms = 3.25f;
+        ft_pub.host_ws_mb = 4120;
+        ft_pub.sys_ram_avail_mb = 9850;
+        CpuSnapshot cpu_pub{};
+        ipc_srv.publish_telemetry(ft_pub, cpu_pub);
+
+        FrameTelemetry ft_got{};
+        CpuSnapshot cpu_got{};
+        uint32_t seq = 0;
+        if (!ipc_cli.read_telemetry(ft_got, cpu_got, seq) ||
+            ft_got.net_server_active != 1 ||
+            ft_got.net_hc_bridge_unlocked != 1 ||
+            ft_got.hc_connected_count != 2 ||
+            ft_got.ccx_host_isolated != 1 ||
+            ft_got.hc_groups_transferred != 47 ||
+            std::fabs(ft_got.ent_sim_lod_skip_pct - 76.5f) > 0.01f ||
+            std::fabs(ft_got.present_wait_ms - 3.25f) > 0.01f ||
+            ft_got.host_ws_mb != 4120 ||
+            ft_got.sys_ram_avail_mb != 9850) {
+            ipc_cli.close();
+            ipc_srv.close();
+            return fail("IPC FrameTelemetry round-trip mismatch for Multi-Core HC & v0.9.24 RAM/PresentWait fields");
+        }
+        ipc_cli.close();
+        ipc_srv.close();
+    }
+
+    // 6. v0.9.26 P0-disabled + P1-P3 unit contracts: native worker count preserved,
+    //    SQF Scheduled adaptive clamp, babe_ai_em_fnc_noclipmain selective 1/4 decimation,
+    //    and JobWait +1 frame unwind.
+    {
+        // v0.9.26 hotfix: P0 GetWorkerCount cap disabled — always preserves native orig_workers
+        // to prevent shadow/terrain parallel chunk flicker.
+        if (compute_effective_jobmgr_workers(11u, true) != 11u ||
+            compute_effective_jobmgr_workers(5u, true) != 5u ||
+            compute_effective_jobmgr_workers(3u, true) != 3u ||
+            compute_effective_jobmgr_workers(0u, true) != 0u ||
+            compute_effective_jobmgr_workers(11u, false) != 11u ||
+            compute_effective_jobmgr_workers(5u, false) != 5u) {
+            return fail("v0.9.26 compute_effective_jobmgr_workers must always preserve orig_workers");
+        }
+
+        // P1: SQF Scheduled adaptive clamp (>20.0ms -> 1.2ms, >16.5ms -> 1.5ms, <=16.5ms -> cfg)
+        if (std::fabs(clamp_sqf_sched_budget_ms(3.0f, 22.0f) - 1.2f) > 1e-5f ||
+            std::fabs(clamp_sqf_sched_budget_ms(1.0f, 22.0f) - 1.0f) > 1e-5f ||
+            std::fabs(clamp_sqf_sched_budget_ms(3.0f, 18.0f) - 1.5f) > 1e-5f ||
+            std::fabs(clamp_sqf_sched_budget_ms(3.0f, 16.6f) - 1.5f) > 1e-5f ||
+            std::fabs(clamp_sqf_sched_budget_ms(3.0f, 16.5f) - 3.0f) > 1e-5f ||
+            std::fabs(clamp_sqf_sched_budget_ms(3.0f, 14.0f) - 3.0f) > 1e-5f) {
+            return fail("v0.9.25 P1 clamp_sqf_sched_budget_ms contract failed");
+        }
+
+        // P2: Selective 1/4 decimation of babe_ai_em_fnc_noclipmain only when hc_groups > 0
+        if (compute_eachframe_hc_decimation("call babe_ai_em_fnc_noclipmain;", 12u) != 4u ||
+            compute_eachframe_hc_decimation("[] call BABE_AI_EM_FNC_NOCLIPMAIN", 1u) != 4u ||
+            compute_eachframe_hc_decimation("call babe_ai_em_fnc_noclipmain;", 0u) != 1u ||
+            compute_eachframe_hc_decimation("call emr_main_fnc_updateWalkableSurface;", 40u) != 1u ||
+            compute_eachframe_hc_decimation("call cba_common_fnc_onFrame;", 40u) != 1u ||
+            compute_eachframe_hc_decimation(nullptr, 40u) != 1u) {
+            return fail("v0.9.25 P2 compute_eachframe_hc_decimation contract failed");
+        }
+
+        // P3: JobWait wrapper RVA classification & +1 frame unwind selection
+        if (!is_jobwait_wrapper_rva_245(0x040A0B6u) ||
+            !is_jobwait_wrapper_rva_245(0x040A070u) ||
+            !is_jobwait_wrapper_rva_245(0x040A147u) ||
+            !is_jobwait_wrapper_rva_245(0x040BDC1u) ||
+            !is_jobwait_wrapper_rva_245(0x040BC20u) ||
+            !is_jobwait_wrapper_rva_245(0x040BDDBu) ||
+            is_jobwait_wrapper_rva_245(0x040A06Fu) ||
+            is_jobwait_wrapper_rva_245(0x040A148u) ||
+            is_jobwait_wrapper_rva_245(0x01525135u)) {
+            return fail("v0.9.25 P3 is_jobwait_wrapper_rva_245 range check failed");
+        }
+        constexpr uintptr_t kFakeBase = 0x140000000ull;
+        constexpr size_t    kFakeSize = 0x02600000u;
+        void* frames_hit[3] = {
+            reinterpret_cast<void*>(kFakeBase + 0x040BDC1u),  // still wrapper -> skip
+            reinterpret_cast<void*>(kFakeBase + 0x01525135u), // first real caller -> pick!
+            reinterpret_cast<void*>(kFakeBase + 0x013CC1B0u)
+        };
+        if (select_jobwait_unwound_rva_245(0x040A0B6u, frames_hit, 3, kFakeBase, kFakeSize) != 0x01525135u) {
+            return fail("v0.9.25 P3 select_jobwait_unwound_rva_245 did not select first non-wrapper RVA");
+        }
+        void* frames_oob[3] = {
+            reinterpret_cast<void*>(0x7FFA00001234ull),       // outside exe -> skip
+            reinterpret_cast<void*>(kFakeBase + 0x040A0B6u),  // wrapper -> skip
+            nullptr
+        };
+        if (select_jobwait_unwound_rva_245(0x040A0B6u, frames_oob, 3, kFakeBase, kFakeSize) != 0x040A0B6u) {
+            return fail("v0.9.25 P3 select_jobwait_unwound_rva_245 must fall back to direct RVA");
+        }
+    }
+
+    // 7. v0.9.27 Fase 1-3 unit contracts: Visual PID, 6-plane frustum LOD, SP/MP classifier, JSON+IPC round-trip
+    {
+        // 7a. Visual PID Governor (compute_visual_pid)
+        {
+            const auto db = compute_visual_pid(16.0f, 16.0f, 1600.0f, 110.0f);
+            if (db.changed || std::fabs(db.obj_vd_m - 1600.0f) > 1e-3f || std::fabs(db.shd_vd_m - 110.0f) > 1e-3f) {
+                return fail("v0.9.27 compute_visual_pid must stay unchanged inside deadband");
+            }
+            const auto ov = compute_visual_pid(22.0f, 16.0f, 1800.0f, 120.0f);
+            if (!ov.changed || ov.obj_vd_m >= 1800.0f || ov.obj_vd_m < 1100.0f ||
+                ov.shd_vd_m >= 120.0f || ov.shd_vd_m < 75.0f) {
+                return fail("v0.9.27 compute_visual_pid must reduce ObjVD/ShdVD under overload within bounds");
+            }
+            const auto rec = compute_visual_pid(12.0f, 16.0f, 1300.0f, 90.0f);
+            if (!rec.changed || rec.obj_vd_m <= 1300.0f || rec.obj_vd_m > 2200.0f ||
+                rec.shd_vd_m <= 90.0f || rec.shd_vd_m > 150.0f) {
+                return fail("v0.9.27 compute_visual_pid must recover ObjVD/ShdVD with headroom within bounds");
+            }
+            const auto min_clamp = compute_visual_pid(25.0f, 16.0f, 1100.0f, 75.0f);
+            if (min_clamp.changed || std::fabs(min_clamp.obj_vd_m - 1100.0f) > 1e-3f ||
+                std::fabs(min_clamp.shd_vd_m - 75.0f) > 1e-3f) {
+                return fail("v0.9.27 compute_visual_pid must clamp at min bounds");
+            }
+            const auto max_clamp = compute_visual_pid(10.0f, 16.0f, 2200.0f, 150.0f);
+            if (max_clamp.changed || std::fabs(max_clamp.obj_vd_m - 2200.0f) > 1e-3f ||
+                std::fabs(max_clamp.shd_vd_m - 150.0f) > 1e-3f) {
+                return fail("v0.9.27 compute_visual_pid must clamp at max bounds");
+            }
+        }
+
+        // 7b. 6-plane camera frustum test (exact 0x0FAE450.c -> 0x0FAF560.c layout & bitmask)
+        {
+            // Camera at (0, 0, 0) looking along +Z (0, 0, 1), box-like frustum in RV4 plane order:
+            //   [0..3]  +0x1E8 Right  (bit 0x08): x <=  100 -> (-1,  0,  0, +100)
+            //   [4..7]  +0x1F8 Left   (bit 0x04): x >= -100 -> (+1,  0,  0, +100)
+            //   [8..11] +0x208 Bottom (bit 0x20): y >= -100 -> ( 0, +1,  0, +100)
+            //   [12..15]+0x218 Top    (bit 0x10): y <=  100 -> ( 0, -1,  0, +100)
+            //   [16..19]+0x228 Near   (bit 0x01): z >=    1 -> ( 0,  0, +1,   -1)
+            //   [20..23]+0x238 Far    (bit 0x02): z <=  500 -> ( 0,  0, -1, +500)
+            const float planes[24] = {
+                -1.0f,  0.0f,  0.0f, 100.0f, // Right  (+0x1E8, bit 0x08)
+                 1.0f,  0.0f,  0.0f, 100.0f, // Left   (+0x1F8, bit 0x04)
+                 0.0f,  1.0f,  0.0f, 100.0f, // Bottom (+0x208, bit 0x20)
+                 0.0f, -1.0f,  0.0f, 100.0f, // Top    (+0x218, bit 0x10)
+                 0.0f,  0.0f,  1.0f,  -1.0f, // Near   (+0x228, bit 0x01)
+                 0.0f,  0.0f, -1.0f, 500.0f  // Far    (+0x238, bit 0x02)
+            };
+            if (compute_frustum_clip_mask(planes, 0.0f, 0.0f, 50.0f, 8.0f) != 0u ||
+                is_sphere_outside_frustum(planes, 0.0f, 0.0f, 50.0f, 8.0f)) {
+                return fail("v0.9.28 is_sphere_outside_frustum falsely culled centered sphere");
+            }
+            if (is_sphere_outside_frustum(planes, 105.0f, 0.0f, 50.0f, 8.0f)) {
+                return fail("v0.9.28 is_sphere_outside_frustum falsely culled boundary-intersecting sphere");
+            }
+            // Verify every single plane bit matches 0x0FAF560.c
+            if (compute_frustum_clip_mask(planes, 110.0f, 0.0f, 50.0f, 8.0f) != 0x08u ||
+                compute_frustum_clip_mask(planes, -110.0f, 0.0f, 50.0f, 8.0f) != 0x04u ||
+                compute_frustum_clip_mask(planes, 0.0f, -110.0f, 50.0f, 8.0f) != 0x20u ||
+                compute_frustum_clip_mask(planes, 0.0f, 110.0f, 50.0f, 8.0f) != 0x10u ||
+                compute_frustum_clip_mask(planes, 0.0f, 0.0f, -10.0f, 8.0f) != 0x01u ||
+                compute_frustum_clip_mask(planes, 0.0f, 0.0f, 510.0f, 8.0f) != 0x02u) {
+                return fail("v0.9.28 compute_frustum_clip_mask bit mapping diverged from 0x0FAF560.c");
+            }
+            if (!is_sphere_outside_frustum(planes, 110.0f, 0.0f, 50.0f, 8.0f) ||
+                !is_sphere_outside_frustum(planes, 0.0f, 0.0f, -10.0f, 8.0f)) {
+                return fail("v0.9.28 is_sphere_outside_frustum failed to cull sphere outside frustum");
+            }
+            if (is_sphere_outside_frustum(nullptr, 0.0f, 0.0f, 50.0f, 8.0f)) {
+                return fail("v0.9.28 is_sphere_outside_frustum must fail-safe false on null planes");
+            }
+            // Runtime self-validation guard (validate_frustum_planes)
+            const Vec3 cam_pos{0.0f, 0.0f, 0.0f};
+            const Vec3 cam_dir{0.0f, 0.0f, 1.0f};
+            if (!validate_frustum_planes(planes, cam_pos, cam_dir)) {
+                return fail("v0.9.28 validate_frustum_planes rejected valid camera frustum");
+            }
+            // Reversed camera direction -> must reject
+            if (validate_frustum_planes(planes, cam_pos, Vec3{0.0f, 0.0f, -1.0f})) {
+                return fail("v0.9.28 validate_frustum_planes accepted mismatched camera direction");
+            }
+            // Inverted (outward-pointing) planes -> must reject
+            float inv_planes[24]{};
+            for (int i = 0; i < 24; ++i) inv_planes[i] = -planes[i];
+            if (validate_frustum_planes(inv_planes, cam_pos, cam_dir)) {
+                return fail("v0.9.28 validate_frustum_planes accepted inverted outward normals");
+            }
+            // Zeroed planes -> must reject
+            const float zero_planes[24]{};
+            if (validate_frustum_planes(zero_planes, cam_pos, cam_dir)) {
+                return fail("v0.9.28 validate_frustum_planes accepted zeroed planes");
+            }
+        }
+
+        // 7c. Frustum-aware Entity::SimulateStep LOD (in_frustum=true <=300m -> 60Hz; in_frustum=false)
+        {
+            if (compute_entity_sim_min_step_sec(250.0f * 250.0f, 300.0f, 30.0f, 16.67f, true) != 0.0f) {
+                return fail("v0.9.28 in-frustum entity inside 300m must stay 100% 60 Hz");
+            }
+            if (compute_entity_sim_min_step_sec(35.0f * 35.0f, 300.0f, 14.0f, 16.67f, false) != 0.0f) {
+                return fail("v0.9.28 out-of-frustum entity inside 40m safety bubble must stay 60 Hz");
+            }
+            const float f_mid = compute_entity_sim_min_step_sec(100.0f * 100.0f, 300.0f, 14.0f, 16.67f, false);
+            const float f_far = compute_entity_sim_min_step_sec(300.0f * 300.0f, 300.0f, 14.0f, 16.67f, false);
+            const float f_ext = compute_entity_sim_min_step_sec(500.0f * 500.0f, 300.0f, 14.0f, 16.67f, false);
+            if (std::fabs(f_mid - (1.0f / 30.0f)) > 1e-4f ||
+                std::fabs(f_far - (1.0f / 15.0f)) > 1e-4f ||
+                std::fabs(f_ext - (1.0f / 8.0f)) > 1e-4f) {
+                return fail("v0.9.28 out-of-frustum EntitySimStep LOD step tiers mismatch");
+            }
+        }
+
+        // 7d. SP/MP Dual-Route classifier (v0.9.28: accepts mode=0|1 and maxP=0|>1; rejects mode=2, maxP=1)
+        {
+            if (!classify_mission_for_dedicated(0, "", "co10_escape.Altis", 10) ||
+                !classify_mission_for_dedicated(1, "", "kp_steam_cli_202611260901042265_ImpasseTW.Altis", 0) ||
+                !classify_mission_for_dedicated(1, "", "co10_escape.Altis", 10) ||
+                !classify_mission_for_dedicated(0, "", "co10_escape.Altis", 0)) {
+                return fail("v0.9.28 classify_mission_for_dedicated rejected valid MP / Lobby-Intro mission");
+            }
+            if (classify_mission_for_dedicated(2, "", "co10_escape.Altis", 10) ||
+                classify_mission_for_dedicated(2, "", "kp_steam_cli_202611260901042265_ImpasseTW.Altis", 0) ||
+                classify_mission_for_dedicated(0, "a3\\missions_f_epa\\campaign", "co10_escape.Altis", 10) ||
+                classify_mission_for_dedicated(0, "", "", 10) ||
+                classify_mission_for_dedicated(0, "", nullptr, 10) ||
+                classify_mission_for_dedicated(0, "", "__cur_sp.Stratis", 10) ||
+                classify_mission_for_dedicated(1, "", "tempMissionSP.Altis", 0) ||
+                classify_mission_for_dedicated(0, "", "co10_escape.Altis", 1) ||
+                classify_mission_for_dedicated(1, "", "co10_escape.Altis", 1) ||
+                classify_mission_for_dedicated(0, "", "co10_escape.Altis", -1)) {
+                return fail("v0.9.28 classify_mission_for_dedicated accepted ineligible SP/campaign/temp mission");
+            }
+            // Verify ProcessManager::sanitize_mission_template strips .pbo/path/quotes cleanly
+            if (ProcessManager::sanitize_mission_template("kp_steam_cli_202611260901042265_ImpasseTW.Altis") !=
+                    "kp_steam_cli_202611260901042265_ImpasseTW.Altis" ||
+                ProcessManager::sanitize_mission_template("kp_steam_cli_202611260901042265_ImpasseTW.Altis.pbo") !=
+                    "kp_steam_cli_202611260901042265_ImpasseTW.Altis" ||
+                ProcessManager::sanitize_mission_template("\"mpmissions\\co10_escape.Altis.PBO\"") !=
+                    "co10_escape.Altis") {
+                return fail("v0.9.28 ProcessManager::sanitize_mission_template failed to clean template name");
+            }
+        }
+
+        // 7e. Config JSON + IPC round-trip for v0.9.27 fields
+        {
+            const auto tmp_cfg = std::filesystem::temp_directory_path() / "a3perf_test_v0927_cfg.json";
+            A3PerfConfig c_out = A3PerfConfig::from_preset(PresetId::Balanced);
+            c_out.pod.visual_pid_enabled = 0;
+            c_out.pod.dedicated_auto_route = 0;
+            c_out.pod.frustum_lod_enabled = 0;
+            if (!c_out.save_to_file(tmp_cfg)) {
+                return fail("v0.9.27 Failed to save test config JSON");
+            }
+            A3PerfConfig c_in{};
+            const bool loaded = c_in.load_from_file(tmp_cfg);
+            std::error_code ec;
+            std::filesystem::remove(tmp_cfg, ec);
+            if (!loaded ||
+                c_in.pod.visual_pid_enabled != 0 ||
+                c_in.pod.dedicated_auto_route != 0 ||
+                c_in.pod.frustum_lod_enabled != 0) {
+                return fail("v0.9.27 Config JSON round-trip failed for visual_pid/dedicated_auto_route/frustum_lod");
+            }
+
+            IpcChannel ipc_srv, ipc_cli;
+            const std::wstring ipc_name = L"Local\\A3PerfTestV0927Ipc";
+            if (!ipc_srv.open_or_create(ipc_name) || !ipc_cli.open_or_create(ipc_name)) {
+                return fail("v0.9.27 Failed to open test IPC channel");
+            }
+            SharedConfigPod cfg_pub = c_out.pod;
+            cfg_pub.visual_pid_enabled = 1;
+            cfg_pub.dedicated_auto_route = 1;
+            cfg_pub.frustum_lod_enabled = 1;
+            cfg_pub.dedicated_server_ready_id = 7u;
+            ipc_srv.publish_config(cfg_pub);
+
+            SharedConfigPod cfg_got{};
+            uint32_t cfg_seq = 0;
+            if (!ipc_cli.read_config(cfg_got, cfg_seq) ||
+                cfg_got.visual_pid_enabled != 1 ||
+                cfg_got.dedicated_auto_route != 1 ||
+                cfg_got.frustum_lod_enabled != 1 ||
+                cfg_got.dedicated_server_ready_id != 7u) {
+                ipc_cli.close();
+                ipc_srv.close();
+                return fail("v0.9.27 IPC SharedConfigPod round-trip mismatch");
+            }
+
+            FrameTelemetry ft_pub{};
+            ft_pub.pid_obj_vd_m = 1450.0f;
+            ft_pub.pid_shd_vd_m = 100.0f;
+            ft_pub.frustum_culled_pct = 42u;
+            ft_pub.dual_route_mode = 2u;
+            ft_pub.dedicated_req_state = 2u;
+            ft_pub.dedicated_req_id = 7u;
+            std::snprintf(ft_pub.dedicated_mission_template, sizeof(ft_pub.dedicated_mission_template), "co10_escape.Altis");
+            CpuSnapshot cpu_pub{};
+            ipc_srv.publish_telemetry(ft_pub, cpu_pub);
+
+            FrameTelemetry ft_got{};
+            CpuSnapshot cpu_got{};
+            uint32_t tel_seq = 0;
+            if (!ipc_cli.read_telemetry(ft_got, cpu_got, tel_seq) ||
+                std::fabs(ft_got.pid_obj_vd_m - 1450.0f) > 0.01f ||
+                std::fabs(ft_got.pid_shd_vd_m - 100.0f) > 0.01f ||
+                ft_got.frustum_culled_pct != 42u ||
+                ft_got.dual_route_mode != 2u ||
+                ft_got.dedicated_req_state != 2u ||
+                ft_got.dedicated_req_id != 7u ||
+                std::strcmp(ft_got.dedicated_mission_template, "co10_escape.Altis") != 0) {
+                ipc_cli.close();
+                ipc_srv.close();
+                return fail("v0.9.27 IPC FrameTelemetry round-trip mismatch");
+            }
+            ipc_cli.close();
+            ipc_srv.close();
+        }
+    }
+
+    std::printf("[PASS] Phase 10 RV4 Engine Hooks, Signature Guards, NativeHC, IPC, and A/B Benchmark passed!\n");
     return 0;
 }

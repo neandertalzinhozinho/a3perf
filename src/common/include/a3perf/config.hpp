@@ -45,7 +45,7 @@ struct SharedConfigPod {
     // HC orchestrator
     uint8_t hc_enabled = 1;
     uint8_t pad3[3]{};
-    uint32_t hc_count = 2;
+    uint32_t hc_count = 1;
     float hc_rebalance_interval_sec = 5.0f;
     float hc_max_load_imbalance = 0.20f;
     float hc_min_fps_threshold = 25.0f;
@@ -89,7 +89,17 @@ struct SharedConfigPod {
     float ai_plan_budget_ms = 1.2f;         // Sequential Thread 0 GWorld+0x2C88 AI subgroup planning cap when below target_fps
     float visual_clear_floor_m = 2000.0f;   // Piso de visao clara: o culling visual adaptativo nunca corta abaixo disto (0 = sem piso extra)
     uint8_t usens_transplant_enabled = 0;   // EXP-1: default OFF (pool próprio crashou o motor em 12/12/2026 — ver mestre); religar só via fila do motor (RE-1f)
-    uint8_t pad7[3]{};
+    uint8_t auto_hc_enabled = 1;            // v0.9.19: Auto-conectar HCs invisiveis no CCX1 + auto-unlock + transfer nativo
+    uint8_t auto_ccx_isolate_hc = 1;        // v0.9.19: Isolar Host no CCX0 (0x03F) automaticamente quando HCs estiverem ativos
+    uint8_t pad7 = 0;
+    uint32_t net_bridge_create_server_req_id = 0; // v0.9.18: Gatilho opt-in (Main Thread) para NetworkManager::CreateServer loopback 127.0.0.1
+
+    // v0.9.27: Visual PID Governor (Fase 1), Dual-Route Dedicated CCX1 (Fase 2), Frustum LOD (Fase 3)
+    uint8_t visual_pid_enabled = 1;         // Fase 1: PID ObjectViewDistance/ShadowDistance alvo 16.0ms
+    uint8_t dedicated_auto_route = 1;       // Fase 2: Roteamento Dual Transparente MP->Dedicated CCX1 / SP->Host+HC
+    uint8_t frustum_lod_enabled = 1;        // Fase 3: 6-plane camera frustum LOD
+    uint8_t pad_v27_cfg = 0;
+    uint32_t dedicated_server_ready_id = 0; // Sinalizado pelo Launcher via IPC quando Dedicated CCX1 subir
 };
 
 struct A3PerfConfig {

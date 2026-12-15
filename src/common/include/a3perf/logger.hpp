@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+#include <cstdint>
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -31,6 +33,8 @@ public:
     void error(std::string_view tag, std::string_view msg) { log(LogLevel::Error, tag, msg); }
 
     std::vector<std::string> recent_lines(size_t max_count = 100) const;
+    uint32_t warn_count() const noexcept { return warn_count_.load(std::memory_order_relaxed); }
+    uint32_t error_count() const noexcept { return error_count_.load(std::memory_order_relaxed); }
 
 private:
     Logger() = default;
@@ -40,6 +44,8 @@ private:
     std::ofstream file_;
     LogLevel min_level_ = LogLevel::Info;
     std::deque<std::string> ring_;
+    std::atomic<uint32_t> warn_count_{0};
+    std::atomic<uint32_t> error_count_{0};
     static constexpr size_t kMaxRingLines = 256;
 };
 

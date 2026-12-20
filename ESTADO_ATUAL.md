@@ -1,6 +1,18 @@
 # Estado atual
 
-## Marco v0.9.28 (Correções Definitivas Fases 1–3 pós-teste real `a3perf_4452.log`, 15/12/2026) — Build candidata pronta para verificação
+## Marco v0.9.29-legacy (Suporte Arma 3 `2.22.154258` + Adaptação Universal de CPU + Organização Legacy, 19/12/2026) — Versão Estável Publicada
+
+- **Suporte nativo à build `2.22.154258` (`profiling` branch):** tabela completa `rv4_v258` em [rv4_controller.hpp](src/common/include/a3perf/rv4_controller.hpp) / [rv4_controller.cpp](src/common/src/rv4_controller.cpp) / [rv4_engine_hooks.cpp](src/dll/rv4_engine_hooks.cpp) (mantendo compatibilidade integral com `2.22.154245`). Corrigido o overload `NetAddrSetIpv4` de 16 bytes (`0x003B1570`, evitando `0xc0000409` ao clicar na missão) e ampliado `ipv6_mapped[32]`.
+- **Adaptação Universal de CPU (`CpuTopology`):** novo módulo [cpu_topology.hpp](src/common/include/a3perf/cpu_topology.hpp) / [cpu_topology.cpp](src/common/src/cpu_topology.cpp) usando `GetLogicalProcessorInformationEx` (`RelationProcessorCore` + `RelationCache` L3) para se adaptar automaticamente a qualquer CPU Windows sem hardcodes de `0x3F`/`0xFC0`/`-cpuCount=5`:
+  - **AMD Multi-CCX / Multi-CCD** (4600G, 3600, 5900X, 7950X3D): prioriza o CCD de maior cache L3 (3D V-Cache) para o Host e isola Workers nos demais domínios.
+  - **AMD Single-CCX / 3D V-Cache** (5800X3D, 5700X3D, 7800X3D, 9800X3D, 5600X): particiona por núcleos físicos inteiros aproveitando **100% dos threads** (ex.: 5800X3D `8C/16T` → `Host 12T 0x0FFF | Workers 4T 0xF000`, `-cpuCount=8`).
+  - **Intel Híbrido (P-Cores + E-Cores):** fixa o jogo nos P-Cores e isola Workers nos E-Cores.
+  - **CPUs pequenas (`<= 4T`) e RAM Guard (`<= 12 GiB`):** desativa isolamento rígido / spawn excessivo para evitar *starvation* ou OOM.
+- **Auto-detecção da instalação do Arma 3:** `detect_arma3_install_dir()` consulta o Registro do Windows e `libraryfolders.vdf` da Steam automaticamente no primeiro boot do Launcher.
+- **Organização do Repositório Legacy:** documentos históricos movidos para `docs/archive/`, [README.md](README.md) reescrito como guia completo de uso, arquitetura e compilação.
+- **Validação offline (`build_v0928`):** compilação Release limpa (`0` erros), `test_phase4_hc_orchestrator` validou 7 topologias de CPU + host real (`1-CCX 8C/16T, Host 12T 0xFFF | Workers 4T 0xF000`), e `tools/smoke_offline.ps1` **PASS (`10/10` CTests em `3,80 s`, `0` falhas)**.
+
+## Marco v0.9.28 (Correções Definitivas Fases 1–3 pós-teste real `a3perf_4452.log`, 15/12/2026) — Build anterior publicada
 
 - **Fase 1 (Visual PID real + 0 `[WRN]` no `CPUUnlock`):**
   - `seh_tick_visual_pid` em [rv4_engine_hooks.cpp](src/dll/rv4_engine_hooks.cpp) agora lê os valores ativos reais em `*(float*)(exe_base + 0x258E4FC)` (`ObjectViewDistance`) e `*(float*)(exe_base + 0x258E508)` (`ShadowDistance`), com fallback para `GWorld+0x372C`/`+0x3730` se os globais forem `<= 0` (pois `GWorld+0x372C`/`+0x3730` ficam `0.0f` até um script escrever neles, provado em `0x13A4370.c:24`).

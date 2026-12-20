@@ -18,7 +18,7 @@ if (-not $dllBin.Contains('EXP-1 quarantined: native sensor order') -or
 }
 $requiredDllMarkers = @(
     'Auto-Unlock Host LAN',
-    'Host CCX0 Lock ATIVO',
+    'Host CPU Lock ATIVO',
     'Grupos IA ativos nos HCs',
     '(_n*10000)+({groupOwner _x>2}count allGroups)',
     'a3p_hc_t',

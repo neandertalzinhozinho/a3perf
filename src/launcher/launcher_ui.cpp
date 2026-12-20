@@ -1,5 +1,6 @@
 #include "launcher_ui.hpp"
 
+#include "a3perf/cpu_topology.hpp"
 #include "a3perf/injector.hpp"
 #include "a3perf/logger.hpp"
 #include "a3perf/tactical_ui.hpp"
@@ -48,7 +49,21 @@ void LauncherUI::init(const std::filesystem::path& config_path, const std::wstri
     config_path_ = config_path;
     if (!config_.load_from_file(config_path_)) {
         config_ = A3PerfConfig::from_preset(PresetId::MultiCoreHC);
+        const std::string auto_dir = detect_arma3_install_dir();
+        if (!auto_dir.empty()) {
+            config_.arma3_path = auto_dir;
+        }
         config_.save_to_file(config_path_);
+    } else {
+        std::error_code ec;
+        if (config_.arma3_path.empty() ||
+            !std::filesystem::exists(std::filesystem::path(config_.arma3_path) / "arma3_x64.exe", ec)) {
+            const std::string auto_dir = detect_arma3_install_dir();
+            if (!auto_dir.empty()) {
+                config_.arma3_path = auto_dir;
+                config_.save_to_file(config_path_);
+            }
+        }
     }
 
     copy_to_buf(config_.arma3_path, arma3_path_buf_, sizeof(arma3_path_buf_));
@@ -454,8 +469,18 @@ void LauncherUI::render() {
                 ImGui::SameLine(200.0f);
                 ImGui::TextColored(ui::kTextMuted, "Afinidade: ");
                 ImGui::SameLine();
-                ImGui::TextColored(ccx_on ? ui::kAmberBright : ui::kTextMuted, "%s",
-                                   ccx_on ? "Host CCX0 | HCs CCX1" : "12T Livre");
+                static const UniversalAffinityPlan kHostPlan =
+                    compute_universal_affinity_plan(detect_host_cpu_topology());
+                const uint32_t total_t = (local_cpu_.logical_count > 0) ? local_cpu_.logical_count : client_cpu_.logical_count;
+                char aff_buf[96];
+                if (ccx_on && kHostPlan.isolation_supported) {
+                    std::snprintf(aff_buf, sizeof(aff_buf), "%s | %s",
+                                  kHostPlan.primary_label.c_str(),
+                                  kHostPlan.secondary_label.c_str());
+                } else {
+                    std::snprintf(aff_buf, sizeof(aff_buf), "%uT Livre", total_t);
+                }
+                ImGui::TextColored(ccx_on ? ui::kAmberBright : ui::kTextMuted, "%s", aff_buf);
 
                 ImGui::Spacing();
                 bool auto_hc = config_.pod.auto_hc_enabled != 0;
@@ -465,25 +490,27 @@ void LauncherUI::render() {
                     changed = true;
                 }
                 bool iso_ccx = config_.pod.auto_ccx_isolate_hc != 0;
-                if (ImGui::Checkbox("Isolar Host no CCX0 enquanto HCs rodam no CCX1", &iso_ccx)) {
+                if (ImGui::Checkbox("Isolar Host dos Workers HC/Dedicated automaticamente", &iso_ccx)) {
                     config_.pod.auto_ccx_isolate_hc = iso_ccx ? 1 : 0;
                     changed = true;
                 }
                 ImGui::SetNextItemWidth(160.0f);
                 int hc_cnt = static_cast<int>(config_.pod.hc_count);
-                if (ImGui::SliderInt("Workers HC (CCX1)", &hc_cnt, 1, 2)) {
+                if (ImGui::SliderInt("Workers HC", &hc_cnt, 1, 2)) {
                     config_.pod.hc_count = static_cast<uint32_t>(hc_cnt);
                     changed = true;
                 }
             }
             ImGui::EndChild();
 
-            // RIGHT BOTTOM: CPU Gradient Bars (CCX0 / CCX1)
+            // RIGHT BOTTOM: CPU Gradient Bars (adaptive to any CPU)
             ImGui::BeginChild("CpuCard", ImVec2(0.0f, 194.0f), true);
             {
+                static const UniversalAffinityPlan kCpuBarPlan =
+                    compute_universal_affinity_plan(detect_host_cpu_topology());
                 const CpuSnapshot& cpu = (local_cpu_.logical_count > 0) ? local_cpu_ : client_cpu_;
                 const uint32_t n = std::min(cpu.logical_count, kMaxLogicalCpus);
-                char cpu_hdr[64];
+                char cpu_hdr[96];
                 std::snprintf(cpu_hdr, sizeof(cpu_hdr), "PROCESSADOR  //  %.0f%% GLOBAL (%uT)", cpu.total_usage_pct, n);
                 ui::tactical_section_header(cpu_hdr);
 
@@ -492,7 +519,7 @@ void LauncherUI::render() {
                 } else {
                     const uint32_t half = (n + 1u) / 2u;
                     ImGui::Columns(2, "InnerCpuCols", false);
-                    ImGui::TextColored(ui::kTextMuted, "CCX0 - Host (T0-%u)", half - 1u);
+                    ImGui::TextColored(ui::kTextMuted, "%s (T0-%u)", kCpuBarPlan.primary_label.c_str(), half - 1u);
                     for (uint32_t i = 0; i < half; ++i) {
                         char lbuf[16], rbuf[16];
                         std::snprintf(lbuf, sizeof(lbuf), "T%02u", i);
@@ -500,7 +527,7 @@ void LauncherUI::render() {
                         ui::tactical_gradient_bar(lbuf, rbuf, cpu.core_usage_pct[i] / 100.0f, 16.0f, usage_severity(cpu.core_usage_pct[i]));
                     }
                     ImGui::NextColumn();
-                    ImGui::TextColored(ui::kTextMuted, "CCX1 - HCs (T%u-%u)", half, n - 1u);
+                    ImGui::TextColored(ui::kTextMuted, "%s (T%u-%u)", kCpuBarPlan.secondary_label.c_str(), half, n - 1u);
                     for (uint32_t i = half; i < n; ++i) {
                         char lbuf[16], rbuf[16];
                         std::snprintf(lbuf, sizeof(lbuf), "T%02u", i);

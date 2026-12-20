@@ -1,5 +1,6 @@
 #include "a3perf/process_manager.hpp"
 
+#include "a3perf/cpu_topology.hpp"
 #include "a3perf/logger.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -45,34 +46,13 @@ AffinityPlan ProcessManager::compute_affinity_plan(uint32_t logical_cpus, bool p
     plan.server_priority = ABOVE_NORMAL_PRIORITY_CLASS;
     plan.hc_priority = ABOVE_NORMAL_PRIORITY_CLASS;
 
-    if (logical_cpus >= 12) {
-        // Ryzen 5 4600G layout: CCX0 = threads 0..5, CCX1 = threads 6..11
-        plan.client_mask = pin_client_to_ccx0 ? range_mask(0, 6) : 0ULL; // 0x03F or unrestricted
-        plan.server_mask = range_mask(6, 2);   // threads 6-7  (0x0C0)
-        plan.hc_masks[0] = range_mask(8, 2);   // threads 8-9  (0x300)
-        plan.hc_masks[1] = range_mask(10, 2);  // threads 10-11(0xC00)
-        plan.hc_masks[2] = range_mask(8, 4);   // fallback if >2 HCs requested
-        plan.hc_masks[3] = range_mask(8, 4);
-    } else if (logical_cpus >= 8) {
-        plan.client_mask = pin_client_to_ccx0 ? range_mask(0, 4) : 0ULL;
-        plan.server_mask = range_mask(4, 2);
-        plan.hc_masks[0] = range_mask(6, 1);
-        plan.hc_masks[1] = range_mask(7, 1);
-        plan.hc_masks[2] = range_mask(6, 2);
-        plan.hc_masks[3] = range_mask(6, 2);
-    } else if (logical_cpus >= 4) {
-        plan.client_mask = pin_client_to_ccx0 ? range_mask(0, 2) : 0ULL;
-        plan.server_mask = range_mask(2, 1);
-        plan.hc_masks[0] = range_mask(3, 1);
-        plan.hc_masks[1] = range_mask(2, 2);
-        plan.hc_masks[2] = range_mask(2, 2);
-        plan.hc_masks[3] = range_mask(2, 2);
-    } else {
-        // Small CPU fallback: let OS schedule freely
-        plan.client_mask = 0ULL;
-        plan.server_mask = 0ULL;
+    const auto topo = make_synthetic_topology(logical_cpus);
+    const auto uplan = compute_universal_affinity_plan(topo);
+    plan.client_mask = (pin_client_to_ccx0 && uplan.isolation_supported) ? uplan.client_primary_mask : 0ULL;
+    plan.server_mask = uplan.server_mask;
+    for (uint32_t i = 0; i < kMaxHeadlessClients; ++i) {
+        plan.hc_masks[i] = uplan.hc_masks[i];
     }
-
     return plan;
 }
 
@@ -301,13 +281,15 @@ bool ProcessManager::launch_multicore_session(
         return false;
     }
 
-    SYSTEM_INFO si{};
-    GetSystemInfo(&si);
-    const auto plan = compute_affinity_plan(si.dwNumberOfProcessors, cfg.pod.pin_client_to_ccx0 != 0);
+    const auto topo = detect_host_cpu_topology();
+    const auto uplan = compute_universal_affinity_plan(topo);
+    const uint64_t client_mask =
+        (cfg.pod.pin_client_to_ccx0 != 0 && uplan.isolation_supported) ? uplan.client_primary_mask : 0ULL;
     const std::wstring mod_arg = build_mod_param(cfg, mod_dir);
     const std::wstring port_str = std::to_wstring(cfg.pod.server_port);
+    Logger::instance().info("ProcessMgr", "CPU Topology: " + uplan.summary);
 
-    // 1. Spawn Local Dedicated Server on CCX1 threads 6-7
+    // 1. Spawn Local Dedicated Server on secondary domain
     const auto srv_prof = runtime_dir / "profiles_server";
     std::error_code ec;
     std::filesystem::create_directories(srv_prof, ec);
@@ -316,17 +298,18 @@ bool ProcessManager::launch_multicore_session(
         L" \"-config=" + server_cfg.wstring() + L"\"" +
         L" \"-profiles=" + srv_prof.wstring() + L"\"" +
         L" " + mod_arg +
-        L" -enableHT -cpuCount=4 -hugePages -limitFPS=60 -nosound -noPause -autoInit";
+        L" -enableHT -cpuCount=" + std::to_wstring(uplan.secondary_cpu_count) +
+        L" -hugePages -limitFPS=60 -nosound -noPause -autoInit";
 
     if (!spawn_managed_process("LocalServer", server_exe.wstring(), srv_args,
-                               a3_dir.wstring(), plan.server_mask, plan.server_priority, true)) {
+                               a3_dir.wstring(), uplan.server_mask, ABOVE_NORMAL_PRIORITY_CLASS, true)) {
         return false;
     }
 
     // Brief pause so server opens local UDP port before HCs connect
     std::this_thread::sleep_for(std::chrono::milliseconds(2500));
 
-    // 2. Spawn Headless Clients on CCX1 threads 8-9 and 10-11
+    // 2. Spawn Headless Clients on secondary domain
     const uint32_t hc_cnt = std::min(cfg.pod.hc_count, kMaxHeadlessClients);
     for (uint32_t i = 0; i < hc_cnt; ++i) {
         const auto hc_prof = runtime_dir / ("profiles_hc" + std::to_string(i + 1));
@@ -335,27 +318,27 @@ bool ProcessManager::launch_multicore_session(
             L"-client -connect=127.0.0.1 -port=" + port_str +
             L" \"-profiles=" + hc_prof.wstring() + L"\"" +
             L" " + mod_arg +
-            L" -maxMem=2048 -maxVRAM=128 -exThreads=1 -cpuCount=2 -noLogs -limitFPS=50 -nosound -noPause -noSplash";
+            L" -maxMem=2048 -maxVRAM=128 -exThreads=1 -cpuCount=" +
+            std::to_wstring(uplan.secondary_cpu_count) +
+            L" -noLogs -limitFPS=50 -nosound -noPause -noSplash";
 
         spawn_managed_process("HC" + std::to_string(i + 1), server_exe.wstring(), hc_args,
-                              a3_dir.wstring(), plan.hc_masks[i], plan.hc_priority, true);
+                              a3_dir.wstring(), uplan.hc_masks[i], ABOVE_NORMAL_PRIORITY_CLASS, true);
     }
 
-    // 3. Spawn Arma 3 Client connected directly to 127.0.0.1 (no BattlEye; pre-boot CCX0 worker sizing when >= 12T)
-    const uint32_t logical_cpus = std::clamp<uint32_t>(
-        (si.dwNumberOfProcessors > 0) ? si.dwNumberOfProcessors : 6u, 2u, 16u);
+    // 3. Spawn Arma 3 Client connected directly to 127.0.0.1 (topology-aware pre-boot -cpuCount)
+    const bool use_iso_count =
+        uplan.isolation_supported &&
+        (cfg.pod.auto_ccx_isolate_hc != 0 || cfg.pod.pin_client_to_ccx0 != 0);
     const uint32_t client_cpu_count =
-        (si.dwNumberOfProcessors >= 12 &&
-         (cfg.pod.auto_ccx_isolate_hc != 0 || cfg.pod.pin_client_to_ccx0 != 0))
-            ? 5u
-            : logical_cpus;
+        use_iso_count ? uplan.client_cpu_count_isolated : uplan.client_cpu_count_free;
     const std::wstring cli_args =
         L"-noLauncher -useBE=0 -skipIntro -noSplash -enableHT -exThreads=7 -hugePages -cpuCount=" +
         std::to_wstring(client_cpu_count) + L" -connect=127.0.0.1 -port=" + port_str +
         L" " + mod_arg;
 
     return spawn_managed_process("Arma3Client", client_exe.wstring(), cli_args,
-                                 a3_dir.wstring(), plan.client_mask, plan.client_priority, false);
+                                 a3_dir.wstring(), client_mask, HIGH_PRIORITY_CLASS, false);
 }
 
 bool ProcessManager::launch_hcs_for_host_lan(
@@ -372,19 +355,23 @@ bool ProcessManager::launch_hcs_for_host_lan(
         return false;
     }
 
-    SYSTEM_INFO si{};
-    GetSystemInfo(&si);
-    const auto plan = compute_affinity_plan(si.dwNumberOfProcessors, false);
+    const auto topo = detect_host_cpu_topology();
+    const auto uplan = compute_universal_affinity_plan(topo);
     const std::wstring mod_arg = build_mod_param(cfg, mod_dir);
     const std::wstring port_str = std::to_wstring(cfg.pod.server_port);
 
     uint32_t hc_cnt = std::clamp(cfg.pod.hc_count, 1u, kMaxHeadlessClients);
-    if (hc_cnt > 1) {
+    {
         MEMORYSTATUSEX mem{};
         mem.dwLength = sizeof(mem);
         if (GlobalMemoryStatusEx(&mem)) {
             constexpr DWORDLONG kGiB = 1024ULL * 1024ULL * 1024ULL;
-            if (mem.ullTotalPhys <= 28ULL * kGiB || mem.ullAvailPhys < 8ULL * kGiB) {
+            if (mem.ullTotalPhys <= 12ULL * kGiB || mem.ullAvailPhys < 3ULL * kGiB) {
+                Logger::instance().warn("ProcessMgr",
+                    "RAM Guard: memoria insuficiente para Headless Client (<=12 GB total ou <3 GB livre). Ignorando spawn de HC.");
+                return false;
+            }
+            if (hc_cnt > 1 && (mem.ullTotalPhys <= 28ULL * kGiB || mem.ullAvailPhys < 8ULL * kGiB)) {
                 const double total_gb = static_cast<double>(mem.ullTotalPhys) / static_cast<double>(kGiB);
                 const double avail_gb = static_cast<double>(mem.ullAvailPhys) / static_cast<double>(kGiB);
                 char msg[192];
@@ -406,14 +393,16 @@ bool ProcessManager::launch_hcs_for_host_lan(
             L"-client -connect=127.0.0.1 -port=" + port_str +
             L" \"-profiles=" + hc_prof.wstring() + L"\"" +
             L" " + mod_arg +
-            L" -maxMem=2048 -maxVRAM=128 -exThreads=1 -cpuCount=2 -noLogs -limitFPS=50 -nosound -noPause -noSplash";
+            L" -maxMem=2048 -maxVRAM=128 -exThreads=1 -cpuCount=" +
+            std::to_wstring(uplan.secondary_cpu_count) +
+            L" -noLogs -limitFPS=50 -nosound -noPause -noSplash";
 
-        const uint64_t hc_mask = (hc_cnt == 1 && si.dwNumberOfProcessors >= 12)
-            ? range_mask(6, 6) // 0xFC0: full CCX1 (T6-T11) for single HC
-            : plan.hc_masks[i];
+        const uint64_t hc_mask = (hc_cnt == 1 && uplan.isolation_supported)
+            ? uplan.secondary_mask
+            : uplan.hc_masks[i];
 
         if (spawn_managed_process("HC" + std::to_string(i + 1), server_exe.wstring(), hc_args,
-                                  a3_dir.wstring(), hc_mask, plan.hc_priority, true)) {
+                                  a3_dir.wstring(), hc_mask, ABOVE_NORMAL_PRIORITY_CLASS, true)) {
             any_ok = true;
         }
     }
@@ -443,12 +432,22 @@ bool ProcessManager::launch_dedicated_only_ccx1(
         return false;
     }
 
-    SYSTEM_INFO si{};
-    GetSystemInfo(&si);
-    const auto plan = compute_affinity_plan(si.dwNumberOfProcessors, false);
-    const uint64_t dedi_mask = (si.dwNumberOfProcessors >= 12)
-        ? range_mask(6, 6) // 0xFC0: full CCX1 (T6-T11)
-        : plan.server_mask;
+    {
+        MEMORYSTATUSEX mem{};
+        mem.dwLength = sizeof(mem);
+        if (GlobalMemoryStatusEx(&mem)) {
+            constexpr DWORDLONG kGiB = 1024ULL * 1024ULL * 1024ULL;
+            if (mem.ullTotalPhys <= 12ULL * kGiB || mem.ullAvailPhys < 3ULL * kGiB) {
+                Logger::instance().warn("ProcessMgr",
+                    "RAM Guard: memoria insuficiente para Dedicated local (<=12 GB total ou <3 GB livre). Mantendo Host local.");
+                return false;
+            }
+        }
+    }
+
+    const auto topo = detect_host_cpu_topology();
+    const auto uplan = compute_universal_affinity_plan(topo);
+    const uint64_t dedi_mask = uplan.isolation_supported ? uplan.secondary_mask : 0ULL;
 
     const std::wstring mod_arg = build_mod_param(cfg, mod_dir);
     const std::wstring port_str = std::to_wstring(cfg.pod.server_port);
@@ -461,10 +460,12 @@ bool ProcessManager::launch_dedicated_only_ccx1(
         L" \"-config=" + server_cfg.wstring() + L"\"" +
         L" \"-profiles=" + srv_prof.wstring() + L"\"" +
         L" " + mod_arg +
-        L" -maxMem=2048 -maxVRAM=128 -exThreads=1 -cpuCount=2 -noLogs -limitFPS=50 -nosound -noPause -autoInit";
+        L" -maxMem=2048 -maxVRAM=128 -exThreads=1 -cpuCount=" +
+        std::to_wstring(uplan.secondary_cpu_count) +
+        L" -noLogs -limitFPS=50 -nosound -noPause -autoInit";
 
     return spawn_managed_process("DedicatedCCX1", server_exe.wstring(), srv_args,
-                                 a3_dir.wstring(), dedi_mask, plan.server_priority, true);
+                                 a3_dir.wstring(), dedi_mask, ABOVE_NORMAL_PRIORITY_CLASS, true);
 }
 
 bool ProcessManager::launch_single_client(
@@ -478,23 +479,22 @@ bool ProcessManager::launch_single_client(
         return false;
     }
 
-    SYSTEM_INFO si{};
-    GetSystemInfo(&si);
-    const uint32_t logical_cpus = std::clamp<uint32_t>(
-        (si.dwNumberOfProcessors > 0) ? si.dwNumberOfProcessors : 6u, 2u, 16u);
+    const auto topo = detect_host_cpu_topology();
+    const auto uplan = compute_universal_affinity_plan(topo);
+    const bool use_iso_count =
+        uplan.isolation_supported &&
+        (cfg.pod.auto_ccx_isolate_hc != 0 || cfg.pod.pin_client_to_ccx0 != 0);
     const uint32_t client_cpu_count =
-        (si.dwNumberOfProcessors >= 12 &&
-         (cfg.pod.auto_ccx_isolate_hc != 0 || cfg.pod.pin_client_to_ccx0 != 0))
-            ? 5u
-            : logical_cpus;
-    const auto plan = compute_affinity_plan(si.dwNumberOfProcessors, cfg.pod.pin_client_to_ccx0 != 0);
+        use_iso_count ? uplan.client_cpu_count_isolated : uplan.client_cpu_count_free;
+    const uint64_t client_mask =
+        (cfg.pod.pin_client_to_ccx0 != 0 && uplan.isolation_supported) ? uplan.client_primary_mask : 0ULL;
     const std::wstring mod_arg = build_mod_param(cfg, mod_dir);
     const std::wstring cli_args =
         L"-noLauncher -useBE=0 -skipIntro -noSplash -enableHT -exThreads=7 -hugePages -cpuCount=" +
         std::to_wstring(client_cpu_count) + L" " + mod_arg;
 
     return spawn_managed_process("Arma3ClientSP", client_exe.wstring(), cli_args,
-                                 a3_dir.wstring(), plan.client_mask, plan.client_priority, false);
+                                 a3_dir.wstring(), client_mask, HIGH_PRIORITY_CLASS, false);
 }
 
 void ProcessManager::stop_all() {

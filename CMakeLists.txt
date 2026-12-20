@@ -1,5 +1,5 @@
 ﻿cmake_minimum_required(VERSION 3.20)
-project(a3perf VERSION 0.9.28 LANGUAGES C CXX)
+project(a3perf VERSION 0.9.29 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -93,6 +93,7 @@ endif()
 add_library(a3perf_common STATIC
     src/common/src/logger.cpp
     src/common/src/cpu_telemetry.cpp
+    src/common/src/cpu_topology.cpp
     src/common/src/config.cpp
     src/common/src/ipc.cpp
     src/common/src/job_system.cpp

@@ -1,3 +1,4 @@
+#include "a3perf/cpu_topology.hpp"
 #include "a3perf/hc_balancer.hpp"
 #include "a3perf/process_manager.hpp"
 
@@ -185,6 +186,88 @@ int main(int argc, char** argv) {
 
         if (w1 != WAIT_OBJECT_0 || w2 != WAIT_OBJECT_0) {
             return fail("Job Object termination did not clean up managed child processes");
+        }
+    }
+
+    // 6. Universal CPU Topology adaptation tests (any CPU: 4600G, 5800X3D, 7950X3D, Intel Hybrid, 6C/6T, 4C/4T + real host)
+    {
+        // 6a. Ryzen 7 5800X3D / 7800X3D (8C/16T, single L3 96MB domain)
+        CpuTopology t5800{};
+        t5800.logical_cpus = 16;
+        t5800.physical_cores = 8;
+        t5800.has_smt = true;
+        t5800.kind = CpuTopologyKind::SingleDomain;
+        t5800.system_mask = 0xFFFFULL;
+        t5800.l3_domains.push_back({0xFFFFULL, 98304});
+        for (uint32_t i = 0; i < 16; i += 2) t5800.core_masks.push_back(3ULL << i);
+        const auto p5800 = compute_universal_affinity_plan(t5800);
+        if (!p5800.isolation_supported) return fail("5800X3D should support isolation");
+        if (p5800.client_primary_mask != 0x0FFFULL || p5800.secondary_mask != 0xF000ULL) {
+            return fail("5800X3D should allocate 12T Host (0x0FFF) + 4T Workers (0xF000)");
+        }
+        if ((p5800.client_primary_mask & p5800.secondary_mask) != 0ULL) return fail("5800X3D masks overlap");
+        if ((p5800.client_primary_mask | p5800.secondary_mask) != 0xFFFFULL) return fail("5800X3D wasted threads");
+
+        // 6b. Ryzen 9 7950X3D (16C/32T, asymmetric 2-CCD: CCD0 96MB V-Cache + CCD1 32MB)
+        CpuTopology t7950{};
+        t7950.logical_cpus = 32;
+        t7950.physical_cores = 16;
+        t7950.has_smt = true;
+        t7950.kind = CpuTopologyKind::MultiCcxOrCcd;
+        t7950.system_mask = 0xFFFFFFFFULL;
+        t7950.l3_domains.push_back({0x0000FFFFULL, 98304});
+        t7950.l3_domains.push_back({0xFFFF0000ULL, 32768});
+        const auto p7950 = compute_universal_affinity_plan(t7950);
+        if (p7950.client_primary_mask != 0x0000FFFFULL || p7950.secondary_mask != 0xFFFF0000ULL) {
+            return fail("7950X3D should pin Host to 96MB V-Cache CCD0 and Workers to CCD1");
+        }
+
+        // 6c. Intel Hybrid i5-13600K (6P/12T + 8E/8T = 20T)
+        CpuTopology t13600{};
+        t13600.logical_cpus = 20;
+        t13600.physical_cores = 14;
+        t13600.has_smt = true;
+        t13600.kind = CpuTopologyKind::HybridPE;
+        t13600.system_mask = 0xFFFFFULL;
+        t13600.p_core_mask = 0x00FFFULL;
+        t13600.e_core_mask = 0xFF000ULL;
+        const auto p13600 = compute_universal_affinity_plan(t13600);
+        if (p13600.client_primary_mask != 0x00FFFULL || p13600.secondary_mask != 0xFF000ULL) {
+            return fail("Intel Hybrid should pin Host to P-Cores and Workers to E-Cores");
+        }
+
+        // 6d. Small CPU (4C/4T) — must disable rigid isolation to avoid OS starvation
+        const auto p4c = compute_universal_affinity_plan(make_synthetic_topology(4));
+        if (p4c.isolation_supported || p4c.client_primary_mask != 0ULL || p4c.secondary_mask != 0ULL) {
+            return fail("4T CPU must not force rigid process isolation");
+        }
+
+        // 6e. Real Host CPU topology check
+        const auto host_topo = detect_host_cpu_topology();
+        const auto host_plan = compute_universal_affinity_plan(host_topo);
+        std::printf("[INFO] Host CPU detected: %s (phys=%u, log=%u, L3_domains=%zu, pri=0x%llX, sec=0x%llX, cpuCount=%u/%u)\n",
+                    host_plan.summary.c_str(),
+                    host_topo.physical_cores,
+                    host_topo.logical_cpus,
+                    host_topo.l3_domains.size(),
+                    static_cast<unsigned long long>(host_plan.client_primary_mask),
+                    static_cast<unsigned long long>(host_plan.secondary_mask),
+                    host_plan.client_cpu_count_isolated,
+                    host_plan.client_cpu_count_free);
+        if (host_topo.logical_cpus == 0 || host_topo.system_mask == 0) {
+            return fail("detect_host_cpu_topology returned empty CPU info");
+        }
+        if (host_plan.isolation_supported) {
+            if ((host_plan.client_primary_mask & host_plan.secondary_mask) != 0ULL) {
+                return fail("Host topology plan has overlapping primary/secondary masks");
+            }
+            if ((host_plan.client_primary_mask & ~host_topo.system_mask) != 0ULL ||
+                (host_plan.secondary_mask & ~host_topo.system_mask) != 0ULL) {
+                return fail("Host topology plan contains bits outside system_mask");
+            }
+            if ((host_plan.client_primary_mask | host_plan.secondary_mask) != host_topo.system_mask) {
+                return fail("Host topology plan did not cover 100% of system_mask logical CPUs");
+            }
         }
     }
 

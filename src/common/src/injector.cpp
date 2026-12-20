@@ -1,5 +1,6 @@
 #include "a3perf/injector.hpp"
 
+#include "a3perf/cpu_topology.hpp"
 #include "a3perf/logger.hpp"
 #include "a3perf/process_manager.hpp"
 
@@ -156,15 +157,14 @@ bool Injector::apply_process_tuning(uint32_t pid, bool pin_to_ccx0) {
     HANDLE hProc = OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_INFORMATION, FALSE, pid);
     if (!hProc) return false;
 
-    SYSTEM_INFO si{};
-    GetSystemInfo(&si);
-    const auto plan = ProcessManager::compute_affinity_plan(si.dwNumberOfProcessors, pin_to_ccx0);
+    const auto topo = detect_host_cpu_topology();
+    const auto uplan = compute_universal_affinity_plan(topo);
 
-    SetPriorityClass(hProc, plan.client_priority);
-    if (plan.client_mask != 0) {
+    SetPriorityClass(hProc, HIGH_PRIORITY_CLASS);
+    if (pin_to_ccx0 && uplan.isolation_supported && uplan.client_primary_mask != 0) {
         DWORD_PTR proc_m = 0, sys_m = 0;
         if (GetProcessAffinityMask(hProc, &proc_m, &sys_m)) {
-            const DWORD_PTR clamped = static_cast<DWORD_PTR>(plan.client_mask) & sys_m;
+            const DWORD_PTR clamped = static_cast<DWORD_PTR>(uplan.client_primary_mask) & sys_m;
             if (clamped != 0) {
                 SetProcessAffinityMask(hProc, clamped);
             }

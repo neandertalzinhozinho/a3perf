@@ -156,10 +156,70 @@ constexpr uint32_t kRvaNetGetMissionHdr   = 0x00E09150u; // NetworkManager::GetM
 constexpr uint32_t kRvaGCampaignDir       = 0x02562E40u; // GCampaignDir (RString)
 } // namespace rv4_v245
 
+// Arma 3 v2.22.154258 (profiling update 17/12/2026): remapeado por scan AOB + RIP-relative em 17/12/2026.
+namespace rv4_v258 {
+constexpr uint32_t kRvaPrepareRenderCell  = 0x013F2B50u;
+constexpr uint32_t kRvaUpdateEntities     = 0x013ECE50u;
+constexpr uint32_t kRvaSqfVmExecute       = 0x0036B350u;
+constexpr uint32_t kRvaScriptVmSimulate   = 0x0037ED20u;
+constexpr uint32_t kRvaTriggerMissionEH   = 0x013B09E0u;
+constexpr uint32_t kRvaSimulateScripts    = 0x0140E850u;
+constexpr uint32_t kRvaSimulateAI         = 0x013FB990u;
+constexpr uint32_t kRvaMainSimSensorList  = 0x013FEF60u;
+constexpr uint32_t kRvaWorldUpdateSens    = 0x013EBB10u;
+constexpr uint32_t kRvaUsensUnitCallback  = 0x013D64A0u;
+constexpr uint32_t kRvaAiBrainUpdSens     = 0x015D8FB0u;
+constexpr uint32_t kRvaEnfWorkShortLoop   = 0x0040B810u;
+constexpr uint32_t kRvaGetWorkerCount     = 0x0040D2D0u;
+constexpr uint32_t kRvaSubsys1970         = 0x00B5EC90u;
+constexpr uint32_t kRvaSubsys1978         = 0x00B63D40u;
+constexpr uint32_t kRvaGJobManagerPtr     = 0x024E5B80u;
+constexpr uint32_t kRvaGWorld             = 0x025887E0u;
+constexpr uint32_t kRvaCSimDoWork         = 0x013C1EA0u;
+constexpr uint32_t kRvaEhItemEvaluate     = 0x004D8420u;
+constexpr uint32_t kRvaPostSimEntities    = 0x0140F290u;
+constexpr uint32_t kRvaSimEntParallel     = 0x0140B530u;
+constexpr uint32_t kRvaSceneDraw          = 0x013F08F0u;
+constexpr uint32_t kRvaJobManagerWait     = 0x0040C530u;
+constexpr uint32_t kRvaWorkerCtxInit      = 0x004098E0u;
+constexpr uint32_t kRvaWorkerThreadSpawn  = 0x0040BB80u;
+constexpr uint32_t kRvaQpcElapsedSec      = 0x003E55E0u;
+constexpr uint32_t kRvaCheckPauseA        = 0x01AE6410u;
+constexpr uint32_t kRvaCheckPauseB        = 0x01AE6340u;
+constexpr uint32_t kRvaGSoundScene        = 0x0251AEB0u;
+constexpr uint32_t kRvaSoundGate          = 0x025922F0u;
+constexpr uint32_t kRvaPauseFlag          = 0x025C7E0Du;
+constexpr uint32_t kRvaJobVisParSubmit    = 0x0015C730u;
+constexpr uint32_t kRvaJobVisParItem      = 0x0015EDA0u;
+constexpr uint32_t kRvaSimSubstepPosInsn  = 0x0140A548u;
+constexpr uint32_t kRvaSimSubstepNegInsn  = 0x0140A565u;
+constexpr uint32_t kRvaNativeParallelFor  = 0x013B0DA0u;
+constexpr uint32_t kRvaSimEntTierLoop     = 0x013AEF40u;
+constexpr uint32_t kRvaSimEntTierItem     = 0x0111B1A0u;
+constexpr uint32_t kRvaSensorVisQuery     = 0x001601B0u;
+constexpr uint32_t kRvaAiTargetSideUpdate = 0x015B67A0u;
+constexpr uint32_t kRvaEntitySimStep      = 0x0111B7E0u;
+constexpr uint32_t kRvaGameValueNilVtbl   = 0x01DDB628u;
+constexpr uint32_t kRvaGNetworkManager    = 0x02547670u;
+constexpr uint32_t kRvaNetServerInit      = 0x00F39540u;
+constexpr uint32_t kRvaNetAddrSetIpv4     = 0x003B1570u; // 16-byte overload (sem port r8w; 0x3B1540 escreve 18B!)
+constexpr uint32_t kRvaNetServerAddHcIp   = 0x00EF7790u;
+constexpr uint32_t kRvaNetMgrCreateServer = 0x00E26BF0u;
+constexpr uint32_t kRvaPropagateObjVd     = 0x013C8940u;
+constexpr uint32_t kRvaPropagateShdVd     = 0x008CF840u;
+constexpr uint32_t kRvaVisStructGlobal    = 0x025C8128u;
+constexpr uint32_t kRvaNetSelectMission   = 0x00E2EFB0u;
+constexpr uint32_t kRvaNetDone            = 0x00E29FE0u;
+constexpr uint32_t kRvaConnectCmdLine     = 0x016A24F0u;
+constexpr uint32_t kRvaNetGetMissionHdr   = 0x00E2C820u;
+constexpr uint32_t kRvaGCampaignDir       = 0x00000000u; // opcional (classificador usa world_mode/max_players/template)
+} // namespace rv4_v258
+
 enum class Rv4BuildId : uint32_t {
     Unknown     = 0,
     V222_154220 = 154220,
     V222_154245 = 154245,
+    V222_154258 = 154258,
 };
 
 struct Rv4SignatureReport {
@@ -209,6 +269,7 @@ Rv4BuildId detect_rv4_build(const uint8_t* image_base, size_t image_size) noexce
 // Verificação parcial 154245: só funções de confiança alta/média de rv4_v245.
 // Campos não resolvidos (csim/eh/parsim/jobwait/scenedraw/qpc/ctxinit/spawn) permanecem false de propósito.
 Rv4SignatureReport verify_rv4_v245_image(const uint8_t* image_base, size_t image_size) noexcept;
+Rv4SignatureReport verify_rv4_v258_image(const uint8_t* image_base, size_t image_size) noexcept;
 
 // v0.9.16 / v0.9.27: Calcula o intervalo minimo (segundos) entre steps de Entity::SimulateStep (0x10F89D0)
 // por distancia da camera e visibilidade de frustum, preservando raio proximo (<= near_m in-frustum ou

@@ -307,6 +307,10 @@ Rv4BuildId detect_rv4_build(const uint8_t* image_base, size_t image_size) noexce
         resolve_gworld_rva_at(image_base, image_size, rv4_v245::kRvaUpdateEntities) == rv4_v245::kRvaGWorld) {
         return Rv4BuildId::V222_154245;
     }
+    if (match_bytes(image_base, image_size, rv4_v258::kRvaUpdateEntities, kSigUpdateEntities, sizeof(kSigUpdateEntities)) &&
+        resolve_gworld_rva_at(image_base, image_size, rv4_v258::kRvaUpdateEntities) == rv4_v258::kRvaGWorld) {
+        return Rv4BuildId::V222_154258;
+    }
     return Rv4BuildId::Unknown;
 }
 
@@ -519,6 +523,171 @@ Rv4SignatureReport verify_rv4_v245_image(const uint8_t* image_base, size_t image
         image_base, image_size, rv4_v245::kRvaCheckPauseA, kSigCheckPause245, sizeof(kSigCheckPause245));
     const bool pause_b_ok = match_bytes(
         image_base, image_size, rv4_v245::kRvaCheckPauseB, kSigCheckPause245, sizeof(kSigCheckPause245));
+    rep.update_entities_ok = upd_prolog && sub_1970 && sub_1978 && gworld_ok && pause_a_ok && pause_b_ok;
+    return rep;
+}
+
+Rv4SignatureReport verify_rv4_v258_image(const uint8_t* image_base, size_t image_size) noexcept {
+    Rv4SignatureReport rep{};
+    if (!image_base || image_size < 0x02600000u) return rep;
+
+    rep.prepare_render_ok = match_bytes(
+        image_base, image_size, rv4_v258::kRvaPrepareRenderCell, kSigPrepareRender, sizeof(kSigPrepareRender));
+    rep.sqf_vm_ok = match_bytes(
+        image_base, image_size, rv4_v258::kRvaSqfVmExecute, kSigSqfVmExecute, sizeof(kSigSqfVmExecute));
+    static constexpr uint8_t kSigScriptVmSimulate258[16] = {
+        0x4C, 0x8B, 0xDC, 0x55, 0x53, 0x49, 0x8D, 0x6B,
+        0xA1, 0x48, 0x81, 0xEC, 0x98, 0x00, 0x00, 0x00
+    };
+    rep.script_vm_sim_ok = match_bytes(
+        image_base, image_size, rv4_v258::kRvaScriptVmSimulate, kSigScriptVmSimulate258, sizeof(kSigScriptVmSimulate258));
+    rep.trigger_mission_eh_ok = match_bytes(
+        image_base, image_size, rv4_v258::kRvaTriggerMissionEH, kSigTriggerMissionEH, sizeof(kSigTriggerMissionEH));
+    rep.probe_sim_scripts_ok = match_bytes(
+        image_base, image_size, rv4_v258::kRvaSimulateScripts, kSigSimulateScripts, sizeof(kSigSimulateScripts));
+    rep.probe_sim_ai_ok = match_bytes(
+        image_base, image_size, rv4_v258::kRvaSimulateAI, kSigSimulateAI, sizeof(kSigSimulateAI));
+    rep.probe_sensor_main_ok = match_bytes(
+        image_base, image_size, rv4_v258::kRvaMainSimSensorList, kSigMainSimSensorList, sizeof(kSigMainSimSensorList));
+    rep.csim_dowork_ok = match_bytes(
+        image_base, image_size, rv4_v258::kRvaCSimDoWork, kSigCSimDoWork, sizeof(kSigCSimDoWork));
+    rep.eh_item_eval_ok = match_bytes(
+        image_base, image_size, rv4_v258::kRvaEhItemEvaluate, kSigEhItemEvaluate, sizeof(kSigEhItemEvaluate));
+    rep.probe_par_sim_ok = match_bytes(
+        image_base, image_size, rv4_v258::kRvaSimEntParallel, kSigSimEntParallel, sizeof(kSigSimEntParallel));
+    rep.probe_job_wait_ok = match_bytes(
+        image_base, image_size, rv4_v258::kRvaJobManagerWait, kSigJobManagerWait, sizeof(kSigJobManagerWait));
+    rep.probe_scene_draw_ok = match_bytes(
+        image_base, image_size, rv4_v258::kRvaSceneDraw, kSigSceneDraw, sizeof(kSigSceneDraw));
+    rep.post_sim_entities_ok = match_bytes(
+        image_base, image_size, rv4_v258::kRvaPostSimEntities, kSigPostSimEntities, sizeof(kSigPostSimEntities));
+
+    static constexpr uint8_t kSigJobVisParSubmit258[16] = {
+        0x44, 0x89, 0x4C, 0x24, 0x20, 0x4C, 0x89, 0x44,
+        0x24, 0x18, 0x48, 0x89, 0x54, 0x24, 0x10, 0x48
+    };
+    static constexpr uint8_t kSigJobVisParItem258[16] = {
+        0x48, 0x89, 0x5C, 0x24, 0x18, 0x48, 0x89, 0x74,
+        0x24, 0x20, 0x57, 0x48, 0x83, 0xEC, 0x30, 0x48
+    };
+    rep.job_vis_par_ok =
+        match_bytes(image_base, image_size, rv4_v258::kRvaJobVisParSubmit, kSigJobVisParSubmit258, sizeof(kSigJobVisParSubmit258)) &&
+        match_bytes(image_base, image_size, rv4_v258::kRvaJobVisParItem, kSigJobVisParItem258, sizeof(kSigJobVisParItem258));
+
+    static constexpr uint8_t kSigSubstepPos258[8] = {
+        0xF3, 0x0F, 0x10, 0x35, 0x18, 0xF9, 0x9D, 0x00
+    };
+    static constexpr uint8_t kSigSubstepNeg258[9] = {
+        0xF3, 0x44, 0x0F, 0x10, 0x15, 0x9E, 0xFF, 0xAA, 0x00
+    };
+    rep.sim_substep_ok =
+        match_bytes(image_base, image_size, rv4_v258::kRvaSimSubstepPosInsn, kSigSubstepPos258, sizeof(kSigSubstepPos258)) &&
+        match_bytes(image_base, image_size, rv4_v258::kRvaSimSubstepNegInsn, kSigSubstepNeg258, sizeof(kSigSubstepNeg258));
+
+    static constexpr uint8_t kSigEntitySimStep258[16] = {
+        0x48, 0x89, 0x5C, 0x24, 0x10, 0x57, 0x48, 0x83,
+        0xEC, 0x50, 0xF6, 0x81, 0xCD, 0x01, 0x00, 0x00
+    };
+    rep.entity_sim_step_ok = match_bytes(
+        image_base, image_size, rv4_v258::kRvaEntitySimStep, kSigEntitySimStep258, sizeof(kSigEntitySimStep258));
+
+    static constexpr uint8_t kSigNetServerInit258[16] = {
+        0x48, 0x89, 0x54, 0x24, 0x10, 0x48, 0x89, 0x4C,
+        0x24, 0x08, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54
+    };
+    static constexpr uint8_t kSigNetAddrSetIpv4258[16] = {
+        0x33, 0xC0, 0xC7, 0x41, 0x08, 0x00, 0x00, 0xFF,
+        0xFF, 0x48, 0x89, 0x01, 0x8B, 0xC2, 0xC1, 0xE8
+    };
+    static constexpr uint8_t kSigNetServerAddHcIp258[16] = {
+        0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83,
+        0xEC, 0x20, 0x44, 0x8B, 0x41, 0x08, 0x48, 0x8B
+    };
+    static constexpr uint8_t kSigNetMgrCreateServer258[16] = {
+        0x48, 0x89, 0x5C, 0x24, 0x20, 0x4C, 0x89, 0x44,
+        0x24, 0x18, 0x48, 0x89, 0x54, 0x24, 0x10, 0x55
+    };
+    rep.net_hc_bridge_ok =
+        match_bytes(image_base, image_size, rv4_v258::kRvaNetServerInit, kSigNetServerInit258, sizeof(kSigNetServerInit258)) &&
+        match_bytes(image_base, image_size, rv4_v258::kRvaNetAddrSetIpv4, kSigNetAddrSetIpv4258, sizeof(kSigNetAddrSetIpv4258)) &&
+        match_bytes(image_base, image_size, rv4_v258::kRvaNetServerAddHcIp, kSigNetServerAddHcIp258, sizeof(kSigNetServerAddHcIp258)) &&
+        match_bytes(image_base, image_size, rv4_v258::kRvaNetMgrCreateServer, kSigNetMgrCreateServer258, sizeof(kSigNetMgrCreateServer258));
+
+    static constexpr uint8_t kSigPropagateObjVd258[16] = {
+        0x40, 0x53, 0x48, 0x83, 0xEC, 0x50, 0x0F, 0x29,
+        0x74, 0x24, 0x40, 0x48, 0x8B, 0xD9, 0x0F, 0x29
+    };
+    static constexpr uint8_t kSigPropagateShdVd258[16] = {
+        0x48, 0x8B, 0xC4, 0x0F, 0x57, 0xD2, 0xF3, 0x0F,
+        0x10, 0xD1, 0xC7, 0x40, 0x10, 0x00, 0x00, 0x80
+    };
+    static constexpr uint8_t kSigNetSelectMission258[16] = {
+        0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x6C,
+        0x24, 0x18, 0x56, 0x57, 0x41, 0x56, 0x48, 0x83
+    };
+    static constexpr uint8_t kSigNetDone258[16] = {
+        0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x80, 0xB9,
+        0xF8, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8B, 0xD9
+    };
+    static constexpr uint8_t kSigConnectCmdLine258[16] = {
+        0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C,
+        0x24, 0x10, 0x56, 0x57, 0x41, 0x56, 0x48, 0x81
+    };
+    static constexpr uint8_t kSigNetGetMissionHdr258[16] = {
+        0x48, 0x8B, 0x41, 0x50, 0x48, 0x85, 0xC0, 0x74,
+        0x05, 0x48, 0x83, 0xC0, 0x50, 0xC3, 0x48, 0x8B
+    };
+    rep.propagate_obj_vd_ok = match_bytes(
+        image_base, image_size, rv4_v258::kRvaPropagateObjVd, kSigPropagateObjVd258, sizeof(kSigPropagateObjVd258));
+    rep.propagate_shd_vd_ok = match_bytes(
+        image_base, image_size, rv4_v258::kRvaPropagateShdVd, kSigPropagateShdVd258, sizeof(kSigPropagateShdVd258));
+    rep.net_select_mission_ok = match_bytes(
+        image_base, image_size, rv4_v258::kRvaNetSelectMission, kSigNetSelectMission258, sizeof(kSigNetSelectMission258));
+    rep.net_done_ok = match_bytes(
+        image_base, image_size, rv4_v258::kRvaNetDone, kSigNetDone258, sizeof(kSigNetDone258));
+    rep.connect_cmdline_ok = match_bytes(
+        image_base, image_size, rv4_v258::kRvaConnectCmdLine, kSigConnectCmdLine258, sizeof(kSigConnectCmdLine258));
+    rep.net_get_mission_hdr_ok = match_bytes(
+        image_base, image_size, rv4_v258::kRvaNetGetMissionHdr, kSigNetGetMissionHdr258, sizeof(kSigNetGetMissionHdr258));
+
+    const bool usens_cb = match_bytes(
+        image_base, image_size, rv4_v258::kRvaUsensUnitCallback, kSigUsensUnitCallback, 13);
+    const bool usens_world = match_bytes(
+        image_base, image_size, rv4_v258::kRvaWorldUpdateSens, kSigWorldUpdateSens, sizeof(kSigWorldUpdateSens));
+    const bool usens_brain = match_bytes(
+        image_base, image_size, rv4_v258::kRvaAiBrainUpdSens, kSigAiBrainUpdSens, sizeof(kSigAiBrainUpdSens));
+    rep.usens_cb_ok = usens_cb;
+    rep.usens_world_ok = usens_world;
+    rep.usens_bridge_ok = (usens_cb && usens_world && usens_brain);
+
+    bool jm_cnt = false;
+    {
+        const uint32_t rva = rv4_v258::kRvaGetWorkerCount;
+        if (static_cast<size_t>(rva) + 12 <= image_size) {
+            const uint8_t* p = image_base + rva;
+            if (p[0] == 0x48 && p[1] == 0x8B && p[2] == 0x0D && p[7] == 0xE9) {
+                int32_t disp = 0;
+                std::memcpy(&disp, p + 3, sizeof(int32_t));
+                jm_cnt = (static_cast<int64_t>(rva) + 7 + disp == static_cast<int64_t>(rv4_v258::kRvaGJobManagerPtr));
+            }
+        }
+    }
+    rep.get_worker_count_ok = jm_cnt;
+    rep.jobmgr_unlock_ok = false;
+
+    const bool upd_prolog = match_bytes(
+        image_base, image_size, rv4_v258::kRvaUpdateEntities, kSigUpdateEntities, sizeof(kSigUpdateEntities));
+    const bool sub_1970 = match_bytes(
+        image_base, image_size, rv4_v258::kRvaSubsys1970, kSigSubsys1970, sizeof(kSigSubsys1970));
+    const bool sub_1978 = match_bytes(
+        image_base, image_size, rv4_v258::kRvaSubsys1978, kSigSubsys1978, sizeof(kSigSubsys1978));
+    const uint32_t gw = resolve_gworld_rva_at(image_base, image_size, rv4_v258::kRvaUpdateEntities);
+    rep.resolved_gworld_rva = gw;
+    const bool gworld_ok = (gw == rv4_v258::kRvaGWorld);
+    const bool pause_a_ok = match_bytes(
+        image_base, image_size, rv4_v258::kRvaCheckPauseA, kSigCheckPause245, sizeof(kSigCheckPause245));
+    const bool pause_b_ok = match_bytes(
+        image_base, image_size, rv4_v258::kRvaCheckPauseB, kSigCheckPause245, sizeof(kSigCheckPause245));
     rep.update_entities_ok = upd_prolog && sub_1970 && sub_1978 && gworld_ok && pause_a_ok && pause_b_ok;
     return rep;
 }

@@ -352,7 +352,7 @@ bool write_rip_disp32(uint8_t* disp_addr, int32_t new_disp) noexcept {
 }
 
 void install_sim_substep_patch(bool sig_ok, Rv4BuildId build_id, const uint8_t* exe_base, size_t exe_size) noexcept {
-    if (!sig_ok || build_id != Rv4BuildId::V222_154245 || g_substep_patch.patched || !exe_base) return;
+    if (!sig_ok || (build_id != Rv4BuildId::V222_154245 && build_id != Rv4BuildId::V222_154258) || g_substep_patch.patched || !exe_base) return;
     void* mem = alloc_near_exe(exe_base, exe_size);
     if (!mem) {
         Logger::instance().warn("RV4Hooks", "v0.9.8: falha ao alocar pagina near-exe para SimSubstep");
@@ -362,8 +362,10 @@ void install_sim_substep_patch(bool sig_ok, Rv4BuildId build_id, const uint8_t* 
     page->pos = 0.025f;
     page->neg = -0.025f;
 
-    uint8_t* pos_insn = const_cast<uint8_t*>(exe_base + rv4_v245::kRvaSimSubstepPosInsn);
-    uint8_t* neg_insn = const_cast<uint8_t*>(exe_base + rv4_v245::kRvaSimSubstepNegInsn);
+    const uint32_t pos_rva = (build_id == Rv4BuildId::V222_154258) ? rv4_v258::kRvaSimSubstepPosInsn : rv4_v245::kRvaSimSubstepPosInsn;
+    const uint32_t neg_rva = (build_id == Rv4BuildId::V222_154258) ? rv4_v258::kRvaSimSubstepNegInsn : rv4_v245::kRvaSimSubstepNegInsn;
+    uint8_t* pos_insn = const_cast<uint8_t*>(exe_base + pos_rva);
+    uint8_t* neg_insn = const_cast<uint8_t*>(exe_base + neg_rva);
     // movss xmm6, [rip+disp32] = 8 bytes (disp em +4, next_rip em +8)
     // movss xmm10, [rip+disp32] = 9 bytes (disp em +5, next_rip em +9)
     const int64_t d_pos = reinterpret_cast<intptr_t>(&page->pos) - reinterpret_cast<intptr_t>(pos_insn + 8);
@@ -568,6 +570,55 @@ ActiveRv4Table make_active_table(Rv4BuildId build) noexcept {
         t.connect_cmdline = rv4_v245::kRvaConnectCmdLine;
         t.net_get_mission_hdr = rv4_v245::kRvaNetGetMissionHdr;
         t.gcampaign_dir = rv4_v245::kRvaGCampaignDir;
+    } else if (build == Rv4BuildId::V222_154258) {
+        t.prepare_render = rv4_v258::kRvaPrepareRenderCell;
+        t.update_entities = rv4_v258::kRvaUpdateEntities;
+        t.sqf_vm = rv4_v258::kRvaSqfVmExecute;
+        t.script_vm_sim = rv4_v258::kRvaScriptVmSimulate;
+        t.trigger_meh = rv4_v258::kRvaTriggerMissionEH;
+        t.sim_scripts = rv4_v258::kRvaSimulateScripts;
+        t.sim_ai = rv4_v258::kRvaSimulateAI;
+        t.sensor_list = rv4_v258::kRvaMainSimSensorList;
+        t.world_sens = rv4_v258::kRvaWorldUpdateSens;
+        t.usens_cb = rv4_v258::kRvaUsensUnitCallback;
+        t.aibrain = rv4_v258::kRvaAiBrainUpdSens;
+        t.enf_loop = rv4_v258::kRvaEnfWorkShortLoop;
+        t.get_worker_count = rv4_v258::kRvaGetWorkerCount;
+        t.subsys1970 = rv4_v258::kRvaSubsys1970;
+        t.subsys1978 = rv4_v258::kRvaSubsys1978;
+        t.gworld = rv4_v258::kRvaGWorld;
+        t.gjobmanager_ptr = rv4_v258::kRvaGJobManagerPtr;
+        t.par_sim = rv4_v258::kRvaSimEntParallel;
+        t.job_wait = rv4_v258::kRvaJobManagerWait;
+        t.scene_draw = rv4_v258::kRvaSceneDraw;
+        t.csim_dowork = rv4_v258::kRvaCSimDoWork;
+        t.eh_item_eval = rv4_v258::kRvaEhItemEvaluate;
+        t.qpc = rv4_v258::kRvaQpcElapsedSec;
+        t.pause_a = rv4_v258::kRvaCheckPauseA;
+        t.pause_b = rv4_v258::kRvaCheckPauseB;
+        t.sound_scene = rv4_v258::kRvaGSoundScene;
+        t.sound_gate = rv4_v258::kRvaSoundGate;
+        t.pause_flag = rv4_v258::kRvaPauseFlag;
+        t.post_sim = rv4_v258::kRvaPostSimEntities;
+        t.worker_ctx = rv4_v258::kRvaWorkerCtxInit;
+        t.worker_spawn = rv4_v258::kRvaWorkerThreadSpawn;
+        t.vis_par_submit = rv4_v258::kRvaJobVisParSubmit;
+        t.vis_par_item = rv4_v258::kRvaJobVisParItem;
+        t.entity_sim_step = rv4_v258::kRvaEntitySimStep;
+        t.nil_vtbl = rv4_v258::kRvaGameValueNilVtbl;
+        t.gnetwork_mgr = rv4_v258::kRvaGNetworkManager;
+        t.net_server_init = rv4_v258::kRvaNetServerInit;
+        t.net_addr_set_ipv4 = rv4_v258::kRvaNetAddrSetIpv4;
+        t.net_server_add_hc_ip = rv4_v258::kRvaNetServerAddHcIp;
+        t.net_mgr_create_srv = rv4_v258::kRvaNetMgrCreateServer;
+        t.propagate_obj_vd = rv4_v258::kRvaPropagateObjVd;
+        t.propagate_shd_vd = rv4_v258::kRvaPropagateShdVd;
+        t.vis_struct_global = rv4_v258::kRvaVisStructGlobal;
+        t.net_select_mission = rv4_v258::kRvaNetSelectMission;
+        t.net_done = rv4_v258::kRvaNetDone;
+        t.connect_cmdline = rv4_v258::kRvaConnectCmdLine;
+        t.net_get_mission_hdr = rv4_v258::kRvaNetGetMissionHdr;
+        t.gcampaign_dir = rv4_v258::kRvaGCampaignDir;
     }
     return t;
 }
@@ -2664,7 +2715,7 @@ bool seh_unlock_host_lan_hc(void* net_server, bool* out_added_ip) noexcept {
         auto* raw = reinterpret_cast<uint8_t*>(net_server);
         const int32_t cur_hc_count = *reinterpret_cast<const int32_t*>(raw + 2520u);
         if (cur_hc_count == 0) {
-            alignas(16) uint8_t ipv6_mapped[16]{};
+            alignas(16) uint8_t ipv6_mapped[32]{};
             g_fn_net_addr_set_ipv4(ipv6_mapped, 0x7F000001u); // 127.0.0.1
             g_fn_net_server_add_hc_ip(raw + 2512u, ipv6_mapped);
             if (out_added_ip) *out_added_ip = true;
@@ -3302,9 +3353,11 @@ uint8_t Rv4EngineHooks::install() {
 
     const Rv4BuildId build_id = detect_rv4_build(g_exe_base, g_exe_size);
     g_active = make_active_table(build_id);
-    const Rv4SignatureReport sig = (build_id == Rv4BuildId::V222_154245)
-        ? verify_rv4_v245_image(g_exe_base, g_exe_size)
-        : verify_rv4_v222_image(g_exe_base, g_exe_size);
+    const Rv4SignatureReport sig = (build_id == Rv4BuildId::V222_154258)
+        ? verify_rv4_v258_image(g_exe_base, g_exe_size)
+        : (build_id == Rv4BuildId::V222_154245)
+            ? verify_rv4_v245_image(g_exe_base, g_exe_size)
+            : verify_rv4_v222_image(g_exe_base, g_exe_size);
     if (!sig.prepare_render_ok && !sig.update_entities_ok && !sig.sqf_vm_ok && !sig.script_vm_sim_ok && !sig.csim_dowork_ok) {
         char bbuf[128];
         std::snprintf(bbuf, sizeof(bbuf),

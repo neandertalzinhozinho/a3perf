@@ -1,6 +1,7 @@
 #include "overlay_ui.hpp"
 #include "rv4_engine_hooks.hpp"
 
+#include "a3perf/cpu_topology.hpp"
 #include "a3perf/logger.hpp"
 #include "a3perf/tactical_ui.hpp"
 #include "a3perf/version.hpp"
@@ -176,7 +177,7 @@ void OverlayUI::render_imgui() {
                 }
                 ImGui::SameLine(0.0f, 16.0f);
                 bool iso_ccx = cfg_local.pod.auto_ccx_isolate_hc != 0;
-                if (ImGui::Checkbox("Isolar Host CCX0 (HCs CCX1)", &iso_ccx)) {
+                if (ImGui::Checkbox("Isolar Host dos Workers HC", &iso_ccx)) {
                     cfg_local.pod.auto_ccx_isolate_hc = iso_ccx ? 1 : 0;
                     changed = true;
                 }
@@ -188,10 +189,12 @@ void OverlayUI::render_imgui() {
                         changed = true;
                     }
                 } else {
+                    static const UniversalAffinityPlan kOvPlan =
+                        compute_universal_affinity_plan(detect_host_cpu_topology());
                     const bool ccx_locked = (ft_local.ccx_host_isolated != 0);
                     ImGui::TextColored(ccx_locked ? ui::kAmberBright : ui::kTextMuted,
-                                       "Isolamento CCX: %s  |  Transfer nativo C++ ativo",
-                                       ccx_locked ? "Host CCX0 | HCs CCX1" : "Aguardando HCs conectarem");
+                                       "Isolamento CPU: %s  |  Transfer nativo C++ ativo",
+                                       ccx_locked ? kOvPlan.summary.c_str() : "Aguardando HCs conectarem");
                 }
             }
             ImGui::EndChild();
@@ -236,9 +239,11 @@ void OverlayUI::render_imgui() {
             if (n == 0u) {
                 ImGui::TextDisabled("Sem dados de CPU.");
             } else {
+                static const UniversalAffinityPlan kOvCpuPlan =
+                    compute_universal_affinity_plan(detect_host_cpu_topology());
                 const uint32_t half = (n + 1u) / 2u;
                 ImGui::Columns(2, "OverlayCpuCols", false);
-                ImGui::TextColored(ui::kTextPrimary, "CCX0 - Host (T0-%u)", half - 1u);
+                ImGui::TextColored(ui::kTextPrimary, "%s (T0-%u)", kOvCpuPlan.primary_label.c_str(), half - 1u);
                 for (uint32_t i = 0; i < half; ++i) {
                     char lbuf[16], rbuf[16];
                     std::snprintf(lbuf, sizeof(lbuf), "T%02u", i);
@@ -246,7 +251,7 @@ void OverlayUI::render_imgui() {
                     ui::tactical_gradient_bar(lbuf, rbuf, cpu_local.core_usage_pct[i] / 100.0f, 18.0f, usage_severity(cpu_local.core_usage_pct[i]));
                 }
                 ImGui::NextColumn();
-                ImGui::TextColored(ui::kTextPrimary, "CCX1 - HCs (T%u-%u)", half, n - 1u);
+                ImGui::TextColored(ui::kTextPrimary, "%s (T%u-%u)", kOvCpuPlan.secondary_label.c_str(), half, n - 1u);
                 for (uint32_t i = half; i < n; ++i) {
                     char lbuf[16], rbuf[16];
                     std::snprintf(lbuf, sizeof(lbuf), "T%02u", i);
@@ -261,13 +266,13 @@ void OverlayUI::render_imgui() {
             {
                 ui::tactical_section_header("AFINIDADE & WORKERS HC");
                 bool iso_ccx = cfg_local.pod.auto_ccx_isolate_hc != 0;
-                if (ImGui::Checkbox("Isolar Host no CCX0 automaticamente quando HCs estiverem ativos", &iso_ccx)) {
+                if (ImGui::Checkbox("Isolar Host dos Workers HC/Dedicated automaticamente", &iso_ccx)) {
                     cfg_local.pod.auto_ccx_isolate_hc = iso_ccx ? 1 : 0;
                     changed = true;
                 }
                 int hc_cnt = static_cast<int>(cfg_local.pod.hc_count);
                 ImGui::SetNextItemWidth(180.0f);
-                if (ImGui::SliderInt("Workers HC (CCX1)", &hc_cnt, 1, 2)) {
+                if (ImGui::SliderInt("Workers HC", &hc_cnt, 1, 2)) {
                     cfg_local.pod.hc_count = static_cast<uint32_t>(hc_cnt);
                     changed = true;
                 }

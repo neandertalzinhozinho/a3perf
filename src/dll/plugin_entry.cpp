@@ -10,6 +10,7 @@
 
 #include "a3perf/config.hpp"
 #include "a3perf/cpu_telemetry.hpp"
+#include "a3perf/cpu_topology.hpp"
 #include "a3perf/ipc.hpp"
 #include "a3perf/job_system.hpp"
 #include "a3perf/logger.hpp"
@@ -242,12 +243,21 @@ void ensure_core_init() {
     set_high_res_timer(true);
     // MainThreadProfiler stays OFF by default (zero SuspendThread stutter during gameplay; toggle in F9)
 
+    const CpuTopology host_topo = detect_host_cpu_topology();
+    const UniversalAffinityPlan host_plan = compute_universal_affinity_plan(host_topo);
     uint64_t worker_mask = 0;
     const uint32_t cpus = g_cpu_telemetry.logical_cpu_count();
-    if (cpus >= 12) {
-        worker_mask = (g_config.pod.ccx1_isolate_secondary != 0) ? 0x0FC0u : 0x0FFCu;
+    if (host_plan.isolation_supported) {
+        if (g_config.pod.ccx1_isolate_secondary != 0) {
+            worker_mask = host_plan.secondary_mask;
+        } else {
+            // Keep secondary workers off the main core (bits 0..1) while using the full CPU
+            const uint64_t main_core_bits = (host_topo.core_masks.empty()) ? 0x3ULL : host_topo.core_masks[0];
+            worker_mask = host_topo.system_mask & ~main_core_bits;
+        }
     }
     g_workers.start(g_config.pod.worker_threads, worker_mask);
+    Logger::instance().info("Core", "CPU Topology detected: " + host_plan.summary);
 
     if (g_role == ProcessRole::Unknown) {
         g_role = is_gui_client_exe() ? ProcessRole::ClientSP : ProcessRole::DedicatedServer;
@@ -343,46 +353,53 @@ public:
             proc_mask = sys_mask;
         }
 
-        // v0.9.19: When Headless Clients are active on CCX1 (0xFC0), isolate the GUI Host process to CCX0 (0x03F)
-        // so the Host workers never fight HCs for CCX1 cores or L3 cache.
-        if (active_mode && isolate_host_ccx0 && logical_cpus >= 12) {
-            const DWORD_PTR ccx0_mask = static_cast<DWORD_PTR>(0x003Fu) & sys_mask;
+        static const UniversalAffinityPlan kPlan =
+            compute_universal_affinity_plan(detect_host_cpu_topology());
+
+        // Universal Host/Worker Isolation: when Headless Clients / Dedicated are active on the
+        // secondary CPU domain, isolate the GUI Host process to the primary domain (CCX0 / P-Cores / Host cores)
+        // so Host workers never fight HCs for cores or L3 cache.
+        if (active_mode && isolate_host_ccx0 && kPlan.isolation_supported && kPlan.client_primary_mask != 0) {
+            const DWORD_PTR primary_mask = static_cast<DWORD_PTR>(kPlan.client_primary_mask) & sys_mask;
             set_high_res_timer(true);
-            bool ccx0_locked = (proc_mask == ccx0_mask && ccx0_mask != 0);
-            if (!ccx0_locked && ccx0_mask != 0) {
-                if (SetProcessAffinityMask(GetCurrentProcess(), ccx0_mask)) {
+            bool primary_locked = (proc_mask == primary_mask && primary_mask != 0);
+            if (!primary_locked && primary_mask != 0) {
+                if (SetProcessAffinityMask(GetCurrentProcess(), primary_mask)) {
                     configured_tids_.clear();
-                    last_applied_mask_ = ccx0_mask;
+                    last_applied_mask_ = primary_mask;
                     last_active_mode_ = true;
-                    ccx0_locked = true;
-                    Logger::instance().info("Redist",
-                        "Host CCX0 Lock ATIVO (mask=0x3F T0-T5) enquanto HCs rodam isolados no CCX1 (T6-T11).");
+                    primary_locked = true;
+                    char imsg[224];
+                    std::snprintf(imsg, sizeof(imsg),
+                                  "Host CPU Lock ATIVO (mask=0x%llX, %s) enquanto Workers rodam isolados.",
+                                  static_cast<unsigned long long>(primary_mask),
+                                  kPlan.summary.c_str());
+                    Logger::instance().info("Redist", imsg);
                 }
             }
-            // v0.9.25 P0: Cap GJobManager to 4 workers whenever CCX0 Lock (0x3F) is active.
-            Rv4EngineHooks::instance().set_ccx0_isolated(ccx0_locked);
+            Rv4EngineHooks::instance().set_ccx0_isolated(primary_locked);
             return;
         }
         Rv4EngineHooks::instance().set_ccx0_isolated(false);
 
         DWORD_PTR desired_mask = sys_mask;
         DWORD_PTR main_mask = sys_mask;
-        uint32_t ideal_base = 2;
-        uint32_t ideal_span = (logical_cpus > 2) ? (logical_cpus - 2) : 1;
+        uint32_t ideal_main = kPlan.ideal_main_cpu;
 
         if (steer_threads) {
-            if (logical_cpus >= 12 && ccx1_isolate) {
-                desired_mask = static_cast<DWORD_PTR>(0x0FC0u) & sys_mask; // CCX1 only: T6..T11
-                main_mask    = static_cast<DWORD_PTR>(0x003Fu) & sys_mask; // CCX0 (T0..T5, ideal T0)
-                ideal_base = 6;
-                ideal_span = 6;
-            } else if (logical_cpus >= 12) {
-                desired_mask = static_cast<DWORD_PTR>(0x0FFCu) & sys_mask;
-                main_mask    = static_cast<DWORD_PTR>(0x003Fu) & sys_mask;
-                ideal_base = 2;
-                ideal_span = 10;
+            if (kPlan.isolation_supported && ccx1_isolate &&
+                (static_cast<DWORD_PTR>(kPlan.secondary_mask) & sys_mask) != 0 &&
+                (static_cast<DWORD_PTR>(kPlan.client_primary_mask) & sys_mask) != 0) {
+                desired_mask = static_cast<DWORD_PTR>(kPlan.secondary_mask) & sys_mask;
+                main_mask    = static_cast<DWORD_PTR>(kPlan.client_primary_mask) & sys_mask;
+            } else if (kPlan.isolation_supported && (static_cast<DWORD_PTR>(kPlan.client_primary_mask) & sys_mask) != 0) {
+                const DWORD_PTR avoid_main = static_cast<DWORD_PTR>(1ULL << ideal_main);
+                const DWORD_PTR sec_cand = sys_mask & ~avoid_main;
+                desired_mask = (sec_cand != 0) ? sec_cand : sys_mask;
+                main_mask    = static_cast<DWORD_PTR>(kPlan.client_primary_mask) & sys_mask;
             } else {
-                desired_mask = (sys_mask & ~static_cast<DWORD_PTR>(0x3u));
+                const DWORD_PTR sec_cand = (sys_mask & ~static_cast<DWORD_PTR>(0x3u));
+                desired_mask = (sec_cand != 0) ? sec_cand : sys_mask;
                 main_mask    = sys_mask;
             }
         }
@@ -425,8 +442,9 @@ public:
             bool main_aff_ok = false;
             if (HANDLE hMain = OpenThread(THREAD_SET_INFORMATION | THREAD_SET_LIMITED_INFORMATION | THREAD_QUERY_INFORMATION, FALSE, main_tid)) {
                 SetThreadPriority(hMain, active_mode ? THREAD_PRIORITY_ABOVE_NORMAL : THREAD_PRIORITY_NORMAL);
-                main_aff_ok = (SetThreadAffinityMask(hMain, main_mask) != 0);
-                SetThreadIdealProcessor(hMain, active_mode ? 0 : MAXIMUM_PROCESSORS);
+                SetThreadAffinityMask(hMain, main_mask);
+                main_aff_ok = true;
+                SetThreadIdealProcessor(hMain, active_mode ? static_cast<DWORD>(ideal_main) : MAXIMUM_PROCESSORS);
                 CloseHandle(hMain);
             }
             char msg[224];
@@ -443,10 +461,7 @@ public:
             configured_tids_.insert(main_tid);
         }
 
-        const auto exe_base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
-        const uintptr_t rv4_worker_va = exe_base ? (exe_base + 0x00416C20u) : 0u;
         uint32_t newly_steered = 0;
-        uint32_t rv4_workers_pinned = 0;
         uint32_t failed_steer = 0;
         HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
         if (snap != INVALID_HANDLE_VALUE) {
@@ -462,11 +477,16 @@ public:
                         if (SetThreadAffinityMask(hSec, desired_mask) != 0) {
                             DWORD ideal = MAXIMUM_PROCESSORS;
                             if (active_mode) {
-                                if (logical_cpus >= 12 && !ccx1_isolate) {
-                                    static constexpr DWORD kPhysFirst[10] = {2, 4, 6, 8, 10, 3, 5, 7, 9, 11};
-                                    ideal = kPhysFirst[next_ideal_idx_++ % 10u];
-                                } else {
-                                    ideal = static_cast<DWORD>(ideal_base + (next_ideal_idx_++ % ideal_span));
+                                // Pick a set bit inside desired_mask in round-robin order (works on any CPU layout)
+                                uint32_t set_bits[64];
+                                uint32_t set_count = 0;
+                                for (uint32_t b = 0; b < 64u; ++b) {
+                                    if (static_cast<uint64_t>(desired_mask) & (1ULL << b)) {
+                                        set_bits[set_count++] = b;
+                                    }
+                                }
+                                if (set_count > 0u) {
+                                    ideal = static_cast<DWORD>(set_bits[next_ideal_idx_++ % set_count]);
                                 }
                             }
                             SetThreadIdealProcessor(hSec, ideal);
@@ -485,11 +505,10 @@ public:
         if (newly_steered > 0 || failed_steer > 0) {
             char msg[256];
             std::snprintf(msg, sizeof(msg),
-                          "ThreadRedistributor v8: Steered %u sec thread(s) (RV4-Workers-1to1=%u) -> mask 0x%llX (%s, failed=%u, managed=%zu)",
+                          "ThreadRedistributor Universal: Steered %u sec thread(s) -> mask 0x%llX (%s, failed=%u, managed=%zu)",
                           newly_steered,
-                          rv4_workers_pinned,
                           static_cast<unsigned long long>(desired_mask),
-                          (desired_mask == 0x0FC0u) ? "CCX1-Exclusive" : (active_mode ? "T0-Pinned+5PhysWorkers(0xFFC)" : "Stock-All"),
+                          active_mode ? (ccx1_isolate ? "Secondary-Exclusive" : "Primary+Secondary") : "Stock-All",
                           failed_steer,
                           configured_tids_.size());
             Logger::instance().info("Redist", msg);

@@ -1,5 +1,6 @@
 #include "launcher_ui.hpp"
 
+#include "a3perf/cpu_topology.hpp"
 #include "a3perf/injector.hpp"
 #include "a3perf/logger.hpp"
 #include "a3perf/process_manager.hpp"
@@ -165,15 +166,13 @@ void sync_official_arma3_launcher_multicore(const a3perf::A3PerfConfig& cfg) {
     std::error_code ec;
     if (!std::filesystem::exists(bi_dir, ec)) return;
 
-    SYSTEM_INFO si{};
-    GetSystemInfo(&si);
-    const uint32_t logical_cpus = std::clamp<uint32_t>(
-        (si.dwNumberOfProcessors > 0) ? si.dwNumberOfProcessors : 6u, 2u, 16u);
+    const auto topo = a3perf::detect_host_cpu_topology();
+    const auto uplan = a3perf::compute_universal_affinity_plan(topo);
+    const bool use_iso_count =
+        uplan.isolation_supported &&
+        (cfg.pod.auto_ccx_isolate_hc != 0 || cfg.pod.pin_client_to_ccx0 != 0);
     const uint32_t target_cpu_count =
-        (si.dwNumberOfProcessors >= 12 &&
-         (cfg.pod.auto_ccx_isolate_hc != 0 || cfg.pod.pin_client_to_ccx0 != 0))
-            ? 5u
-            : logical_cpus;
+        use_iso_count ? uplan.client_cpu_count_isolated : uplan.client_cpu_count_free;
     const std::string cpu_str = std::to_string(target_cpu_count);
 
     for (const auto& entry : std::filesystem::recursive_directory_iterator(bi_dir, ec)) {
